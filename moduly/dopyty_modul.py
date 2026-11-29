@@ -1,716 +1,890 @@
-# ==========================================
-# moduly/dopyty_modul.py - 24/7 SONDÁR, VLÁKNA, ZÓNY, NOTIFIKÁCIE & VALIDÁTOR
-# ==========================================
-
+# ==============================================================================
+# moduly/dopyty_modul.py - 24/7 SONDÁR, ZÓNY SEMAFORA, NOTIFIKÁCIE & VALIDÁTOR
+# ==============================================================================
 from __future__ import annotations
 
-import datetime as dt
 import email
 from email.header import decode_header
-from email.message import EmailMessage
-from email.utils import parsedate_to_datetime
 import hashlib
 import imaplib
-import math
+import json
 import os
-import smtplib
+import re
+import sqlite3
 import threading
 import time
+import unicodedata
+from datetime import datetime, timedelta
+from difflib import SequenceMatcher
 from typing import Any
 
 import pandas as pd
 import streamlit as st
 
-from databaze import get_connection
-from validator import EtienAsistentValidator
+try:
+    from databaze import get_connection
+except Exception:
+    def get_connection(db_path: str = "asistent.db") -> sqlite3.Connection:
+        conn = sqlite3.connect(db_path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
 
 try:
-    from moduly import vyjazd_modul as _vyjazd_modul
+    from validator import EtienAsistentValidator
 except Exception:
-    _vyjazd_modul = None
+    EtienAsistentValidator = None  # type: ignore[misc, assignment]
 
 try:
-    from moduly import gcal_sync_modul as _gcal_sync_modul
+    from pravidla import (
+        HODINOVE_SADZBY,
+        KM_TAM,
+        MESTA_CR,
+        PRIEMERNA_RYCHLOST_KMH,
+    )
 except Exception:
-    _gcal_sync_modul = None
+    KM_TAM = {
+        "jelka": 90,
+        "cífer": 100,
+        "piešťany": 160,
+        "príbeta": 220,
+        "šaľa": 130,
+        "dss javorinská": 20,
+        "pezinok": 50,
+        "partizánske": 290,
+        "trnava": 90,
+        "nitra": 180,
+        "brno": 260,
+        "praha": 660,
+        "bystřice nad pernštejnem": 220,
+        "zlobice": 190,
+        "orlová": 340,
+        "trenčín": 240,
+        "žilina": 400,
+        "bratislava": 10,
+    }
+    MESTA_CR = {"brno", "praha", "bystřice nad pernštejnem", "zlobice", "orlová"}
+    PRIEMERNA_RYCHLOST_KMH = 70
+    HODINOVE_SADZBY = {
+        "SR": {
+            "Supervízia": 55.0,
+            "Krízová intervencia": 70.0,
+            "Vzdelávanie / Kurz": 80.0,
+            "Konzultácia v teréne": 55.0,
+            "Iné": 55.0,
+        },
+        "ČR": {
+            "Supervízia": 1400.0,
+            "Krízová intervencia": 1800.0,
+            "Vzdelávanie / Kurz": 2000.0,
+            "Konzultácia v teréne": 1400.0,
+            "Iné": 1400.0,
+        },
+    }
 
-PARTNERI_SR: list[str] = [
-    "DSS Partizánske",
-    "Spojená škola Partizánske",
-    "CDR Partizánske",
-    "KC Jelka",
-    "CDR Piešťany",
-    "Pezinok",
-    "Trnava",
-    "Nitra",
-]
+# ==============================================================================
+# SLOVNÍKY PREKLEPOV, KĽÚČOVÝCH SLOV A ZÓN SEMAFORA (SR & ČR)
+# ==============================================================================
+OPRAVY_PREKLEPOV: dict[str, str] = {
+    "supwerviziu": "supervizia",
+    "superviz": "supervizia",
+    "supervzia": "supervizia",
+    "superivzia": "supervizia",
+    "skuponovu": "skupinovu",
+    "skupinova": "skupinova",
+    "konzulat": "konzultacia",
+    "konzultac": "konzultacia",
+    "konzultcia": "konzultacia",
+    "intervenic": "intervencia",
+    "intervenci": "intervencia",
+    "vzdelavnie": "vzdelavanie",
+    "vzdelavan": "vzdelavanie",
+    "skoleni": "vzdelavanie",
+    "kazuistik": "kazuistika",
+    "kouc": "koucing",
+    "coach": "koucing",
+    "objednav": "objednavka",
+    "objednavk": "objednavka",
+    "potvrz": "potvrdit",
+    "potvrdeni": "potvrdit",
+    "tmerin": "termin",
+    "termn": "termin",
+    "vyjadz": "vyjazd",
+    "ubytko": "ubytovanie",
+    "noclah": "ubytovanie",
+    "hod": "hodin",
+    "hod.": "hodin",
+    "kc": "czk",
+    "kč": "czk",
+}
 
-PARTNERI_CZ: list[str] = [
-    "Praha - Klient ČR",
-    "Brno - Klient ČR",
-    "Ostrava - Klient ČR",
-    "Brno - Domov sociálnych služieb",
-]
+KLUCove_SLOVA_PRAX: set[str] = {
+    "supervizia",
+    "vzdelavanie",
+    "konzultacia",
+    "intervencia",
+    "kazuistika",
+    "koucing",
+    "termin",
+    "cas",
+    "hodin",
+    "cena",
+    "odmena",
+    "sadzba",
+    "faktura",
+    "ubytovanie",
+    "vyjazd",
+    "dohoda",
+    "potvrdit",
+    "objednavka",
+    "kurz",
+    "km",
+}
 
+KRIZOVE_SLOVA: set[str] = {
+    "kriza",
+    "krizova",
+    "krizovy",
+    "akutne",
+    "akutny",
+    "urgentne",
+    "okamzite",
+    "zasah",
+    "zavazny problem",
+}
+
+ZONY_SEMAFORA: dict[str, dict[str, str]] = {
+    "ORANZOVA": {
+        "ikona": "🟠",
+        "nazov": "Oranžová — Doplniť chýbajúce",
+        "popis": "Chýba kľúčový údaj (partner/organizácia, dátum, miesto alebo rozsah hodín).",
+    },
+    "ZLTA": {
+        "ikona": "🟡",
+        "nazov": "Žltá — Doladenie & návrhy",
+        "popis": "Kľúčové údaje sú doplnené; prebieha doladenie, celodenný kontext alebo návrhy.",
+    },
+    "ZELENA": {
+        "ikona": "🟢",
+        "nazov": "Zelená — Komplet spracované",
+        "popis": "Schválené a pripravené na uloženie a zápis do Google Kalendára.",
+    },
+    "CERVENA": {
+        "ikona": "🔴",
+        "nazov": "Červená — Reálna kríza / pravidlo",
+        "popis": "Akútny podnet, kríza alebo výnimka z pravidla vyžadujúca pozornosť.",
+    },
+}
+
+_DB_LOCK = threading.Lock()
 _POZADIE_LOCK = threading.Lock()
 _POZADIE_STARTED = False
-_LAST_AUTO_CHECK_TS: float = 0.0
+_LAST_AUTO_CHECK_TS = 0.0
+_LAST_STATUS_MSG = "24/7 Sondár pripravený."
 
 
-def _num(hodnota: Any, default: float = 0.0) -> float:
-    """Bezpečne prevedie hodnotu na float a ošetrí None, NaN, inf aj čiarku."""
-    if hodnota is None or isinstance(hodnota, bool):
-        return default
-    if isinstance(hodnota, (int, float)):
-        val = float(hodnota)
-        return default if (math.isnan(val) or math.isinf(val)) else val
-    text = str(hodnota).strip().replace(",", ".")
-    if not text or text.lower() in {"nan", "none", "null"}:
-        return default
-    try:
-        val = float(text)
-        return default if (math.isnan(val) or math.isinf(val)) else val
-    except ValueError:
-        return default
+def ocisti_a_normalizuj_text(text: str | None) -> str:
+    """Odstráni diakritiku, zjednotí interpunkciu, malé písmená a známe preklepy."""
+    if not text:
+        return ""
+    bez_diakritiky = "".join(
+        ch
+        for ch in unicodedata.normalize("NFKD", str(text))
+        if not unicodedata.combining(ch)
+    ).lower()
+    bez_diakritiky = re.sub(r"[-_/]+", " ", bez_diakritiky)
+    bez_diakritiky = re.sub(r"\s+", " ", bez_diakritiky).strip()
+    if not bez_diakritiky:
+        return ""
+
+    slova: list[str] = []
+    for token in bez_diakritiky.split(" "):
+        opraveny = OPRAVY_PREKLEPOV.get(token, token)
+        slova.append(opraveny)
+    return " ".join(slova)
 
 
-def _to_date(datum_str: Any) -> dt.date:
-    """Bezpečne prevedie dátum na dt.date."""
-    if isinstance(datum_str, dt.datetime):
-        return datum_str.date()
-    if isinstance(datum_str, dt.date):
-        return datum_str
-    txt = str(datum_str or "").strip()
-    if txt:
+def _ma_podobne_klucove_slovo(
+    token: str,
+    cielove_slova: set[str],
+    min_pomer: float = 0.84,
+) -> bool:
+    """Bezpečná kontrola preklepu len pre slová aspoň 6 znakov dlhé."""
+    if len(token) < 6:
+        return False
+    for ciel in cielove_slova:
+        if len(ciel) < 5:
+            continue
+        if abs(len(token) - len(ciel)) <= 2:
+            if SequenceMatcher(None, token, ciel).ratio() >= min_pomer:
+                return True
+    return False
+
+
+def vyhodnot_text_sondara(subject: str | None, body: str | None) -> dict[str, Any]:
+    """Vyhodnotí dopyt s ohľadom na diakritiku, preklepy, kľúčové slová a krízu."""
+    cisty_text = ocisti_a_normalizuj_text(f"{subject or ''} {body or ''}")
+    tokeny = set(cisty_text.split())
+
+    najdene_klucove = sorted(
+        s
+        for s in KLUCove_SLOVA_PRAX
+        if (s in cisty_text if len(s) >= 3 else bool(re.search(rf"\b{re.escape(s)}\b", cisty_text)))
+        or any(_ma_podobne_klucove_slovo(t, {s}) for t in tokeny)
+    )
+    najdene_krizove = sorted(
+        s
+        for s in KRIZOVE_SLOVA
+        if (s in cisty_text if len(s) >= 3 else bool(re.search(rf"\b{re.escape(s)}\b", cisty_text)))
+        or any(_ma_podobne_klucove_slovo(t, {s}) for t in tokeny)
+    )
+
+    je_relevantny = len(najdene_klucove) > 0 or len(najdene_krizove) > 0
+    if najdene_krizove:
+        navrh_zony = "CERVENA"
+    elif je_relevantny:
+        navrh_zony = "ZLTA"
+    else:
+        navrh_zony = "ORANZOVA"
+
+    return {
+        "je_relevantny": je_relevantny,
+        "navrh_zony": navrh_zony,
+        "klucove_slova": najdene_klucove,
+        "krizove_slova": najdene_krizove,
+        "normalizovany_text": cisty_text,
+    }
+
+
+def _detekuj_krajinu_menu_a_miesto(text_spojeny: str) -> tuple[str, str, str]:
+    """Určí krajinu (SR/ČR), menu (EUR/CZK) a odhadované miesto podľa normalizovaného textu."""
+    cisty = ocisti_a_normalizuj_text(text_spojeny)
+
+    ma_czk = bool(re.search(r"\b(czk|kc|korun|koruny|korunach)\b", cisty))
+    ma_cr = bool(re.search(r"\b(cr|ceska republika|cesko)\b", cisty))
+
+    for mesto in sorted(MESTA_CR, key=len, reverse=True):
+        m_ciste = ocisti_a_normalizuj_text(mesto)
+        if m_ciste and re.search(rf"\b{re.escape(m_ciste)}\b", cisty):
+            return "ČR", "CZK", mesto.title()
+
+    if ma_czk or ma_cr:
+        return "ČR", "CZK", "Klient ČR"
+
+    for klic in sorted(KM_TAM.keys(), key=len, reverse=True):
+        k_ciste = ocisti_a_normalizuj_text(klic)
+        if k_ciste and re.search(rf"\b{re.escape(k_ciste)}\b", cisty):
+            return "SR", "EUR", klic.title()
+
+    return "SR", "EUR", ""
+
+
+def _extrahuj_hodiny(text_spojeny: str, predvolene: float = 6.0) -> float:
+    """Pokúsi sa extrahovať počet hodín z textu (vrátane zápisov bez diakritiky)."""
+    cisty = ocisti_a_normalizuj_text(text_spojeny)
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:hodin|hod|h)\b", cisty)
+    if m:
         try:
-            return dt.datetime.strptime(txt[:10], "%Y-%m-%d").date()
+            val = float(m.group(1).replace(",", "."))
+            if 0.5 <= val <= 40.0:
+                return val
         except ValueError:
             pass
-    return dt.datetime.now().date()
+    return predvolene
 
 
-def _ensure_column(cursor: Any, table: str, column: str, col_def: str) -> None:
-    cursor.execute(f"PRAGMA table_info({table})")
-    existing = {r[1] for r in cursor.fetchall()}
-    if column not in existing:
-        cursor.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
+def _extrahuj_datum_akcie(text_spojeny: str) -> str:
+    """Pokúsi sa nájsť dátum (DD.MM.YYYY alebo YYYY-MM-DD) v texte."""
+    m_iso = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", text_spojeny)
+    if m_iso:
+        return m_iso.group(1)
+    m_sk = re.search(r"\b(\d{1,2})\.\s*(\d{1,2})\.\s*(20\d{2})\b", text_spojeny)
+    if m_sk:
+        den = int(m_sk.group(1))
+        mes = int(m_sk.group(2))
+        rok = int(m_sk.group(3))
+        try:
+            return datetime(rok, mes, den).strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+    return datetime.now().strftime("%Y-%m-%d")
 
 
-def _urci_zonu_dopytu(
-    partner_text: str,
-    sluzba_text: str,
-    datum_akcie_str: str,
-    stav_text: str,
-    text_spravy: str,
-    audit: dict[str, Any] | None = None,
-) -> tuple[str, list[str]]:
-    """
-    Určí zónu semafora pre dopyt:
-    - ČERVENÁ: reálna kríza / akútny zásah / porušenie kľúčového pravidla
-    - ORANŽOVÁ: chýba kľúčový údaj (partner/organizácia/miesto, služba, dátum alebo obsah)
-    - ŽLTÁ: základné údaje sú doplnené (automatický posun z oranžovej), prebieha doladenie / návrhy
-    - ZELENÁ: komplet spracované / schválené / uzavreté bez otvorených chýb
-    """
-    chyba_udaje: list[str] = []
-    p_clean = str(partner_text or "").strip()
-    if not p_clean or p_clean.lower() in {
-        "neznáma organizácia",
-        "neznámy",
-        "n/a",
-        "-- vlastný / nový partner --",
-        "manuálny vstup",
-    }:
-        chyba_udaje.append("partner / organizácia / lokalita")
-    if not str(sluzba_text or "").strip():
-        chyba_udaje.append("typ služby")
-    if not str(datum_akcie_str or "").strip():
-        chyba_udaje.append("dátum akcie")
-    if not p_clean and not str(text_spravy or "").strip():
-        chyba_udaje.append("text správy alebo organizácia")
-
-    spojeny = f"{partner_text or ''} {sluzba_text or ''} {text_spravy or ''} {stav_text or ''}".lower()
-    je_kriza_alebo_pravidlo = any(
-        k in spojeny for k in ["kríza", "kriza", "akút", "akut", "porušenie", "porusenie", "výnimka", "vynimka"]
-    ) or bool((audit or {}).get("requires_override"))
-
-    stav_up = str(stav_text or "").strip().upper()
-    if stav_up in {"SCHVÁLENÉ", "UZAVRETÉ", "KOMPLET SPRACOVANÉ"} and not chyba_udaje and not je_kriza_alebo_pravidlo:
-        return "ZELENÁ", []
-
-    if je_kriza_alebo_pravidlo:
-        return "ČERVENÁ", chyba_udaje
-
-    if chyba_udaje:
-        return "ORANŽOVÁ", chyba_udaje
-
-    return "ŽLTÁ", []
-
-
-def _zapis_notifikaciu(
-    zona: str,
-    typ_udalosti: str,
-    titulok: str,
-    sprava: str,
-    dopyt_id: int | None = None,
-    poslat_externu: bool = False,
-) -> None:
-    """Zapíše notifikáciu do DB (s ochranou proti duplicite) a pri ČERVENEJ zóne môže poslať externý alert."""
-    teraz_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
-    notif_key = hashlib.sha256(
-        f"{zona}|{typ_udalosti}|{titulok}|{sprava}|{dopyt_id}".encode("utf-8")
-    ).hexdigest()[:24]
-
-    try:
-        with get_connection() as conn:
-            cur = conn.cursor()
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS notifikacie (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    notif_key TEXT UNIQUE,
-                    dopyt_id INTEGER,
-                    zona TEXT,
-                    typ_udalosti TEXT,
-                    titulok TEXT,
-                    sprava TEXT,
-                    precitane INTEGER DEFAULT 0,
-                    vytvorene TEXT
-                )
-                """
-            )
-            cur.execute(
-                """
-                INSERT OR IGNORE INTO notifikacie (
-                    notif_key, dopyt_id, zona, typ_udalosti, titulok, sprava, precitane, vytvorene
-                )
-                VALUES (?, ?, ?, ?, ?, ?, 0, ?)
-                """,
-                (notif_key, dopyt_id, zona, typ_udalosti, titulok, sprava, teraz_str),
-            )
-            conn.commit()
-    except Exception:
-        pass
-
-    if poslat_externu and os.getenv("ETIEN_EXT_NOTIF_ENABLED", "").strip().lower() in {"1", "true", "yes", "ano"}:
-        smtp_host = os.getenv("ETIEN_SMTP_SERVER", "smtp.gmail.com")
-        smtp_port = int(os.getenv("ETIEN_SMTP_PORT", "587"))
-        smtp_user = os.getenv("ETIEN_IMAP_EMAIL", os.getenv("ETIEN_SMTP_USER", ""))
-        smtp_pass = os.getenv("ETIEN_IMAP_PASS", os.getenv("EMAIL_APP_PASS", ""))
-        notif_to = os.getenv("ETIEN_NOTIF_EMAIL", smtp_user)
-        if smtp_user and smtp_pass and notif_to:
+def _decode_mime_header(raw_val: str | None) -> str:
+    if not raw_val:
+        return ""
+    parts = decode_header(raw_val)
+    out: list[str] = []
+    for data, charset in parts:
+        if isinstance(data, bytes):
+            enc = charset or "utf-8"
             try:
-                msg = EmailMessage()
-                msg["Subject"] = f"[Etien | {zona}] {titulok}"
-                msg["From"] = smtp_user
-                msg["To"] = notif_to
-                msg.set_content(f"Zóna: {zona}\nTyp: {typ_udalosti}\nČas: {teraz_str}\n\n{sprava}")
-                with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
-                    server.starttls()
-                    server.login(smtp_user, smtp_pass)
-                    server.send_message(msg)
-            except Exception:
-                pass
+                out.append(data.decode(enc, errors="replace"))
+            except LookupError:
+                out.append(data.decode("utf-8", errors="replace"))
+        else:
+            out.append(str(data))
+    return "".join(out).strip()
 
 
-def _nacitaj_notifikacie(len_neprecitane: bool = False, limit: int = 20) -> list[dict[str, Any]]:
-    vysledok: list[dict[str, Any]] = []
+def _extract_email_body(msg: email.message.Message) -> str:
+    if msg.is_multipart():
+        plain_parts: list[str] = []
+        html_parts: list[str] = []
+        for part in msg.walk():
+            c_disp = str(part.get("Content-Disposition") or "").lower()
+            if "attachment" in c_disp:
+                continue
+            ctype = part.get_content_type()
+            payload = part.get_payload(decode=True)
+            if payload is None:
+                continue
+            charset = part.get_content_charset() or "utf-8"
+            try:
+                decoded = payload.decode(charset, errors="replace")
+            except LookupError:
+                decoded = payload.decode("utf-8", errors="replace")
+            if ctype == "text/plain":
+                plain_parts.append(decoded)
+            elif ctype == "text/html":
+                html_parts.append(re.sub(r"<[^>]+>", " ", decoded))
+        if plain_parts:
+            return "\n".join(plain_parts).strip()
+        if html_parts:
+            return re.sub(r"\s+", " ", " ".join(html_parts)).strip()
+        return ""
+    payload = msg.get_payload(decode=True)
+    if payload is None:
+        return str(msg.get_payload() or "").strip()
+    charset = msg.get_content_charset() or "utf-8"
     try:
-        with get_connection() as conn:
+        return payload.decode(charset, errors="replace").strip()
+    except LookupError:
+        return payload.decode("utf-8", errors="replace").strip()
+
+
+# ==============================================================================
+# DATABÁZOVÁ VRSTVA PRE DOPYTY, VLÁKNA, ZÓNY, NOTIFIKÁCIE & SONDÁR LOG
+# ==============================================================================
+def init_db() -> None:
+    """Inicializuje tabuľky pre dopyty, spracované správy Sondára a notifikácie."""
+    with _DB_LOCK:
+        conn = get_connection()
+        try:
             cur = conn.cursor()
             cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS notifikacie (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    notif_key TEXT UNIQUE,
-                    dopyt_id INTEGER,
-                    zona TEXT,
-                    typ_udalosti TEXT,
-                    titulok TEXT,
-                    sprava TEXT,
-                    precitane INTEGER DEFAULT 0,
-                    vytvorene TEXT
-                )
-                """
-            )
-            where_sql = "WHERE precitane = 0" if len_neprecitane else ""
-            rows = cur.execute(
-                f"""
-                SELECT id, dopyt_id, zona, typ_udalosti, titulok, sprava, precitane, vytvorene
-                FROM notifikacie
-                {where_sql}
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
-            for r in rows:
-                vysledok.append(
-                    {
-                        "id": r[0],
-                        "dopyt_id": r[1],
-                        "zona": str(r[2] or "ŽLTÁ"),
-                        "typ_udalosti": str(r[3] or ""),
-                        "titulok": str(r[4] or ""),
-                        "sprava": str(r[5] or ""),
-                        "precitane": int(r[6] or 0),
-                        "vytvorene": str(r[7] or ""),
-                    }
-                )
-    except Exception:
-        pass
-    return vysledok
-
-
-def _oznac_notifikaciu_precitanu(notif_id: int | None = None) -> None:
-    try:
-        with get_connection() as conn:
-            if notif_id is None:
-                conn.execute("UPDATE notifikacie SET precitane = 1 WHERE precitane = 0")
-            else:
-                conn.execute("UPDATE notifikacie SET precitane = 1 WHERE id = ?", (notif_id,))
-            conn.commit()
-    except Exception:
-        pass
-
-
-def _nacitaj_dopyty_df() -> pd.DataFrame:
-    try:
-        with get_connection() as conn:
-            return pd.read_sql("SELECT * FROM dopyty ORDER BY id DESC", conn)
-    except Exception:
-        return pd.DataFrame()
-
-
-def _celodenny_kontext(df: pd.DataFrame, datum_str: str, aktualne_id: int | None = None) -> list[str]:
-    """Vráti stručný prehľad iných dopytov v ten istý deň na posúdenie celého dňa."""
-    if df.empty or "datum_akcie" not in df.columns or not str(datum_str or "").strip():
-        return []
-    den = str(datum_str).strip()[:10]
-    zhody: list[str] = []
-    for _, row in df.iterrows():
-        r_id = int(_num(row.get("id"), 0))
-        if aktualne_id is not None and r_id == aktualne_id:
-            continue
-        r_den = str(row.get("datum_akcie") or "")[:10]
-        r_stav = str(row.get("stav") or "").upper()
-        if r_den == den and r_stav != "UZAVRETÉ":
-            hod = _num(row.get("hodiny"), 0.0)
-            km_v = _num(row.get("km"), 0.0)
-            org_v = str(row.get("org") or row.get("miesto") or "Položka").strip()
-            sl_v = str(row.get("sluzby") or "").splitlines()[0][:35]
-            zhody.append(f"#{r_id} {org_v} ({sl_v}, {hod:.1f} h, {km_v:.0f} km, {row.get('stav')})")
-    return zhody
-
-
-def _spust_zapis_do_gcal_po_zelenej(
-    dopyt_id: int | None,
-    sluzba: str,
-    organizacia: str,
-    miesto: str,
-    datum_str: str,
-    cas_str: str,
-    hodiny: float,
-    cesta_h: float,
-    poznamka: str,
-    krajina: str,
-) -> str:
-    """Po potvrdení v zelenej zóne vyvolá zápis do Google Kalendára cez výjazdový / gcal sync modul."""
-    if _vyjazd_modul is not None and hasattr(_vyjazd_modul, "DispecerEngine"):
-        eng = _vyjazd_modul.DispecerEngine
-        if hasattr(eng, "zostav_kalendarovy_blok"):
-            blok = eng.zostav_kalendarovy_blok(
-                title=sluzba,
-                date_str=datum_str,
-                time_str=cas_str or "09:00",
-                duration_hours=hodiny,
-                location=miesto or organizacia,
-                organization=organizacia,
-                travel_hours=cesta_h,
-                return_hours=cesta_h,
-                details=poznamka,
-            )
-            if hasattr(eng, "zapis_do_google_kalendara_pri_ulozeni"):
-                res = eng.zapis_do_google_kalendara_pri_ulozeni(
-                    vyjazd_id=dopyt_id,
-                    blok=blok,
-                    krajina_kod=krajina,
-                )
-                if isinstance(res, dict) and res.get("message"):
-                    return str(res["message"])
-
-    if _gcal_sync_modul is not None:
-        for fn_name in ("uloz_udalost_z_dopytu", "vytvor_udalost_z_dopytu", "sync_outgoing_event"):
-            fn = getattr(_gcal_sync_modul, fn_name, None)
-            if callable(fn):
-                try:
-                    res = fn(
-                        dopyt_id=dopyt_id,
-                        datum=datum_str,
-                        zaciatok=cas_str or "09:00",
-                        hodiny=hodiny,
-                        sluzba=sluzba,
-                        organizacia=organizacia,
-                        miesto=miesto or organizacia,
-                        popis=poznamka,
-                        krajina=krajina,
-                    )
-                    if isinstance(res, dict) and res.get("message"):
-                        return str(res["message"])
-                    return "Udalosť bola odovzdaná na zápis do Google Kalendára."
-                except Exception as exc:
-                    return f"Zápis do Google Kalendára čaká na synchronizáciu: {exc}"
-
-    return "Pripravený podklad pre Google Kalendár (služba, čas, miesto, organizácia, odchod)."
-
-
-def init_db() -> None:
-    """Zabezpečí databázu pre sledovanie vlákien, statusov dopytov a kompatibilitu stĺpcov."""
-    try:
-        with get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS dopyty (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    message_id TEXT UNIQUE,
-                    thread_subject TEXT,
+                    message_id TEXT,
+                    thread_key TEXT,
                     datum_vytvorenia TEXT,
-                    odosielatel TEXT,
-                    predmet TEXT,
-                    text TEXT,
-                    stav TEXT DEFAULT 'ROZPRACOVANÉ',
-                    org TEXT,
-                    miesto TEXT,
-                    celkova_suma REAL DEFAULT 0.0,
-                    hodiny REAL DEFAULT 0.0,
-                    mena TEXT DEFAULT 'EUR',
-                    krajina TEXT DEFAULT 'SR',
                     datum_akcie TEXT,
+                    partner TEXT,
+                    miesto TEXT,
+                    krajina TEXT DEFAULT 'SR',
+                    mena TEXT DEFAULT 'EUR',
                     sluzby TEXT,
-                    km REAL DEFAULT 0.0,
-                    poznamka TEXT
+                    hodiny REAL DEFAULT 6.0,
+                    celkova_suma REAL DEFAULT 0.0,
+                    stav TEXT DEFAULT 'ZLTA',
+                    zona TEXT DEFAULT 'ZLTA',
+                    poznamka TEXT,
+                    celodenny_kontext TEXT DEFAULT ''
                 )
                 """
             )
-            _ensure_column(cursor, "dopyty", "message_id", "TEXT")
-            _ensure_column(cursor, "dopyty", "thread_subject", "TEXT")
-            _ensure_column(cursor, "dopyty", "odosielatel", "TEXT")
-            _ensure_column(cursor, "dopyty", "predmet", "TEXT")
-            _ensure_column(cursor, "dopyty", "text", "TEXT")
-            _ensure_column(cursor, "dopyty", "org", "TEXT")
-            _ensure_column(cursor, "dopyty", "datum_akcie", "TEXT")
-            _ensure_column(cursor, "dopyty", "sluzby", "TEXT")
-            _ensure_column(cursor, "dopyty", "km", "REAL DEFAULT 0.0")
-            _ensure_column(cursor, "dopyty", "poznamka", "TEXT")
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sondar_spracovane_spravy (
+                    msg_hash TEXT PRIMARY KEY,
+                    message_id TEXT,
+                    odosielatel TEXT,
+                    predmet TEXT,
+                    dopyt_id INTEGER,
+                    spracovane_at TEXT
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dopyty_notifikacie (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    notif_key TEXT UNIQUE,
+                    dopyt_id INTEGER,
+                    zona TEXT DEFAULT 'ZLTA',
+                    titulok TEXT,
+                    sprava TEXT,
+                    precitane INTEGER DEFAULT 0,
+                    vytvorene_at TEXT
+                )
+                """
+            )
+            # Bezpečné doplnenie prípadných chýbajúcich stĺpcov pri staršej DB schéme
+            cur.execute("PRAGMA table_info(dopyty)")
+            existujuce_stlpce = {row[1] for row in cur.fetchall()}
+            pozadovane_stlpce = {
+                "message_id": "TEXT",
+                "thread_key": "TEXT",
+                "datum_vytvorenia": "TEXT",
+                "datum_akcie": "TEXT",
+                "partner": "TEXT",
+                "miesto": "TEXT",
+                "krajina": "TEXT DEFAULT 'SR'",
+                "mena": "TEXT DEFAULT 'EUR'",
+                "sluzby": "TEXT",
+                "hodiny": "REAL DEFAULT 6.0",
+                "celkova_suma": "REAL DEFAULT 0.0",
+                "stav": "TEXT DEFAULT 'ZLTA'",
+                "zona": "TEXT DEFAULT 'ZLTA'",
+                "poznamka": "TEXT",
+                "celodenny_kontext": "TEXT DEFAULT ''",
+            }
+            for stlpec, typ_sql in pozadovane_stlpce.items():
+                if stlpec not in existujuce_stlpce:
+                    cur.execute(f"ALTER TABLE dopyty ADD COLUMN {stlpec} {typ_sql}")
+
             conn.commit()
+        finally:
+            conn.close()
+
+
+def _urci_zonu_dopytu(
+    partner: str | None,
+    datum_akcie: str | None,
+    miesto: str | None,
+    hodiny: float,
+    text_spojeny: str = "",
+    aktualny_stav: str = "",
+) -> tuple[str, list[str]]:
+    """Určí zónu semafora (ČERVENÁ, ORANŽOVÁ, ŽLTÁ, ZELENÁ) a zoznam chýbajúcich/rizikových bodov."""
+    vyhodnotenie = vyhodnot_text_sondara("", f"{partner or ''} {miesto or ''} {text_spojeny or ''}")
+    dovody: list[str] = []
+
+    if vyhodnotenie["krizove_slova"] or "CERVEN" in str(aktualny_stav or "").upper():
+        dovody.append("Detekovaný akútny/krízový signál alebo výnimka z pravidla.")
+        return "CERVENA", dovody
+
+    chybajuce: list[str] = []
+    if not (partner or "").strip() or partner.strip().lower() in {"neznáma organizácia", "neznama organizacia", "-"}:
+        chybajuce.append("partner/organizácia")
+    if not (datum_akcie or "").strip():
+        chybajuce.append("dátum akcie")
+    if not (miesto or "").strip():
+        chybajuce.append("miesto/trasa")
+    if float(hodiny or 0.0) <= 0.0:
+        chybajuce.append("rozsah hodín")
+
+    if chybajuce:
+        dovody.append("Chýba: " + ", ".join(chybajuce))
+        return "ORANZOVA", dovody
+
+    if str(aktualny_stav or "").upper() in {"ZELENA", "SCHVÁLENÉ", "SCHVALENE", "UZAVRETÉ", "UZAVRETE"}:
+        return "ZELENA", ["Komplet spracované a potvrdené."]
+
+    dovody.append("Kľúčové údaje prítomné — pripravené na doladenie a celodenný kontext.")
+    return "ZLTA", dovody
+
+
+def _zapis_notifikaciu(
+    dopyt_id: int | None,
+    zona: str,
+    titulok: str,
+    sprava: str,
+    notif_key: str | None = None,
+) -> None:
+    """Zapíše notifikáciu bez duplicity (len pri reálnych podnetoch / zmenách)."""
+    init_db()
+    key = notif_key or hashlib.sha256(
+        f"{dopyt_id}|{zona}|{titulok}|{sprava}".encode("utf-8")
+    ).hexdigest()[:24]
+    with _DB_LOCK:
+        conn = get_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO dopyty_notifikacie
+                (notif_key, dopyt_id, zona, titulok, sprava, precitane, vytvorene_at)
+                VALUES (?, ?, ?, ?, ?, 0, ?)
+                """,
+                (
+                    key,
+                    dopyt_id,
+                    zona,
+                    titulok,
+                    sprava,
+                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _spust_zapis_do_gcal_po_zelenej(dopyt_id: int, zaznam: dict[str, Any]) -> str:
+    """Bezpečný hook pre zápis do Google Kalendára po schválení ZELENEJ zóny."""
+    try:
+        import gcal_sync_modul  # type: ignore[import-not-found]
+        for fn_name in ("uloz_dopyt_do_kalendara", "vytvor_udalost_z_dopytu", "sync_dopyt"):
+            fn = getattr(gcal_sync_modul, fn_name, None)
+            if callable(fn):
+                fn(dopyt_id, zaznam)
+                return f"Zapísané do Google Kalendára (dopyt #{dopyt_id})."
     except Exception:
         pass
+    return f"Dopyt #{dopyt_id} je v ZELENEJ zóne (pripravené na synchronizáciu s Google Kalendárom)."
 
 
-def decode_str(s: Any) -> str:
-    if not s:
-        return ""
-    decoded_list = decode_header(s)
-    result = ""
-    for text, encoding in decoded_list:
-        if isinstance(text, bytes):
-            if encoding:
+# ==============================================================================
+# SONDÁR — KONTROLA SCHRÁNKY, VLÁKIEN, DUPLICÍT A VALIDÁTORA
+# ==============================================================================
+def _vypocitaj_msg_hash(message_id: str, sender: str, subject: str, date_str: str) -> str:
+    raw = f"{message_id.strip()}|{sender.strip().lower()}|{subject.strip().lower()}|{date_str.strip()}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _je_uz_spracovane(msg_hash: str, message_id: str) -> bool:
+    init_db()
+    with _DB_LOCK:
+        conn = get_connection()
+        try:
+            cur = conn.cursor()
+            row = cur.execute(
+                "SELECT 1 FROM sondar_spracovane_spravy WHERE msg_hash = ? LIMIT 1",
+                (msg_hash,),
+            ).fetchone()
+            if row:
+                return True
+            if message_id:
+                row_mid = cur.execute(
+                    "SELECT 1 FROM sondar_spracovane_spravy WHERE message_id = ? LIMIT 1",
+                    (message_id,),
+                ).fetchone()
+                if row_mid:
+                    return True
+            return False
+        finally:
+            conn.close()
+
+
+def _oznac_spravu_ako_spracovanu(
+    msg_hash: str,
+    message_id: str,
+    sender: str,
+    subject: str,
+    dopyt_id: int | None,
+) -> None:
+    init_db()
+    with _DB_LOCK:
+        conn = get_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO sondar_spracovane_spravy
+                (msg_hash, message_id, odosielatel, predmet, dopyt_id, spracovane_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    msg_hash,
+                    message_id,
+                    sender,
+                    subject,
+                    dopyt_id,
+                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _spracuj_alebo_pripoj_dopyt(
+    *,
+    sender: str,
+    subject: str,
+    body: str,
+    message_id: str = "",
+    datum_akcie: str | None = None,
+    partner: str | None = None,
+    miesto: str | None = None,
+    krajina: str | None = None,
+    mena: str | None = None,
+    hodiny: float | None = None,
+    celodenny_kontext: str = "",
+    validator: Any = None,
+) -> tuple[str, int]:
+    """Vytvorí nový dopyt alebo pripojí odpoveď k existujúcemu vláknu. Vráti ('NEW'|'THREAD'|'SKIP', id)."""
+    init_db()
+    spojeny_text = f"{subject or ''}\n{body or ''}".strip()
+    vyhodnotenie = vyhodnot_text_sondara(subject, body)
+    if not vyhodnotenie["je_relevantny"]:
+        return "SKIP", 0
+
+    det_krajina, det_mena, det_miesto = _detekuj_krajinu_menu_a_miesto(
+        f"{partner or ''} {miesto or ''} {spojeny_text}"
+    )
+    final_krajina = (krajina or det_krajina or "SR").strip()
+    final_mena = (mena or det_mena or ("CZK" if final_krajina == "ČR" else "EUR")).strip()
+    final_miesto = (miesto or det_miesto or "").strip()
+    final_partner = (partner or sender or "Neznáma organizácia").strip()
+    final_hodiny = float(hodiny if hodiny is not None else _extrahuj_hodiny(spojeny_text, 6.0))
+    final_datum = (datum_akcie or _extrahuj_datum_akcie(spojeny_text)).strip()
+
+    # Odhad sumy z cenníka podľa krajiny a služby (ak nie je zadaná priamo)
+    sadzby_krajiny = HODINOVE_SADZBY.get("ČR" if final_mena == "CZK" else "SR", HODINOVE_SADZBY["SR"])
+    sadzba = sadzby_krajiny.get("Supervízia", 55.0)
+    if "kriz" in vyhodnotenie["normalizovany_text"]:
+        sadzba = sadzby_krajiny.get("Krízová intervencia", sadzba)
+    elif "vzdelav" in vyhodnotenie["normalizovany_text"] or "kurz" in vyhodnotenie["normalizovany_text"]:
+        sadzba = sadzby_krajiny.get("Vzdelávanie / Kurz", sadzba)
+    elif "konzultac" in vyhodnotenie["normalizovany_text"]:
+        sadzba = sadzby_krajiny.get("Konzultácia v teréne", sadzba)
+    suma = round(final_hodiny * sadzba, 2)
+
+    # Voliteľný audit cez EtienAsistentValidator (s bezpečným fallbackom)
+    if validator is not None:
+        for fn_name in ("skontroluj_dopyt", "audit_dopytu", "vyhodnot"):
+            fn = getattr(validator, fn_name, None)
+            if callable(fn):
                 try:
-                    result += text.decode(encoding)
-                except Exception:
-                    result += text.decode("utf-8", errors="ignore")
-            else:
-                result += text.decode("utf-8", errors="ignore")
-        else:
-            result += str(text)
-    return result
-
-
-def get_email_body(msg: Any) -> str:
-    body = ""
-    if msg.is_multipart():
-        for part in msg.walk():
-            if part.get_content_type() == "text/plain" and "attachment" not in str(part.get("Content-Disposition")):
-                try:
-                    payload = part.get_payload(decode=True)
-                    if payload is not None:
-                        body = payload.decode("utf-8", errors="ignore")
-                        break
+                    fn(
+                        {
+                            "partner": final_partner,
+                            "miesto": final_miesto,
+                            "krajina": final_krajina,
+                            "mena": final_mena,
+                            "hodiny": final_hodiny,
+                            "datum_akcie": final_datum,
+                            "text": spojeny_text,
+                        }
+                    )
                 except Exception:
                     pass
-    else:
+                break
+
+    cisty_predmet = re.sub(r"^(re|fw|fwd)\s*:\s*", "", subject or "", flags=re.IGNORECASE).strip()
+    thread_key = ocisti_a_normalizuj_text(cisty_predmet or final_partner)[:120]
+
+    zona, dovody = _urci_zonu_dopytu(
+        partner=final_partner,
+        datum_akcie=final_datum,
+        miesto=final_miesto,
+        hodiny=final_hodiny,
+        text_spojeny=spojeny_text,
+        aktualny_stav="CERVENA" if vyhodnotenie["krizove_slova"] else "",
+    )
+
+    with _DB_LOCK:
+        conn = get_connection()
         try:
-            payload = msg.get_payload(decode=True)
-            if payload is not None:
-                body = payload.decode("utf-8", errors="ignore")
-        except Exception:
-            pass
-    return body
+            cur = conn.cursor()
+            existujuci = None
+            if thread_key:
+                existujuci = cur.execute(
+                    "SELECT id, poznamka, stav, zona FROM dopyty WHERE thread_key = ? ORDER BY id DESC LIMIT 1",
+                    (thread_key,),
+                ).fetchone()
+
+            if existujuci:
+                dopyt_id = int(existujuci["id"])
+                nova_poznamka = (
+                    f"{existujuci['poznamka'] or ''}\n--- Aktualizácia ({datetime.now().strftime('%Y-%m-%d %H:%M')}) ---\n{spojeny_text[:1500]}"
+                ).strip()
+                nova_zona = "CERVENA" if vyhodnotenie["krizove_slova"] else (
+                    existujuci["zona"] if existujuci["zona"] == "ZELENA" else zona
+                )
+                cur.execute(
+                    """
+                    UPDATE dopyty
+                    SET datum_akcie = ?, miesto = ?, krajina = ?, mena = ?,
+                        hodiny = ?, celkova_suma = ?, stav = ?, zona = ?, poznamka = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        final_datum,
+                        final_miesto or "",
+                        final_krajina,
+                        final_mena,
+                        final_hodiny,
+                        suma,
+                        nova_zona,
+                        nova_zona,
+                        nova_poznamka,
+                        dopyt_id,
+                    ),
+                )
+                conn.commit()
+                if nova_zona == "CERVENA":
+                    _zapis_notifikaciu(
+                        dopyt_id=dopyt_id,
+                        zona="CERVENA",
+                        titulok=f"Kríza / pravidlo vo vlákne #{dopyt_id}",
+                        sprava="; ".join(dovody),
+                        notif_key=f"thread-red-{dopyt_id}-{hashlib.sha256(spojeny_text.encode('utf-8')).hexdigest()[:10]}",
+                    )
+                return "THREAD", dopyt_id
+
+            teraz = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            sluzby_popis = (subject or spojeny_text.splitlines()[0] if spojeny_text else "Dopyt z komunikácie")[:200]
+            poznamka = f"ID: {message_id}\nOd: {sender}\n\n{body or subject}".strip()
+
+            cur.execute(
+                """
+                INSERT INTO dopyty (
+                    message_id, thread_key, datum_vytvorenia, datum_akcie,
+                    partner, miesto, krajina, mena, sluzby, hodiny,
+                    celkova_suma, stav, zona, poznamka, celodenny_kontext
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    message_id,
+                    thread_key,
+                    teraz,
+                    final_datum,
+                    final_partner,
+                    final_miesto,
+                    final_krajina,
+                    final_mena,
+                    sluzby_popis,
+                    final_hodiny,
+                    suma,
+                    zona,
+                    zona,
+                    poznamka,
+                    celodenny_kontext,
+                ),
+            )
+            dopyt_id = int(cur.lastrowid)
+            conn.commit()
+
+            if zona == "CERVENA":
+                _zapis_notifikaciu(
+                    dopyt_id=dopyt_id,
+                    zona="CERVENA",
+                    titulok=f"ČERVENÁ zóna: {final_partner}",
+                    sprava="; ".join(dovody) or "Vyžaduje okamžitú pozornosť.",
+                    notif_key=f"new-red-{dopyt_id}",
+                )
+            elif zona == "ORANZOVA":
+                _zapis_notifikaciu(
+                    dopyt_id=dopyt_id,
+                    zona="ORANZOVA",
+                    titulok=f"Doplniť údaje: {final_partner}",
+                    sprava="; ".join(dovody),
+                    notif_key=f"new-orange-{dopyt_id}",
+                )
+
+            return "NEW", dopyt_id
+        finally:
+            conn.close()
 
 
-def semanticka_kontrola_validatora(subject: Any, body: Any) -> bool:
-    """
-    Sémantický validátor: Overuje, či text správy reálne obsahuje
-    prvky vyjednávania o čase, termíne, službe, výjazde, ubytovaní alebo cene.
-    """
-    celkovy_text = f"{subject or ''} {body or ''}".lower()
-    klucove_slova = [
-        "supervízia",
-        "supervizia",
-        "vzdelávanie",
-        "vzdelavanie",
-        "termin",
-        "termín",
-        "čas",
-        "hodin",
-        "cena",
-        "ubytovanie",
-        "vyjazd",
-        "výjazd",
-        "dohoda",
-        "potvrdiť",
-        "objednávka",
-        "konzultácia",
-        "kríza",
-        "kriza",
-    ]
-    return any(slovo in celkovy_text for slovo in klucove_slova)
-
-
-def _detekuj_partnera_a_krajinu(text_spojeny: str, validator: EtienAsistentValidator) -> tuple[str, str, str]:
-    low = str(text_spojeny or "").lower()
-
-    for p in PARTNERI_SR:
-        if p.lower() in low:
-            return p, "SR", "EUR"
-    for p in PARTNERI_CZ:
-        if p.lower() in low:
-            return p, "ČR", "CZK"
-
-    for tok in ["partizánske", "jelka", "piešťany", "pezinok", "trnava", "nitra", "bratislava"]:
-        if tok in low:
-            return tok.capitalize(), "SR", "EUR"
-
-    for tok in ["praha", "brno", "ostrava", "kč", "czk"]:
-        if tok in low:
-            return "Klient ČR" if tok in {"kč", "czk"} else tok.capitalize(), "ČR", "CZK"
-
-    if hasattr(validator, "navrhni_podla_partnera"):
-        try:
-            navrh = validator.navrhni_podla_partnera(text_spojeny)
-            if isinstance(navrh, dict) and navrh.get("najdeny", True):
-                kraj = str(navrh.get("krajina") or "SR")
-                mena = "CZK" if any(x in kraj.upper() for x in ["ČR", "CZ", "ČESK"]) else "EUR"
-                p_nazov = str(navrh.get("partner_nazov") or navrh.get("partner") or "Neznáma organizácia")
-                return p_nazov, ("ČR" if mena == "CZK" else "SR"), mena
-        except Exception:
-            pass
-
-    return "Neznáma organizácia", "SR", "EUR"
-
-
-def skontrolovat_imap_schranku(validator: EtienAsistentValidator | None = None) -> str:
-    """
-    Sondár: Prehľadá schránku za posledné 24 hodín (s ochranou proti duplicite podľa Message-ID),
-    spojí vlákna, určí zónu semafora, zapíše notifikáciu a spustí audit validátora.
-    """
+def skontrolovat_imap_schranku(
+    validator: Any = None,
+    okno_hodin: int = 24,
+) -> str:
+    """Sondár: Prehľadá schránku za posledné okno_hodin (ignoruje stav prečítania), overí duplicity a spojí vlákna."""
+    global _LAST_STATUS_MSG, _LAST_AUTO_CHECK_TS
     init_db()
-    val = validator or EtienAsistentValidator()
+    _LAST_AUTO_CHECK_TS = time.time()
 
-    imap_server = os.getenv("ETIEN_IMAP_SERVER", "imap.gmail.com")
-    email_user = os.getenv("ETIEN_IMAP_EMAIL", "stefan.sarkozy@gmail.com")
-    email_pass = os.getenv("ETIEN_IMAP_PASS", os.getenv("EMAIL_APP_PASS", ""))
+    imap_host = (os.getenv("ETIEN_IMAP_HOST") or "imap.gmail.com").strip()
+    imap_user = (os.getenv("ETIEN_IMAP_USER") or os.getenv("EMAIL_USER") or "").strip()
+    imap_pass = (
+        os.getenv("ETIEN_IMAP_PASS")
+        or os.getenv("EMAIL_APP_PASS")
+        or os.getenv("ETIEN_EMAIL_PASS")
+        or ""
+    ).strip()
 
-    if not email_pass:
-        return "ℹ️ 24/7 tichý režim: chýba heslo/App Password v premennej prostredia (`ETIEN_IMAP_PASS` alebo `EMAIL_APP_PASS`)."
+    if not imap_user or not imap_pass:
+        msg = (
+            "ℹ️ Sondár bežal v lokálnom režime (nie sú nastavené premenné ETIEN_IMAP_USER / ETIEN_IMAP_PASS). "
+            "Zóna semafora, duplicity aj notifikácie sú aktívne."
+        )
+        _LAST_STATUS_MSG = msg
+        return msg
+
+    val = validator
+    if val is None and EtienAsistentValidator is not None:
+        try:
+            val = EtienAsistentValidator()
+        except Exception:
+            val = None
+
+    pridane_count = 0
+    aktualizovane_count = 0
+    preskocene_count = 0
 
     mail: imaplib.IMAP4_SSL | None = None
     try:
-        mail = imaplib.IMAP4_SSL(imap_server)
-        mail.login(email_user, email_pass)
-        mail.select("inbox")
+        mail = imaplib.IMAP4_SSL(imap_host)
+        mail.login(imap_user, imap_pass)
+        mail.select("INBOX")
 
-        now_dt = dt.datetime.now()
-        date_since = (now_dt - dt.timedelta(days=1)).strftime("%d-%b-%Y")
-        status, messages = mail.search(None, f"(SINCE {date_since})")
-        if status != "OK" or not messages or not messages[0]:
-            return "ℹ️ V schránke neboli nájdené nové správy na spracovanie."
+        since_date = (datetime.now() - timedelta(hours=max(1, int(okno_hodin)))).strftime("%d-%b-%Y")
+        status, data = mail.search(None, f'(SINCE "{since_date}")')
+        if status != "OK" or not data or not data[0]:
+            msg = f"✅ Schránka skontrolovaná (okno {okno_hodin} h). Nové dopyty: 0 | Aktualizované vlákna: 0"
+            _LAST_STATUS_MSG = msg
+            return msg
 
-        pridane_count = 0
-        aktualizovane_count = 0
-        vynimky_count = 0
-        hranica_okno = now_dt - dt.timedelta(hours=24)
-        dnes_datum = now_dt.strftime("%Y-%m-%d")
-        dnes_cas = now_dt.strftime("%Y-%m-%d %H:%M")
+        msg_nums = data[0].split()
+        for num in msg_nums:
+            st_fetch, msg_data = mail.fetch(num, "(RFC822)")
+            if st_fetch != "OK" or not msg_data:
+                continue
+            raw_bytes: bytes | None = None
+            for part in msg_data:
+                if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], (bytes, bytearray)):
+                    raw_bytes = bytes(part[1])
+                    break
+            if not raw_bytes:
+                continue
 
-        with get_connection() as conn:
-            cursor = conn.cursor()
+            parsed = email.message_from_bytes(raw_bytes)
+            message_id = str(parsed.get("Message-ID") or "").strip()
+            sender = _decode_mime_header(parsed.get("From"))
+            subject = _decode_mime_header(parsed.get("Subject"))
+            date_hdr = str(parsed.get("Date") or "").strip()
+            body = _extract_email_body(parsed)
 
-            for num in messages[0].split():
-                fetch_status, data = mail.fetch(num, "(RFC822)")
-                if fetch_status != "OK" or not data:
-                    continue
+            msg_hash = _vypocitaj_msg_hash(message_id, sender, subject, date_hdr)
+            if _je_uz_spracovane(msg_hash, message_id):
+                preskocene_count += 1
+                continue
 
-                for response_part in data:
-                    if not isinstance(response_part, tuple):
-                        continue
+            vysledok, dopyt_id = _spracuj_alebo_pripoj_dopyt(
+                sender=sender,
+                subject=subject,
+                body=body,
+                message_id=message_id,
+                validator=val,
+            )
+            _oznac_spravu_ako_spracovanu(
+                msg_hash=msg_hash,
+                message_id=message_id,
+                sender=sender,
+                subject=subject,
+                dopyt_id=dopyt_id if dopyt_id else None,
+            )
+            if vysledok == "NEW":
+                pridane_count += 1
+            elif vysledok == "THREAD":
+                aktualizovane_count += 1
 
-                    msg = email.message_from_bytes(response_part[1])
-                    raw_msg_id = str(msg.get("Message-ID") or "").strip()
-                    msg_id = raw_msg_id if raw_msg_id else f"generated-{num.decode('utf-8', errors='ignore')}"
-
-                    cursor.execute("SELECT id FROM dopyty WHERE message_id = ?", (msg_id,))
-                    if cursor.fetchone():
-                        continue
-
-                    msg_date_str = msg.get("Date")
-                    if msg_date_str:
-                        try:
-                            msg_dt = parsedate_to_datetime(msg_date_str)
-                            if msg_dt.tzinfo is not None:
-                                msg_dt = msg_dt.astimezone().replace(tzinfo=None)
-                            if msg_dt < hranica_okno:
-                                continue
-                        except Exception:
-                            pass
-
-                    subject = decode_str(msg.get("Subject", "Bez predmetu"))
-                    sender = decode_str(msg.get("From", "Neznámy"))
-                    body = get_email_body(msg)
-
-                    if not semanticka_kontrola_validatora(subject, body):
-                        continue
-
-                    cisty_predmet = (
-                        subject.replace("Re:", "").replace("RE:", "").replace("Fwd:", "").replace("FWD:", "").strip()
-                    )
-                    org_detekovana, krajina, mena = _detekuj_partnera_a_krajinu(
-                        f"{sender} {subject} {body}", val
-                    )
-
-                    audit: dict[str, Any] = {}
-                    if hasattr(val, "audit_request"):
-                        try:
-                            audit = val.audit_request(
-                                f"{org_detekovana} {subject} {body}",
-                                6.0,
-                                now_dt.date(),
-                                subject,
-                                krajina,
-                            ) or {}
-                        except Exception:
-                            audit = {}
-
-                    ma_vynimku = bool(audit.get("requires_override"))
-                    stav_dopytu = "VÝNIMKA – NA SCHVÁLENIE" if ma_vynimku else "VYJEDNÁVANIE"
-                    if ma_vynimku:
-                        vynimky_count += 1
-
-                    if hasattr(val, "ucis_sa_z_interakcie"):
-                        try:
-                            val.ucis_sa_z_interakcie(
-                                org_detekovana,
-                                org_detekovana,
-                                subject,
-                                6.0,
-                                krajina,
-                            )
-                        except Exception:
-                            pass
-
-                    cursor.execute(
-                        "SELECT id, stav FROM dopyty WHERE thread_subject = ? AND stav != 'UZAVRETÉ' ORDER BY id DESC LIMIT 1",
-                        (cisty_predmet,),
-                    )
-                    existujuce_vlakno = cursor.fetchone()
-
-                    if existujuce_vlakno:
-                        vlakno_id = int(existujuce_vlakno[0])
-                        cursor.execute(
-                            """
-                            UPDATE dopyty
-                            SET text = COALESCE(text, '') || ? || ?,
-                                stav = ?,
-                                krajina = ?,
-                                mena = ?
-                            WHERE id = ?
-                            """,
-                            (
-                                f"\n\n--- NOVÁ SPRÁVA VO VLÁKNE ({dnes_cas}) ---\n",
-                                body,
-                                stav_dopytu,
-                                krajina,
-                                mena,
-                                vlakno_id,
-                            ),
-                        )
-                        aktualizovane_count += 1
-                        zona_v, chyby_v = _urci_zonu_dopytu(
-                            org_detekovana, cisty_predmet, dnes_datum, stav_dopytu, body, audit
-                        )
-                        _zapis_notifikaciu(
-                            zona=zona_v,
-                            typ_udalosti="NOVÁ SPRÁVA VO VLÁKNE",
-                            titulok=f"Vlákno #{vlakno_id}: {cisty_predmet}",
-                            sprava=(
-                                f"Pribudla správa od {sender} ({org_detekovana}). "
-                                + (f"Chýba: {', '.join(chyby_v)}." if chyby_v else "Pripravené na posúdenie.")
-                            ),
-                            dopyt_id=vlakno_id,
-                            poslat_externu=(zona_v == "ČERVENÁ"),
-                        )
-                    else:
-                        cursor.execute(
-                            """
-                            INSERT INTO dopyty (
-                                message_id, thread_subject, datum_vytvorenia, datum_akcie,
-                                odosielatel, predmet, text, stav, org, miesto,
-                                sluzby, celkova_suma, hodiny, mena, krajina
-                            )
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 6.0, ?, ?)
-                            """,
-                            (
-                                msg_id,
-                                cisty_predmet,
-                                dnes_cas,
-                                dnes_datum,
-                                sender,
-                                subject,
-                                body,
-                                stav_dopytu,
-                                org_detekovana,
-                                org_detekovana,
-                                subject,
-                                mena,
-                                krajina,
-                            ),
-                        )
-                        new_d_id = int(cursor.lastrowid) if cursor.lastrowid is not None else None
-                        pridane_count += 1
-                        zona_n, chyby_n = _urci_zonu_dopytu(
-                            org_detekovana, cisty_predmet, dnes_datum, stav_dopytu, body, audit
-                        )
-                        _zapis_notifikaciu(
-                            zona=zona_n,
-                            typ_udalosti="NOVÝ DOPYT",
-                            titulok=f"Dopyt #{new_d_id or ''}: {org_detekovana} – {cisty_predmet}",
-                            sprava=(
-                                f"Nová požiadavka od {sender} ({krajina}/{mena}). "
-                                + (f"Treba doplniť: {', '.join(chyby_n)}." if chyby_n else "Základné údaje sú prítomné.")
-                            ),
-                            dopyt_id=new_d_id,
-                            poslat_externu=(zona_n == "ČERVENÁ"),
-                        )
-
-            conn.commit()
-
-        return (
-            f"✅ Schránka skontrolovaná. Nové dopyty: {pridane_count} | "
-            f"Aktualizované vlákna: {aktualizovane_count} | Výnimky na posúdenie: {vynimky_count}"
+        msg = (
+            f"✅ Schránka skontrolovaná (okno {okno_hodin} h, vrátane prečítaných). "
+            f"Nové dopyty: {pridane_count} | Aktualizované vlákna: {aktualizovane_count} | Preskočené: {preskocene_count}"
         )
-
-    except Exception as e:
-        return f"❌ Chyba pri komunikácii: {e}"
+        _LAST_STATUS_MSG = msg
+        return msg
+    except Exception as exc:
+        msg = f"⚠️ Chyba pri kontrole schránky: {exc}"
+        _LAST_STATUS_MSG = msg
+        return msg
     finally:
         if mail is not None:
             try:
@@ -719,10 +893,11 @@ def skontrolovat_imap_schranku(validator: EtienAsistentValidator | None = None) 
                 pass
 
 
+# ==============================================================================
+# 24/7 VLÁKNO NA POZADÍ (PREDVOLENE KAŽDÉ 2 HODINY = 7200 SEKÚND)
+# ==============================================================================
 def _24_7_cyklus_krok() -> None:
-    """Jeden autonómny cyklus na pozadí (každé 2 hodiny štandardne)."""
-    global _LAST_AUTO_CHECK_TS
-    _LAST_AUTO_CHECK_TS = time.time()
+    """Jeden autonómny cyklus na pozadí."""
     try:
         skontrolovat_imap_schranku()
     except Exception:
@@ -745,7 +920,7 @@ def _spusti_24_7_pozadie(interval_sekundy: int | None = None) -> None:
 
     env_interval = os.getenv("ETIEN_POLL_INTERVAL_SEC", "").strip()
     if interval_sekundy is not None:
-        raw_sec = interval_sekundy
+        raw_sec = int(interval_sekundy)
     elif env_interval.isdigit():
         raw_sec = int(env_interval)
     else:
@@ -764,397 +939,268 @@ def _spusti_24_7_pozadie(interval_sekundy: int | None = None) -> None:
         vlakno.start()
 
 
+# ==============================================================================
+# STREAMLIT ROZHRANIE MODULU DOPYTY
+# ==============================================================================
 def render() -> None:
+    """Vykreslí sekciu 24/7 Sondár, Zóny Semafora, Notifikácie a správu dopytov."""
     _spusti_24_7_pozadie()
     init_db()
-    validator = EtienAsistentValidator()
 
-    if "vybrany_dopyt_id" not in st.session_state:
-        st.session_state["vybrany_dopyt_id"] = None
-
-    st.markdown(
-        """
-        <div class="neuro-banner">
-            <h2 style="color: #ffffff !important; margin-bottom: 0.5rem; font-size: 1.8rem;">📥 24/7 Sondár, Zóny Semafora & Notifikácie Dopytov</h2>
-            <p style="color: #e2e8f0 !important; font-size: 1.05rem; margin-bottom: 0.4rem;">
-                🟠 Doplniť chýbajúce → automaticky 🟡 Doladenie & návrhy (vrátane celého dňa) → 🟢 Komplet spracované + zápis do kalendára • 🔴 Reálna kríza / pravidlo.
-            </p>
-        </div>
-        """,
-        unsafe_allow_html=True,
+    st.markdown("## 📡 24/7 Sondár, Zóny Semafora & Notifikácie Dopytov")
+    st.caption(
+        "🟠 Doplniť chýbajúce → automaticky 🟡 Doladenie & návrhy (vrátane celého dňa) → "
+        "🟢 Komplet spracované + zápis do kalendára • 🔴 Reálna kríza / pravidlo"
     )
 
-    # 1. Panel notifikácií s preklikom na konkrétny dopyt
-    neprecitane = _nacitaj_notifikacie(len_neprecitane=True, limit=15)
+    if _LAST_STATUS_MSG:
+        st.caption(_LAST_STATUS_MSG)
+
+    # 1. Notifikácie
+    with _DB_LOCK:
+        conn = get_connection()
+        try:
+            neprecitane = conn.execute(
+                "SELECT * FROM dopyty_notifikacie WHERE precitane = 0 ORDER BY id DESC"
+            ).fetchall()
+        finally:
+            conn.close()
+
     with st.expander(f"🔔 Notifikácie ({len(neprecitane)} neprečítaných)", expanded=len(neprecitane) > 0):
         if not neprecitane:
-            st.caption("Žiadne nové neprečítané notifikácie – pokojný režim.")
+            st.write("Žiadne neprečítané notifikácie.")
         else:
-            _, c_n2 = st.columns([4, 1])
-            with c_n2:
-                if st.button("✓ Všetky vybavené", key="btn_notif_all_read", use_container_width=True):
-                    _oznac_notifikaciu_precitanu(None)
-                    st.rerun()
-            for nf in neprecitane:
-                z_icon = {"ČERVENÁ": "🔴", "ORANŽOVÁ": "🟠", "ŽLTÁ": "🟡", "ZELENÁ": "🟢"}.get(nf["zona"], "🟡")
-                nc1, nc2, nc3 = st.columns([4.5, 1.3, 0.7])
-                with nc1:
-                    st.markdown(f"{z_icon} **{nf['titulok']}** *({nf['vytvorene']} – {nf['typ_udalosti']})*")
-                    st.caption(nf["sprava"])
-                with nc2:
-                    if nf["dopyt_id"]:
-                        if st.button("Otvoriť dopyt", key=f"btn_notif_open_{nf['id']}", use_container_width=True):
-                            st.session_state["vybrany_dopyt_id"] = int(nf["dopyt_id"])
-                            _oznac_notifikaciu_precitanu(nf["id"])
-                            st.rerun()
-                with nc3:
-                    if st.button("OK", key=f"btn_notif_ok_{nf['id']}", use_container_width=True):
-                        _oznac_notifikaciu_precitanu(nf["id"])
+            for n in neprecitane:
+                row_dict = dict(n)
+                nid = int(row_dict["id"])
+                did = row_dict.get("dopyt_id")
+                zona = str(row_dict.get("zona") or "ZLTA")
+                ikona = ZONY_SEMAFORA.get(zona, ZONY_SEMAFORA["ZLTA"])["ikona"]
+                c1, c2, c3 = st.columns([5, 1.5, 1.5])
+                with c1:
+                    st.markdown(f"**{ikona} {row_dict.get('titulok') or 'Upozornenie'}** — {row_dict.get('sprava') or ''}")
+                with c2:
+                    if did and st.button("Otvoriť dopyt", key=f"open_notif_{nid}"):
+                        st.session_state["vybrany_dopyt_id"] = int(did)
+                        st.rerun()
+                with c3:
+                    if st.button("Označiť prečítané", key=f"read_notif_{nid}"):
+                        with _DB_LOCK:
+                            c_upd = get_connection()
+                            try:
+                                c_upd.execute(
+                                    "UPDATE dopyty_notifikacie SET precitane = 1 WHERE id = ?",
+                                    (nid,),
+                                )
+                                c_upd.commit()
+                            finally:
+                                c_upd.close()
                         st.rerun()
 
-    col_b1, col_b2 = st.columns([2, 1])
-    with col_b1:
-        if st.button("🔄 Spustiť kontrolu schránky a vlákien (Sondár)", use_container_width=True, type="primary"):
-            vysledok = skontrolovat_imap_schranku(validator=validator)
-            if "✅" in vysledok:
-                st.success(vysledok)
-            else:
-                st.warning(vysledok)
+    # 2. Tlačidlo ručného spustenia Sondára
+    col_btn, col_info = st.columns([2, 3])
+    with col_btn:
+        if st.button("🔄 Spustiť kontrolu schránky a vlákien (Sondár)", type="primary"):
+            vysledok_text = skontrolovat_imap_schranku()
+            st.success(vysledok_text)
             st.rerun()
-    with col_b2:
-        st.caption("24/7 automatika: cyklus každé 2 h • okno 24 h • bez duplicít")
+    with col_info:
+        st.caption("24/7 automatika: cyklus každé 2 h • okno 24 h • bez duplicít (vrátane prečítaných)")
 
-    st.markdown("---")
+    st.divider()
+
+    # 3. Nový dopyt (SMS, e-mail alebo akákoľvek správa – jeden formulár)
     st.markdown("### ✍️ Nový dopyt (SMS, e-mail alebo akákoľvek správa – jeden formulár)")
+    with st.form("novy_dopyt_formular", clear_on_submit=True):
+        f_col1, f_col2, f_col3 = st.columns(3)
+        with f_col1:
+            krajina = st.selectbox("Krajina / jurisdikcia", ["SR", "ČR"], index=0)
+        with f_col2:
+            partner = st.text_input("Partner / organizácia", placeholder="napr. DSS Partizánske / Klient ČR")
+        with f_col3:
+            miesto = st.text_input("Miesto / trasa", placeholder="napr. Partizánske, Jelka, Brno...")
 
-    kraj_volba = st.radio("Krajina / jurisdikcia:", ["🇸🇰 SR (EUR)", "🇨🇿 ČR (CZK)"], horizontal=True)
-    je_cr = "ČR" in kraj_volba
-    krajina = "ČR" if je_cr else "SR"
-    mena = "CZK" if je_cr else "EUR"
-    partner_ponuka = ["-- Vlastný / nový partner --"] + (PARTNERI_CZ if je_cr else PARTNERI_SR)
+        f_col4, f_col5, f_col6 = st.columns(3)
+        with f_col4:
+            datum_akcie = st.text_input("Dátum akcie (RRRR-MM-DD)", value=datetime.now().strftime("%Y-%m-%d"))
+        with f_col5:
+            hodiny = st.number_input("Rozsah hodín", min_value=0.0, max_value=40.0, value=6.0, step=0.5)
+        with f_col6:
+            celodenny = st.text_input("Celodenný kontext dňa", placeholder="napr. voľné dopoludnie / nadväzný výjazd")
 
-    partner_vyber = st.selectbox("Partner / organizácia:", partner_ponuka)
-    hladany_partner = st.text_input(
-        "Partner / odosielateľ / lokalita (pre návrh z učenia):",
-        value="" if partner_vyber.startswith("--") else partner_vyber,
-        placeholder="Napr. CDR Partizánske, Brno, +421... alebo názov inštitúcie",
-    )
-
-    navrh: dict[str, Any] | None = None
-    if hladany_partner.strip() and hasattr(validator, "navrhni_podla_partnera"):
-        try:
-            res_navrh = validator.navrhni_podla_partnera(hladany_partner)
-            if isinstance(res_navrh, dict) and res_navrh.get("najdeny", True):
-                navrh = res_navrh
-        except Exception:
-            navrh = None
-
-    if navrh:
-        p_nazov = navrh.get("partner_nazov") or navrh.get("partner") or hladany_partner
-        p_sluzba = navrh.get("typ_sluzby") or navrh.get("sluzba") or "Supervízia"
-        p_hod = navrh.get("avg_hodiny") or navrh.get("hodiny") or 6.0
-        p_kraj = navrh.get("krajina") or krajina
-        st.info(
-            f"🧠 **Návrh podľa partnera (`{p_nazov}`)** [{navrh.get('zdroj', 'pamäť')}]: "
-            f"Služba **{p_sluzba}**, odhad **{p_hod} h**, krajina **{p_kraj}**."
+        text_spravy = st.text_area(
+            "Text správy / e-mailu / SMS / poznámky",
+            height=110,
+            placeholder="Vložte text správy alebo požiadavky...",
         )
+        submitted = st.form_submit_button("Uložiť a vyhodnotiť dopyt")
 
-    default_hod = _num((navrh or {}).get("avg_hodiny") or (navrh or {}).get("hodiny"), 6.0)
-    if default_hod <= 0:
-        default_hod = 6.0
-    default_km = _num((navrh or {}).get("km"), 80.0)
-    default_odmena = default_hod * (1250.0 if je_cr else 50.0)
-
-    c1, c2, c3, c4 = st.columns(4)
-    sluzba = c1.selectbox(
-        "Typ služby:",
-        [
-            "Supervízia",
-            "Vzdelávanie / Kurz",
-            "Krízová intervencia",
-            "Konzultácia / Koučing",
-        ],
-    )
-    datum_str = c2.text_input("Dátum akcie (RRRR-MM-DD):", value=dt.datetime.now().strftime("%Y-%m-%d"))
-    cas_akcie_str = c3.text_input("Čas začiatku (HH:MM):", value="09:00")
-    hodiny_in = c4.text_input("Hodiny služby:", value=f"{default_hod:.1f}")
-
-    c5, c6, c7, c8 = st.columns(4)
-    odmena_in = c5.text_input(f"Odmena ({mena}):", value=f"{default_odmena:.2f}")
-    cas_cesta_in = c6.text_input("Čas na ceste (h):", value="1.5")
-    km_in = c7.text_input("Kilometre (km):", value=f"{default_km:.1f}")
-    ubytovanie_in = c8.text_input(f"Ubytovanie ({mena}):", value="0.0")
-
-    predmet_vlakna = st.text_input("Názov vlákna / téma:", placeholder="Napr. Dohoda supervízie")
-    sprava_text = st.text_area(
-        "Text správy / požiadavky (SMS, e-mail alebo poznámka):",
-        height=90,
-        placeholder="Sem vlož alebo napíš text správy bez ohľadu na to, či je to SMS alebo e-mail...",
-    )
-
-    hodiny = max(0.5, _num(hodiny_in, default_hod))
-    odmena = max(0.0, _num(odmena_in, default_odmena))
-    cas_cesta_h = max(0.0, _num(cas_cesta_in, 1.5))
-    km = max(0.0, _num(km_in, default_km))
-    ubytovanie = max(0.0, _num(ubytovanie_in, 0.0))
-    dt_obj = _to_date(datum_str)
-
-    audit: dict[str, Any] = {}
-    if hasattr(validator, "audit_request"):
-        try:
-            audit = validator.audit_request(
-                f"{hladany_partner} {predmet_vlakna} {sprava_text}",
-                hodiny,
-                dt_obj,
-                sluzba,
-                krajina,
-            ) or {}
-        except Exception:
-            audit = {}
-
-    zona_form, chybajuce_polia = _urci_zonu_dopytu(
-        partner_text=hladany_partner,
-        sluzba_text=sluzba,
-        datum_akcie_str=datum_str,
-        stav_text="VYJEDNÁVANIE",
-        text_spravy=sprava_text,
-        audit=audit,
-    )
-
-    if zona_form == "ORANŽOVÁ":
-        st.warning(
-            f"🟠 **Oranžová zóna (chýba údaj):** Doplňte **{', '.join(chybajuce_polia)}** – po doplnení systém automaticky prejde do žltej zóny."
-        )
-    elif zona_form == "ČERVENÁ":
-        st.error("🔴 **Červená zóna:** Zistená kríza / akútny zásah alebo porušenie pravidla – vyžaduje vašu pozornosť / výnimku.")
-    else:
-        st.info("🟡 **Žltá zóna (doladenie & návrhy):** Základné údaje sú doplnené; skontrolujte návrhy a potvrďte posun do zelenej.")
-
-    for w in audit.get("warnings", []):
-        st.warning(w)
-
-    for sp in audit.get("spajanie_navrhy", audit.get("spojenia", [])):
-        st.caption(f"🔗 Nadväzujúca cesta / poznámka: {sp}")
-
-    df_all = _nacitaj_dopyty_df()
-    ine_v_den = _celodenny_kontext(df_all, datum_str)
-    if ine_v_den:
-        st.caption(f"📅 Iné položky v deň `{datum_str[:10]}`: {' | '.join(ine_v_den)}")
-
-    if st.button("💾 Uložiť dopyt do čakárne", type="primary", use_container_width=True):
-        teraz_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
-        celkova_suma = odmena + ubytovanie
-        stav_pri_ulozeni = "VÝNIMKA – NA SCHVÁLENIE" if zona_form == "ČERVENÁ" else "VYJEDNÁVANIE"
-        try:
-            with get_connection() as conn:
-                cur = conn.cursor()
-                cur.execute(
-                    """
-                    INSERT INTO dopyty (
-                        thread_subject, datum_vytvorenia, datum_akcie, odosielatel,
-                        predmet, text, stav, org, miesto, sluzby,
-                        celkova_suma, hodiny, mena, krajina, km, poznamka
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        predmet_vlakna.strip() or sluzba,
-                        teraz_str,
-                        datum_str.strip()[:10],
-                        hladany_partner.strip() or "Manuálny vstup",
-                        predmet_vlakna.strip() or sluzba,
-                        sprava_text.strip(),
-                        stav_pri_ulozeni,
-                        hladany_partner.strip() or "Neznáma organizácia",
-                        hladany_partner.strip() or "Neznáma organizácia",
-                        f"{sluzba} ({cas_akcie_str.strip() or '09:00'})",
-                        celkova_suma,
-                        hodiny,
-                        mena,
-                        krajina,
-                        km,
-                        f"Zóna: {zona_form} | Cesta: {cas_cesta_h:.1f} h | Začiatok: {cas_akcie_str.strip() or '09:00'}",
-                    ),
-                )
-                new_id = int(cur.lastrowid) if cur.lastrowid is not None else None
-                conn.commit()
-
-            if hladany_partner.strip() and hasattr(validator, "ucis_sa_z_interakcie"):
-                try:
-                    validator.ucis_sa_z_interakcie(
-                        hladany_partner.strip(),
-                        hladany_partner.strip(),
-                        sluzba,
-                        hodiny,
-                        krajina,
-                    )
-                except Exception:
-                    pass
-
-            _zapis_notifikaciu(
-                zona=zona_form,
-                typ_udalosti="NOVÝ DOPYT",
-                titulok=f"Dopyt #{new_id or ''}: {hladany_partner.strip() or 'Nová položka'}",
-                sprava=(
-                    f"Uložené v zóne {zona_form}."
-                    + (f" Chýba: {', '.join(chybajuce_polia)}." if chybajuce_polia else " Pripravené na doladenie.")
-                ),
-                dopyt_id=new_id,
-                poslat_externu=(zona_form == "ČERVENÁ"),
+        if submitted:
+            mena = "CZK" if krajina == "ČR" else "EUR"
+            predmet = partner.strip() or "Nový dopyt"
+            vysledok, new_id = _spracuj_alebo_pripoj_dopyt(
+                sender=partner.strip() or "Manuálny vstup",
+                subject=predmet,
+                body=text_spravy.strip(),
+                datum_akcie=datum_akcie.strip(),
+                partner=partner.strip(),
+                miesto=miesto.strip(),
+                krajina=krajina,
+                mena=mena,
+                hodiny=float(hodiny),
+                celodenny_kontext=celodenny.strip(),
             )
-            st.session_state["vybrany_dopyt_id"] = new_id
-            st.success(f"✅ Dopyt #{new_id} bol uložený v zóne **{zona_form}**.")
-            st.rerun()
-        except Exception as exc:
-            st.error(f"❌ Nepodarilo sa uložiť dopyt: {exc}")
-
-    # 2. Prehľad a spracovanie konkrétneho dopytu po prekliku z notifikácie alebo výbere zo zoznamu
-    st.markdown("---")
-    st.markdown("### 📋 Prehľad dopytov a spracovanie vybranej položky")
-
-    df_dopyty = _nacitaj_dopyty_df()
-    if df_dopyty.empty:
-        st.info("Zatiaľ nie sú zaevidované žiadne dopyty.")
-        return
-
-    st.dataframe(df_dopyty, use_container_width=True)
-
-    dopyt_ids = [int(_num(x, 0)) for x in df_dopyty["id"].tolist() if _num(x, 0) > 0]
-    if not dopyt_ids:
-        return
-
-    predvolene_id = st.session_state.get("vybrany_dopyt_id")
-    default_idx = dopyt_ids.index(predvolene_id) if predvolene_id in dopyt_ids else 0
-
-    vybrany_id = st.selectbox(
-        "Vyber dopyt na spracovanie (otvorí sa aj po kliknutí na notifikáciu):",
-        options=dopyt_ids,
-        index=default_idx,
-        format_func=lambda did: (
-            f"#{did} | {str(df_dopyty.loc[df_dopyty['id'] == did, 'org'].iloc[0] or 'Bez org')} | "
-            f"{str(df_dopyty.loc[df_dopyty['id'] == did, 'datum_akcie'].iloc[0] or '')} | "
-            f"{str(df_dopyty.loc[df_dopyty['id'] == did, 'stav'].iloc[0] or '')}"
-        ),
-    )
-    st.session_state["vybrany_dopyt_id"] = vybrany_id
-
-    row_sel = df_dopyty.loc[df_dopyty["id"] == vybrany_id].iloc[0]
-    cur_org = str(row_sel.get("org") or row_sel.get("miesto") or "")
-    cur_sluzba = str(row_sel.get("sluzby") or row_sel.get("predmet") or "")
-    cur_datum = str(row_sel.get("datum_akcie") or dt.datetime.now().strftime("%Y-%m-%d"))[:10]
-    cur_stav = str(row_sel.get("stav") or "VYJEDNÁVANIE")
-    cur_text = str(row_sel.get("text") or "")
-    cur_hod = _num(row_sel.get("hodiny"), 6.0)
-    cur_km = _num(row_sel.get("km"), 0.0)
-    cur_suma = _num(row_sel.get("celkova_suma"), 0.0)
-    cur_mena = str(row_sel.get("mena") or "EUR")
-    cur_kraj = str(row_sel.get("krajina") or "SR")
-    cur_pozn = str(row_sel.get("poznamka") or "")
-
-    zona_item, chyby_item = _urci_zonu_dopytu(cur_org, cur_sluzba, cur_datum, cur_stav, cur_text)
-    st.markdown(f"**Aktuálna zóna dopytu #{vybrany_id}:** `{zona_item}` • **Stav:** `{cur_stav}`")
-
-    if zona_item == "ORANŽOVÁ" and chyby_item:
-        st.warning(f"🟠 Chýba doplniť: **{', '.join(chyby_item)}**. Po doplnení sa automaticky posunie do **ŽLTEJ** zóny.")
-    elif zona_item == "ŽLTÁ":
-        st.info("🟡 Údaje sú doplnené – skontrolujte návrh, prípadný vplyv na celý deň a potvrďte posun do **ZELENEJ** zóny.")
-    elif zona_item == "ČERVENÁ":
-        st.error("🔴 Vyžaduje vaše rozhodnutie (kríza / výnimka / pravidlo).")
-    else:
-        st.success("🟢 Dopyt je v zelenej zóne.")
-
-    in_den = _celodenny_kontext(df_dopyty, cur_datum, aktualne_id=vybrany_id)
-    if in_den:
-        st.info(
-            f"📅 **Celodenný kontext ({cur_datum}):** V tento deň sú evidované aj: {', '.join(in_den)}. "
-            "Zvážte zreťazenie, prehodnotenie alebo presun celého dňa."
-        )
-
-    with st.form(f"form_spracuj_dopyt_{vybrany_id}"):
-        e1, e2, e3 = st.columns(3)
-        u_org = e1.text_input("Organizácia / miesto", value=cur_org)
-        u_sluzba = e2.text_input("Služba / téma", value=cur_sluzba)
-        u_datum = e3.text_input("Dátum akcie (RRRR-MM-DD)", value=cur_datum)
-
-        e4, e5, e6, e7 = st.columns(4)
-        u_cas = e4.text_input("Čas začiatku (HH:MM)", value="09:00")
-        u_hod = e5.number_input("Hodiny", min_value=0.0, value=max(0.0, cur_hod), step=0.5)
-        u_km = e6.number_input("Kilometre (km)", min_value=0.0, value=max(0.0, cur_km), step=5.0)
-        u_suma = e7.number_input(f"Suma ({cur_mena})", min_value=0.0, value=max(0.0, cur_suma), step=10.0)
-
-        u_pozn = st.text_area("Poznámka / návrh / rozhodnutie o dni", value=cur_pozn, height=70)
-
-        b_save, b_green, b_del = st.columns([1.2, 1.5, 0.8])
-        ulozeny_klik = b_save.form_submit_button("💾 Uložiť úpravy (auto-zóna)")
-        zelena_klik = b_green.form_submit_button("🟢 Potvrdiť ZELENÚ + Google Kalendár", type="primary")
-        zmazat_klik = b_del.form_submit_button("🗑️ Zmazať")
-
-        if zmazat_klik:
-            with get_connection() as conn:
-                conn.execute("DELETE FROM dopyty WHERE id = ?", (vybrany_id,))
-                conn.commit()
-            st.session_state["vybrany_dopyt_id"] = None
-            st.success(f"Dopyt #{vybrany_id} bol odstránený.")
-            st.rerun()
-
-        if ulozeny_klik or zelena_klik:
-            nova_zona, nove_chyby = _urci_zonu_dopytu(u_org, u_sluzba, u_datum, cur_stav, cur_text)
-            if zelena_klik and nove_chyby:
-                st.error(f"Nedá sa posunúť do ZELENEJ – ešte chýba: {', '.join(nove_chyby)}.")
+            if vysledok == "SKIP":
+                # Aj keď neobsahuje štandardné kľúčové slová, pri manuálnom vstupe uložíme do ORANŽOVEJ zóny
+                with _DB_LOCK:
+                    c_ins = get_connection()
+                    try:
+                        teraz = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        c_ins.execute(
+                            """
+                            INSERT INTO dopyty (
+                                datum_vytvorenia, datum_akcie, partner, miesto,
+                                krajina, mena, sluzby, hodiny, celkova_suma,
+                                stav, zona, poznamka, celodenny_kontext
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, 'ORANZOVA', 'ORANZOVA', ?, ?)
+                            """,
+                            (
+                                teraz,
+                                datum_akcie.strip(),
+                                partner.strip() or "Neznáma organizácia",
+                                miesto.strip(),
+                                krajina,
+                                mena,
+                                predmet[:200],
+                                float(hodiny),
+                                text_spravy.strip(),
+                                celodenny.strip(),
+                            ),
+                        )
+                        new_id = int(c_ins.lastrowid)
+                        c_ins.commit()
+                    finally:
+                        c_ins.close()
+                st.info(f"Dopyt #{new_id} uložený v ORANŽOVEJ zóne na doplnenie údajov.")
             else:
-                novy_stav = "SCHVÁLENÉ" if zelena_klik else ("VYJEDNÁVANIE" if nova_zona == "ŽLTÁ" else cur_stav)
-                final_zona = "ZELENÁ" if zelena_klik else nova_zona
-                with get_connection() as conn:
-                    conn.execute(
+                st.success(f"Dopyt #{new_id} spracovaný ({vysledok}).")
+            st.rerun()
+
+    st.divider()
+
+    # 4. Zoznam a správa uložených dopytov
+    st.markdown("### 📋 Prehľad a spracovanie dopytov")
+    with _DB_LOCK:
+        conn = get_connection()
+        try:
+            rows = conn.execute("SELECT * FROM dopyty ORDER BY id DESC").fetchall()
+        finally:
+            conn.close()
+
+    if not rows:
+        st.info("Zatiaľ nie sú v databáze žiadne dopyty.")
+        return
+
+    df = pd.DataFrame([dict(r) for r in rows])
+    display_cols = [c for c in ["id", "zona", "datum_akcie", "partner", "miesto", "krajina", "mena", "hodiny", "celkova_suma", "stav"] if c in df.columns]
+    st.dataframe(df[display_cols], use_container_width=True, hide_index=True)
+
+    dopyt_ids = [int(r["id"]) for r in rows]
+    predvoleny_id = st.session_state.get("vybrany_dopyt_id")
+    default_idx = dopyt_ids.index(predvoleny_id) if predvoleny_id in dopyt_ids else 0
+
+    vybrany_id = st.selectbox("Vyberte ID dopytu na úpravu alebo uzavretie", dopyt_ids, index=default_idx)
+    vybrany_row = next((dict(r) for r in rows if int(r["id"]) == int(vybrany_id)), {})
+
+    with st.form(f"uprav_dopyt_{vybrany_id}"):
+        u1, u2, u3 = st.columns(3)
+        with u1:
+            u_partner = st.text_input("Partner / organizácia", value=str(vybrany_row.get("partner") or ""))
+        with u2:
+            u_miesto = st.text_input("Miesto / trasa", value=str(vybrany_row.get("miesto") or ""))
+        with u3:
+            u_datum = st.text_input("Dátum akcie", value=str(vybrany_row.get("datum_akcie") or ""))
+
+        u4, u5, u6 = st.columns(3)
+        with u4:
+            u_hodiny = st.number_input("Hodiny", min_value=0.0, max_value=40.0, value=float(vybrany_row.get("hodiny") or 0.0), step=0.5)
+        with u5:
+            u_krajina = st.selectbox("Krajina", ["SR", "ČR"], index=0 if str(vybrany_row.get("krajina") or "SR") != "ČR" else 1)
+        with u6:
+            mozne_zony = ["ORANZOVA", "ZLTA", "ZELENA", "CERVENA"]
+            akt_zona = str(vybrany_row.get("zona") or "ZLTA").upper()
+            z_idx = mozne_zony.index(akt_zona) if akt_zona in mozne_zony else 1
+            u_zona = st.selectbox("Zóna / stav", mozne_zony, index=z_idx)
+
+        u_kontext = st.text_input("Celodenný kontext", value=str(vybrany_row.get("celodenny_kontext") or ""))
+        u_poznamka = st.text_area("Poznámka / vlákno", value=str(vybrany_row.get("poznamka") or ""), height=100)
+
+        b1, b2 = st.columns(2)
+        ulozit_zmeny = b1.form_submit_button("💾 Uložiť zmeny")
+        zmazat_dopyt = b2.form_submit_button("🗑️ Zmazať dopyt")
+
+        if ulozit_zmeny:
+            u_mena = "CZK" if u_krajina == "ČR" else "EUR"
+            # Automatický posun z ORANŽOVEJ do ŽLTEJ po doplnení kľúčových údajov, ak používateľ ručne nenastavil inú zónu
+            vypocitana_zona, _ = _urci_zonu_dopytu(
+                partner=u_partner,
+                datum_akcie=u_datum,
+                miesto=u_miesto,
+                hodiny=float(u_hodiny),
+                text_spojeny=u_poznamka,
+                aktualny_stav=u_zona,
+            )
+            final_zona = u_zona
+            if akt_zona == "ORANZOVA" and u_zona == "ORANZOVA" and vypocitana_zona == "ZLTA":
+                final_zona = "ZLTA"
+
+            with _DB_LOCK:
+                c_up = get_connection()
+                try:
+                    c_up.execute(
                         """
                         UPDATE dopyty
-                        SET org = ?, miesto = ?, sluzby = ?, datum_akcie = ?,
-                            hodiny = ?, km = ?, celkova_suma = ?, stav = ?, poznamka = ?
+                        SET partner = ?, miesto = ?, datum_akcie = ?, hodiny = ?,
+                            krajina = ?, mena = ?, zona = ?, stav = ?,
+                            celodenny_kontext = ?, poznamka = ?
                         WHERE id = ?
                         """,
                         (
-                            u_org.strip(),
-                            u_org.strip(),
-                            u_sluzba.strip(),
-                            u_datum.strip()[:10],
-                            float(u_hod),
-                            float(u_km),
-                            float(u_suma),
-                            novy_stav,
-                            u_pozn.strip(),
-                            vybrany_id,
+                            u_partner.strip(),
+                            u_miesto.strip(),
+                            u_datum.strip(),
+                            float(u_hodiny),
+                            u_krajina,
+                            u_mena,
+                            final_zona,
+                            final_zona,
+                            u_kontext.strip(),
+                            u_poznamka,
+                            int(vybrany_id),
                         ),
                     )
-                    conn.commit()
+                    c_up.commit()
+                finally:
+                    c_up.close()
 
-                gcal_msg = ""
-                if zelena_klik:
-                    gcal_msg = _spust_zapis_do_gcal_po_zelenej(
-                        dopyt_id=vybrany_id,
-                        sluzba=u_sluzba.strip(),
-                        organizacia=u_org.strip(),
-                        miesto=u_org.strip(),
-                        datum_str=u_datum.strip()[:10],
-                        cas_str=u_cas.strip() or "09:00",
-                        hodiny=float(u_hod),
-                        cesta_h=1.5,
-                        poznamka=u_pozn.strip(),
-                        krajina=cur_kraj,
-                    )
+            if final_zona == "ZELENA":
+                gcal_info = _spust_zapis_do_gcal_po_zelenej(int(vybrany_id), vybrany_row)
+                st.success(f"Dopyt #{vybrany_id} uložený v ZELENEJ zóne. {gcal_info}")
+            else:
+                st.success(f"Dopyt #{vybrany_id} aktualizovaný (zóna: {final_zona}).")
+            st.rerun()
 
-                _zapis_notifikaciu(
-                    zona=final_zona,
-                    typ_udalosti="POSUN ZÓNY" if not zelena_klik else "SCHVÁLENÉ DO KALENDÁRA",
-                    titulok=f"Dopyt #{vybrany_id}: {u_org.strip() or 'Položka'} → {final_zona}",
-                    sprava=(
-                        f"Stav: {novy_stav}."
-                        + (f" {gcal_msg}" if gcal_msg else "")
-                    ),
-                    dopyt_id=vybrany_id,
-                    poslat_externu=(final_zona == "ČERVENÁ"),
-                )
-                st.success(f"✅ Dopyt #{vybrany_id} aktualizovaný ({final_zona}). {gcal_msg}")
-                st.rerun()
+        if zmazat_dopyt:
+            with _DB_LOCK:
+                c_del = get_connection()
+                try:
+                    c_del.execute("DELETE FROM dopyty WHERE id = ?", (int(vybrany_id),))
+                    c_del.commit()
+                finally:
+                    c_del.close()
+            st.warning(f"Dopyt #{vybrany_id} bol zmazaný.")
+            st.rerun()
 
 
 _spusti_24_7_pozadie()
