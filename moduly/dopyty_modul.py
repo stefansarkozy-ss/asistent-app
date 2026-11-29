@@ -1,5 +1,5 @@
 # ==========================================
-# moduly/dopyty_modul.py - SONDÁR S VLÁKNAMI, ZÓNAMI, NOTIFIKÁCIAMI & VALIDÁTOROM
+# moduly/dopyty_modul.py - 24/7 SONDÁR, VLÁKNA, ZÓNY, NOTIFIKÁCIE & VALIDÁTOR
 # ==========================================
 
 from __future__ import annotations
@@ -14,6 +14,8 @@ import imaplib
 import math
 import os
 import smtplib
+import threading
+import time
 from typing import Any
 
 import pandas as pd
@@ -49,6 +51,10 @@ PARTNERI_CZ: list[str] = [
     "Ostrava - Klient ČR",
     "Brno - Domov sociálnych služieb",
 ]
+
+_POZADIE_LOCK = threading.Lock()
+_POZADIE_STARTED = False
+_LAST_AUTO_CHECK_TS: float = 0.0
 
 
 def _num(hodnota: Any, default: float = 0.0) -> float:
@@ -100,7 +106,7 @@ def _urci_zonu_dopytu(
 ) -> tuple[str, list[str]]:
     """
     Určí zónu semafora pre dopyt:
-    - ČERVENÁ: reálna kríza / akútne dianie / porušenie kľúčového pravidla
+    - ČERVENÁ: reálna kríza / akútny zásah / porušenie kľúčového pravidla
     - ORANŽOVÁ: chýba kľúčový údaj (partner/organizácia/miesto, služba, dátum alebo obsah)
     - ŽLTÁ: základné údaje sú doplnené (automatický posun z oranžovej), prebieha doladenie / návrhy
     - ZELENÁ: komplet spracované / schválené / uzavreté bez otvorených chýb
@@ -112,6 +118,7 @@ def _urci_zonu_dopytu(
         "neznámy",
         "n/a",
         "-- vlastný / nový partner --",
+        "manuálny vstup",
     }:
         chyba_udaje.append("partner / organizácia / lokalita")
     if not str(sluzba_text or "").strip():
@@ -130,10 +137,7 @@ def _urci_zonu_dopytu(
     if stav_up in {"SCHVÁLENÉ", "UZAVRETÉ", "KOMPLET SPRACOVANÉ"} and not chyba_udaje and not je_kriza_alebo_pravidlo:
         return "ZELENÁ", []
 
-    if je_kriza_alebo_pravidlo and (
-        any(k in spojeny for k in ["kríza", "kriza", "akút", "akut", "porušenie", "porusenie"])
-        or bool((audit or {}).get("requires_override"))
-    ):
+    if je_kriza_alebo_pravidlo:
         return "ČERVENÁ", chyba_udaje
 
     if chyba_udaje:
@@ -150,7 +154,7 @@ def _zapis_notifikaciu(
     dopyt_id: int | None = None,
     poslat_externu: bool = False,
 ) -> None:
-    """Zapíše notifikáciu do DB (s ochranou proti duplicite) a voliteľne pošle externé upozornenie."""
+    """Zapíše notifikáciu do DB (s ochranou proti duplicite) a pri ČERVENEJ zóne môže poslať externý alert."""
     teraz_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     notif_key = hashlib.sha256(
         f"{zona}|{typ_udalosti}|{titulok}|{sprava}|{dopyt_id}".encode("utf-8")
@@ -311,7 +315,6 @@ def _spust_zapis_do_gcal_po_zelenej(
     krajina: str,
 ) -> str:
     """Po potvrdení v zelenej zóne vyvolá zápis do Google Kalendára cez výjazdový / gcal sync modul."""
-    blok: dict[str, Any] | None = None
     if _vyjazd_modul is not None and hasattr(_vyjazd_modul, "DispecerEngine"):
         eng = _vyjazd_modul.DispecerEngine
         if hasattr(eng, "zostav_kalendarovy_blok"):
@@ -468,6 +471,8 @@ def semanticka_kontrola_validatora(subject: Any, body: Any) -> bool:
         "potvrdiť",
         "objednávka",
         "konzultácia",
+        "kríza",
+        "kriza",
     ]
     return any(slovo in celkovy_text for slovo in klucove_slova)
 
@@ -502,7 +507,7 @@ def _detekuj_partnera_a_krajinu(text_spojeny: str, validator: EtienAsistentValid
 def skontrolovat_imap_schranku(validator: EtienAsistentValidator | None = None) -> str:
     """
     Sondár: Prehľadá schránku za posledné 24 hodín (s ochranou proti duplicite podľa Message-ID),
-    spojí vlákna, určí zónu semafora, zapíše notifikáciu a spustí validátor.
+    spojí vlákna, určí zónu semafora, zapíše notifikáciu a spustí audit validátora.
     """
     init_db()
     val = validator or EtienAsistentValidator()
@@ -512,7 +517,7 @@ def skontrolovat_imap_schranku(validator: EtienAsistentValidator | None = None) 
     email_pass = os.getenv("ETIEN_IMAP_PASS", os.getenv("EMAIL_APP_PASS", ""))
 
     if not email_pass:
-        return "⚠️ Chýba reálne heslo / App Password v premennej prostredia (`ETIEN_IMAP_PASS` alebo `EMAIL_APP_PASS`)."
+        return "ℹ️ 24/7 tichý režim: chýba heslo/App Password v premennej prostredia (`ETIEN_IMAP_PASS` alebo `EMAIL_APP_PASS`)."
 
     mail: imaplib.IMAP4_SSL | None = None
     try:
@@ -700,7 +705,53 @@ def skontrolovat_imap_schranku(validator: EtienAsistentValidator | None = None) 
                 pass
 
 
+def _24_7_cyklus_krok() -> None:
+    """Jeden autonómny cyklus na pozadí (každé 2 hodiny štandardne)."""
+    global _LAST_AUTO_CHECK_TS
+    _LAST_AUTO_CHECK_TS = time.time()
+    try:
+        skontrolovat_imap_schranku()
+    except Exception:
+        pass
+
+
+def _slucka_pozadia(interval_sekundy: int = 7200) -> None:
+    """Beží nepretržite v pomocnom vlákne (predvolene každé 2 hodiny = 7200 s)."""
+    bezpecny_interval = max(60, int(interval_sekundy))
+    while True:
+        time.sleep(bezpecny_interval)
+        _24_7_cyklus_krok()
+
+
+def _spusti_24_7_pozadie(interval_sekundy: int | None = None) -> None:
+    """Spustí 24/7 vlákno na pozadí iba raz na proces."""
+    global _POZADIE_STARTED
+    if os.getenv("ETIEN_DISABLE_BG_POLLER", "").strip().lower() in {"1", "true", "yes", "ano"}:
+        return
+
+    env_interval = os.getenv("ETIEN_POLL_INTERVAL_SEC", "").strip()
+    if interval_sekundy is not None:
+        raw_sec = interval_sekundy
+    elif env_interval.isdigit():
+        raw_sec = int(env_interval)
+    else:
+        raw_sec = 7200
+
+    with _POZADIE_LOCK:
+        if _POZADIE_STARTED:
+            return
+        _POZADIE_STARTED = True
+        vlakno = threading.Thread(
+            target=_slucka_pozadia,
+            args=(raw_sec,),
+            name="etien-24-7-dopyty-sondar",
+            daemon=True,
+        )
+        vlakno.start()
+
+
 def render() -> None:
+    _spusti_24_7_pozadie()
     init_db()
     validator = EtienAsistentValidator()
 
@@ -710,7 +761,7 @@ def render() -> None:
     st.markdown(
         """
         <div class="neuro-banner">
-            <h2 style="color: #ffffff !important; margin-bottom: 0.5rem; font-size: 1.8rem;">📥 Sondár, Zóny Semafora & Notifikácie Dopytov</h2>
+            <h2 style="color: #ffffff !important; margin-bottom: 0.5rem; font-size: 1.8rem;">📥 24/7 Sondár, Zóny Semafora & Notifikácie Dopytov</h2>
             <p style="color: #e2e8f0 !important; font-size: 1.05rem; margin-bottom: 0.4rem;">
                 🟠 Doplniť chýbajúce → automaticky 🟡 Doladenie & návrhy (vrátane celého dňa) → 🟢 Komplet spracované + zápis do kalendára • 🔴 Reálna kríza / pravidlo.
             </p>
@@ -720,12 +771,12 @@ def render() -> None:
     )
 
     # 1. Panel notifikácií s preklikom na konkrétny dopyt
-    neprecitane = _nacitaj_notifikacie(len_neprecitane=True, limit=10)
+    neprecitane = _nacitaj_notifikacie(len_neprecitane=True, limit=15)
     with st.expander(f"🔔 Notifikácie ({len(neprecitane)} neprečítaných)", expanded=len(neprecitane) > 0):
         if not neprecitane:
             st.caption("Žiadne nové neprečítané notifikácie – pokojný režim.")
         else:
-            c_n1, c_n2 = st.columns([4, 1])
+            _, c_n2 = st.columns([4, 1])
             with c_n2:
                 if st.button("✓ Všetky vybavené", key="btn_notif_all_read", use_container_width=True):
                     _oznac_notifikaciu_precitanu(None)
@@ -757,7 +808,7 @@ def render() -> None:
                 st.warning(vysledok)
             st.rerun()
     with col_b2:
-        st.caption("Okno kontroly: posledných 24 h • bez duplicít")
+        st.caption("24/7 automatika: cyklus každé 2 h • okno 24 h • bez duplicít")
 
     st.markdown("---")
     st.markdown("### ✍️ Nový dopyt (SMS, e-mail alebo akákoľvek správa – jeden formulár)")
@@ -822,19 +873,12 @@ def render() -> None:
     ubytovanie = max(0.0, _num(ubytovanie_in, 0.0))
     dt_obj = _to_date(datum_str)
 
-    odmena_eur = (odmena / 25.0) if je_cr else odmena
-    ubyt_eur = (ubytovanie / 25.0) if je_cr else ubytovanie
-
     audit = validator.audit_request(
         surovy_text=f"{hladany_partner} {predmet_vlakna} {sprava_text}",
         hodiny=hodiny,
         datum_obj=dt_obj,
         service_type=sluzba,
         krajina=krajina,
-        hodiny_cesta=cas_cesta_h,
-        km=km,
-        ubytovanie_eur=ubyt_eur,
-        odmena_eur=odmena_eur,
         ulozit_log=False,
     )
 
@@ -976,7 +1020,10 @@ def render() -> None:
 
     in_den = _celodenny_kontext(df_dopyty, cur_datum, aktualne_id=vybrany_id)
     if in_den:
-        st.info(f"📅 **Celodenný kontext ({cur_datum}):** V tento deň sú evidované aj: {', '.join(in_den)}. Zvážte zreťazenie, prehodnotenie alebo presun celého dňa.")
+        st.info(
+            f"📅 **Celodenný kontext ({cur_datum}):** V tento deň sú evidované aj: {', '.join(in_den)}. "
+            "Zvážte zreťazenie, prehodnotenie alebo presun celého dňa."
+        )
 
     with st.form(f"form_spracuj_dopyt_{vybrany_id}"):
         e1, e2, e3 = st.columns(3)
@@ -1063,3 +1110,6 @@ def render() -> None:
                 )
                 st.success(f"✅ Dopyt #{vybrany_id} aktualizovaný ({final_zona}). {gcal_msg}")
                 st.rerun()
+
+
+_spusti_24_7_pozadie()
