@@ -1,6 +1,38 @@
 @echo off
-chcp 65001 > nul
+chcp 65001 >nul
 cd /d "%~dp0"
-call .venv\Scripts\activate
-streamlit run app.py
-pause
+
+echo ===================================================
+echo   Etien asistent - Spustam kompletnu synchronizaciu...
+echo ===================================================
+
+:: 1. Ulozi a odosle aktualne zmeny z PC na GitHub (ak nejake su)
+git add -A
+git diff --cached --quiet
+if errorlevel 1 (
+    git commit -m "Auto-update z PC: %DATE% %TIME%"
+) else (
+    echo Ziadne nove zmeny na commitnutie.
+)
+
+git push origin main
+if errorlevel 1 (
+    echo.
+    echo [POZOR] Nepodarilo sa odoslat zmeny na GitHub. Skontroluj pripojenie alebo stav repozitara.
+    pause
+    exit /b 1
+)
+
+echo ===================================================
+echo   Zmeny su na GitHube! Spustam lokalne prostredie...
+echo ===================================================
+
+:: 2. Spusti lokalny Streamlit cez Python (obchadza blokovanie streamlit.exe)
+if exist ".venv\Scripts\python.exe" (
+    start "" ".venv\Scripts\python.exe" -m streamlit run app.py
+) else (
+    start "" python -m streamlit run app.py
+)
+
+timeout /t 2 >nul
+exit /b 0
