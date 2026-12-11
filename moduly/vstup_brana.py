@@ -28,6 +28,7 @@ STATE_FILE = os.path.join(ARCHIVE_DIR, "vstup_brana_stav.json")
 SMS_FILE = os.path.join(ARCHIVE_DIR, "sms_vstup.json")
 
 INTERVAL_HODIN = 2.0
+IMAP_TIMEOUT_SEKUND = 20.0
 
 # Len reálne krízové / akútne slová (bez bežných názvov inštitúcií CDR / DSS)
 KRIZOVE_KLUCOVE_SLOVA: tuple[str, ...] = (
@@ -90,6 +91,20 @@ _CAS_RE = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b")
 _HOD_RE = re.compile(r"\b(\d+(?:[.,]\d+)?)\s*(?:h|hod|hodin|hodiny|hodina)\b")
 
 
+def _zaznamenaj_chybu(sprava: str) -> None:
+    try:
+        st.session_state["vstup_brana_posledna_chyba"] = str(sprava)
+    except Exception:
+        pass
+
+
+def _nacitaj_poslednu_chybu() -> str:
+    try:
+        return str(st.session_state.get("vstup_brana_posledna_chyba") or "")
+    except Exception:
+        return ""
+
+
 def _bez_diakritiky(hodnota: str | None) -> str:
     txt = str(hodnota or "").strip()
     if not txt:
@@ -146,7 +161,8 @@ def _parsuj_iso_bez_tz(hodnota: str | None) -> dt.datetime | None:
 def _get_table_columns(cur: Any, table: str) -> set[str]:
     try:
         return {r[1] for r in cur.execute(f"PRAGMA table_info({table})").fetchall()}
-    except Exception:
+    except Exception as exc:
+        _zaznamenaj_chybu(f"Chyba pri čítaní stĺpcov tabuľky '{table}': {exc}")
         return set()
 
 
@@ -207,13 +223,17 @@ def _nacitaj_stav() -> dict[str, Any]:
                     spracovane = data.get("spracovane_id")
                     if not isinstance(spracovane, list):
                         spracovane = []
+                    hashe = data.get("obsahove_hashe")
+                    if not isinstance(hashe, dict):
+                        hashe = {}
                     return {
                         "spracovane_id": [str(x) for x in spracovane if str(x).strip()],
+                        "obsahove_hashe": {str(k): str(v) for k, v in hashe.items() if str(k).strip()},
                         "posledna_kontrola": data.get("posledna_kontrola"),
                     }
-        except Exception:
-            pass
-    return {"spracovane_id": [], "posledna_kontrola": None}
+        except Exception as exc:
+            _zaznamenaj_chybu(f"Chyba pri čítaní stavu vstupnej brány: {exc}")
+    return {"spracovane_id": [], "obsahove_hashe": {}, "posledna_kontrola": None}
 
 
 def _uloz_stav(stav: dict[str, Any]) -> None:
@@ -222,6 +242,69 @@ def _uloz_stav(stav: dict[str, Any]) -> None:
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(stav, f, ensure_ascii=False, indent=2)
     os.replace(tmp_path, STATE_FILE)
+
+
+def _oznac_id_ako_spracovane(msg_id: str, obsah_hash: str = "") -> None:
+    ident = str(msg_id or "").strip()
+    if not ident:
+        return
+    stav = _nacitaj_stav()
+    poradie: list[str] = [x for x in stav.get("spracovane_id", []) if x != ident]
+    poradie.append(ident)
+    hashe: dict[str, str] = dict(stav.get("obsahove_hashe") or {})
+    if obsah_hash:
+        hashe[ident] = obsah_hash
+    stav["spracovane_id"] = poradie[-3000:]
+    stav["obsahove_hashe"] = {k: hashe[k] for k in stav["spracovane_id"] if k in hashe}
+    stav["posledna_kontrola"] = dt.datetime.now().isoformat(timespec="seconds")
+    _uloz_stav(stav)
+
+
+def _obsahovy_hash(polozka: dict[str, Any]) -> str:
+    klucove = {
+        "datum_akcie": str(polozka.get("datum_akcie") or polozka.get("datum_zisteny") or ""),
+        "predmet": str(polozka.get("predmet") or ""),
+        "text": str(polozka.get("text") or ""),
+        "hodiny": _bezpecny_float(polozka.get("hodiny"), 0.0),
+        "partner": str(polozka.get("partner") or ""),
+        "miesto": str(polozka.get("miesto") or ""),
+    }
+    return hashlib.sha256(
+        json.dumps(klucove, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:12]
+
+
+def _nacitaj_zname_gcal_udalosti() -> set[str]:
+    zname: set[str] = set()
+    try:
+        with get_connection() as conn:
+            cur = conn.cursor()
+            stlpce = _get_table_columns(cur, "gcal_vazby")
+            if "gcal_event_id" in stlpce:
+                rows = cur.execute(
+                    "SELECT gcal_event_id FROM gcal_vazby WHERE gcal_event_id IS NOT NULL AND TRIM(gcal_event_id) != ''"
+                ).fetchall()
+                zname = {str(r[0]).strip() for r in rows if r and str(r[0]).strip()}
+    except Exception as exc:
+        _zaznamenaj_chybu(f"Chyba pri načítaní gcal_vazby: {exc}")
+    return zname
+
+
+def _nacitaj_partnerov_z_db() -> list[str]:
+    nazvy: list[str] = []
+    try:
+        with get_connection() as conn:
+            cur = conn.cursor()
+            stlpce = _get_table_columns(cur, "partneri")
+            if "nazov" in stlpce:
+                rows = cur.execute("SELECT nazov FROM partneri").fetchall()
+                for (nazov,) in rows:
+                    n_str = str(nazov or "").strip()
+                    if len(_bez_diakritiky(n_str)) >= 3:
+                        nazvy.append(n_str)
+    except Exception as exc:
+        _zaznamenaj_chybu(f"Chyba pri čítaní partnerov: {exc}")
+    return nazvy
 
 
 def ma_uplynuty_interval(interval_hodin: float = INTERVAL_HODIN) -> bool:
@@ -271,6 +354,15 @@ def _vytiahni_text_z_emailu(msg: email.message.Message) -> str:
                 if payload:
                     charset = part.get_content_charset() or "utf-8"
                     return payload.decode(charset, errors="replace").strip()
+        for part in msg.walk():
+            if part.get_content_type() == "text/html":
+                payload = part.get_payload(decode=True)
+                if payload:
+                    charset = part.get_content_charset() or "utf-8"
+                    html_txt = payload.decode(charset, errors="replace")
+                    cisty = re.sub(r"<style.*?>.*?</style>|<script.*?>.*?</script>", " ", html_txt, flags=re.S | re.I)
+                    cisty = re.sub(r"<[^>]+>", " ", cisty)
+                    return re.sub(r"\s+", " ", cisty).strip()
         return ""
     payload = msg.get_payload(decode=True)
     if payload:
@@ -302,7 +394,8 @@ def pridaj_realnu_sms(
                 nacitane = json.load(f)
                 if isinstance(nacitane, list):
                     sms_zoznam = nacitane
-        except Exception:
+        except Exception as exc:
+            _zaznamenaj_chybu(f"Chyba pri čítaní SMS súboru: {exc}")
             sms_zoznam = []
 
     cas = cas_prijatia or dt.datetime.now().isoformat(timespec="seconds")
@@ -330,7 +423,8 @@ def nacitaj_realne_sms() -> list[dict[str, Any]]:
         with open(SMS_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
             return data if isinstance(data, list) else []
-    except Exception:
+    except Exception as exc:
+        _zaznamenaj_chybu(f"Chyba pri načítaní SMS: {exc}")
         return []
 
 
@@ -354,11 +448,12 @@ def nacitaj_realne_emaily(
     folder = str(priecinok or "INBOX").strip() or "INBOX"
 
     spravy: list[dict[str, Any]] = []
-    mail = imaplib.IMAP4_SSL(server, port)
+    mail = imaplib.IMAP4_SSL(server, port, timeout=IMAP_TIMEOUT_SEKUND)
     try:
         mail.login(adresa, heslo)
         status, _ = mail.select(folder, readonly=True)
         if status != "OK":
+            _zaznamenaj_chybu(f"IMAP priečinok '{folder}' nie je dostupný.")
             return []
 
         typ, cisla = mail.search(None, "ALL")
@@ -381,7 +476,7 @@ def nacitaj_realne_emaily(
             if not raw_email:
                 continue
 
-            precitane = "\Seen" in flags_raw
+            precitane = r"\Seen" in flags_raw
             msg = email.message_from_bytes(raw_email)
 
             msg_id = (
@@ -414,6 +509,8 @@ def nacitaj_realne_emaily(
                     "text": obsah,
                 }
             )
+    except Exception as exc:
+        _zaznamenaj_chybu(f"Chyba pri čítaní e-mailov z IMAP: {exc}")
     finally:
         try:
             mail.logout()
@@ -453,8 +550,10 @@ def _krok_1_analyza(surovy_vstup: dict[str, Any], vetva: str) -> dict[str, Any]:
         or dt.datetime.now().isoformat(timespec="seconds")
     )
 
-    datum_match = _DATUM_RE.search(f"{predmet} {text} {cas_prijatia}")
-    datum_zisteny = _normalizuj_datum(datum_match.group(1)) if datum_match else ""
+    datum_zisteny = _normalizuj_datum(str(surovy_vstup.get("datum_akcie") or ""))
+    if not datum_zisteny:
+        datum_match = _DATUM_RE.search(f"{predmet} {text} {cas_prijatia}")
+        datum_zisteny = _normalizuj_datum(datum_match.group(1)) if datum_match else ""
 
     cas_match = _CAS_RE.search(f"{predmet} {text} {cas_prijatia}")
     cas_zisteny = f"{int(cas_match.group(1)):02d}:{cas_match.group(2)}" if cas_match else ""
@@ -480,7 +579,7 @@ def _krok_1_analyza(surovy_vstup: dict[str, Any], vetva: str) -> dict[str, Any]:
     }
 
 
-def _krok_2_indukcia(analyza: dict[str, Any]) -> dict[str, Any]:
+def _krok_2_indukcia(analyza: dict[str, Any], znami_partneri: list[str] | None = None) -> dict[str, Any]:
     """Krok 2: Indukcia partnera, krajiny (SR/ČR), meny (EUR/CZK), služby a pamäťových väzieb."""
     spojeny_norm = _bez_diakritiky(
         f"{analyza['odosielatel']} {analyza['predmet']} {analyza['text']} {analyza['lokalita_raw']}"
@@ -513,20 +612,12 @@ def _krok_2_indukcia(analyza: dict[str, Any]) -> dict[str, Any]:
         mena = "EUR"
 
     if not partner:
-        try:
-            with get_connection() as conn:
-                cur = conn.cursor()
-                stlpce = _get_table_columns(cur, "partneri")
-                if "nazov" in stlpce:
-                    rows = cur.execute("SELECT nazov FROM partneri").fetchall()
-                    for (nazov,) in rows:
-                        n_str = str(nazov or "").strip()
-                        n_norm = _bez_diakritiky(n_str)
-                        if len(n_norm) >= 3 and n_norm in spojeny_norm:
-                            partner = n_str
-                            break
-        except Exception:
-            pass
+        partner_zoznam = znami_partneri if znami_partneri is not None else _nacitaj_partnerov_z_db()
+        for n_str in partner_zoznam:
+            n_norm = _bez_diakritiky(n_str)
+            if len(n_norm) >= 3 and n_norm in spojeny_norm:
+                partner = n_str
+                break
 
     if not partner and analyza["lokalita_raw"]:
         partner = analyza["lokalita_raw"]
@@ -588,26 +679,26 @@ def _krok_3_dedukcia(indukcia: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _krok_4_overenie(dedukcia: dict[str, Any], zname_id: set[str]) -> dict[str, Any]:
-    """Krok 4: Overenie duplicít, slučiek zo systémových kalendárových udalostí a pravidiel."""
+def _krok_4_overenie(
+    dedukcia: dict[str, Any],
+    zname_id: set[str],
+    obsahove_hashe: dict[str, str] | None = None,
+    zname_gcal_udalosti: set[str] | None = None,
+) -> dict[str, Any]:
+    """Krok 4: Overenie duplicít, zmeny obsahu, slučiek zo systémových kalendárových udalostí a pravidiel."""
     ev_id = str(dedukcia.get("id") or "").strip()
-    je_duplicita = bool(ev_id and ev_id in zname_id)
+    aktualny_hash = _obsahovy_hash(dedukcia)
+    hashe = obsahove_hashe or {}
+    predosly_hash = hashe.get(ev_id, "")
+    obsah_zmeneny = bool(ev_id and ev_id in zname_id and predosly_hash and predosly_hash != aktualny_hash)
+
+    je_duplicita = bool(ev_id and ev_id in zname_id and not obsah_zmeneny)
     je_systemova_gcal_udalost = False
 
     if dedukcia.get("vetva") == "gcal" and ev_id:
-        try:
-            with get_connection() as conn:
-                cur = conn.cursor()
-                stlpce = _get_table_columns(cur, "gcal_vazby")
-                if "gcal_event_id" in stlpce:
-                    row = cur.execute(
-                        "SELECT id FROM gcal_vazby WHERE gcal_event_id = ? LIMIT 1",
-                        (ev_id,),
-                    ).fetchone()
-                    if row:
-                        je_systemova_gcal_udalost = True
-        except Exception:
-            pass
+        gcal_zn = zname_gcal_udalosti if zname_gcal_udalosti is not None else _nacitaj_zname_gcal_udalosti()
+        if ev_id in gcal_zn:
+            je_systemova_gcal_udalost = True
 
     moze_pokracovat = (not je_duplicita) and (not je_systemova_gcal_udalost)
     dovod_blokovania = ""
@@ -618,6 +709,8 @@ def _krok_4_overenie(dedukcia: dict[str, Any], zname_id: set[str]) -> dict[str, 
 
     return {
         **dedukcia,
+        "obsah_hash": aktualny_hash,
+        "obsah_zmeneny": obsah_zmeneny,
         "je_duplicita": je_duplicita,
         "je_systemova_gcal_udalost": je_systemova_gcal_udalost,
         "moze_pokracovat": moze_pokracovat,
@@ -627,7 +720,13 @@ def _krok_4_overenie(dedukcia: dict[str, Any], zname_id: set[str]) -> dict[str, 
 
 def _krok_5_aplikacia(overenie: dict[str, Any]) -> dict[str, Any]:
     """Krok 5: Aplikácia výsledku do štruktúrovaného výstupu pre nadväzujúce moduly."""
-    stav_spracovania = "NOVE" if overenie.get("moze_pokracovat") else "PRESKOCENE"
+    if not overenie.get("moze_pokracovat"):
+        stav_spracovania = "PRESKOCENE"
+    elif overenie.get("obsah_zmeneny"):
+        stav_spracovania = "AKTUALIZOVANE"
+    else:
+        stav_spracovania = "NOVE"
+
     return {
         "id": overenie.get("id"),
         "vetva": overenie.get("vetva"),
@@ -653,6 +752,8 @@ def _krok_5_aplikacia(overenie: dict[str, Any]) -> dict[str, Any]:
             predmet=str(overenie.get("predmet") or ""),
             je_vynimka=bool(overenie.get("je_kriza", False)),
         ),
+        "obsah_hash": overenie.get("obsah_hash") or "",
+        "obsah_zmeneny": bool(overenie.get("obsah_zmeneny", False)),
         "moze_pokracovat": bool(overenie.get("moze_pokracovat", False)),
         "dovod_blokovania": overenie.get("dovod_blokovania") or "",
         "stav_spracovania": stav_spracovania,
@@ -663,14 +764,98 @@ def spracuj_vstup_cez_5_krokov(
     surovy_vstup: dict[str, Any],
     vetva: str = "media",
     zname_id: set[str] | None = None,
+    obsahove_hashe: dict[str, str] | None = None,
+    znami_partneri: list[str] | None = None,
+    zname_gcal_udalosti: set[str] | None = None,
 ) -> dict[str, Any]:
     """Spustí jednotný 5-krokový motor (analýza -> indukcia -> dedukcia -> overenie -> aplikácia)."""
-    zn = zname_id if zname_id is not None else set(_nacitaj_stav().get("spracovane_id", []))
+    stav = _nacitaj_stav()
+    zn = zname_id if zname_id is not None else set(stav.get("spracovane_id", []))
+    hashe = obsahove_hashe if obsahove_hashe is not None else dict(stav.get("obsahove_hashe") or {})
     k1 = _krok_1_analyza(surovy_vstup, vetva=vetva)
-    k2 = _krok_2_indukcia(k1)
+    k2 = _krok_2_indukcia(k1, znami_partneri=znami_partneri)
     k3 = _krok_3_dedukcia(k2)
-    k4 = _krok_4_overenie(k3, zname_id=zn)
+    k4 = _krok_4_overenie(
+        k3,
+        zname_id=zn,
+        obsahove_hashe=hashe,
+        zname_gcal_udalosti=zname_gcal_udalosti,
+    )
     return _krok_5_aplikacia(k4)
+
+
+def spracuj_vstup(
+    surovy_vstup: dict[str, Any],
+    vetva: str | None = None,
+    zname_id: set[str] | None = None,
+    obsahove_hashe: dict[str, str] | None = None,
+    znami_partneri: list[str] | None = None,
+    zname_gcal_udalosti: set[str] | None = None,
+) -> dict[str, Any]:
+    """
+    Jednotný vstupný bod pre externé moduly (napr. gcal_sync_modul.py):
+    Preženie vstup cez 5-krokový motor a pri vetve 'gcal' uloží alebo aktualizuje záznam v dopyty.
+    """
+    if not isinstance(surovy_vstup, dict):
+        return {"moze_pokracovat": False, "stav_spracovania": "CHYBA_VSTUPU"}
+
+    zvolena_vetva = str(
+        vetva
+        or (
+            "gcal"
+            if str(surovy_vstup.get("zdroj_kanal") or surovy_vstup.get("kanal") or "").lower() == "gcal"
+            else "media"
+        )
+    ).strip()
+
+    stav = _nacitaj_stav()
+    poradie_id: list[str] = list(stav.get("spracovane_id", []))
+    zn = zname_id if zname_id is not None else set(poradie_id)
+    hashe = obsahove_hashe if obsahove_hashe is not None else dict(stav.get("obsahove_hashe") or {})
+
+    raw_id = str(surovy_vstup.get("id") or surovy_vstup.get("event_id") or "").strip()
+    if not raw_id and zvolena_vetva == "gcal":
+        digest = hashlib.sha256(
+            json.dumps(surovy_vstup, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:16]
+        raw_id = f"gcal_{digest}"
+
+    polozka = {
+        **surovy_vstup,
+        "id": raw_id,
+        "kanal": "gcal" if zvolena_vetva == "gcal" else str(surovy_vstup.get("kanal") or "media"),
+    }
+    spracovane = spracuj_vstup_cez_5_krokov(
+        polozka,
+        vetva=zvolena_vetva,
+        zname_id=zn,
+        obsahove_hashe=hashe,
+        znami_partneri=znami_partneri,
+        zname_gcal_udalosti=zname_gcal_udalosti,
+    )
+
+    datum_akcie_norm = str(
+        surovy_vstup.get("datum_akcie")
+        or spracovane.get("datum_zisteny")
+        or dt.date.today().strftime("%Y-%m-%d")
+    )[:10]
+    spracovane["datum_akcie"] = datum_akcie_norm
+
+    if zvolena_vetva == "gcal" and spracovane.get("moze_pokracovat"):
+        dopyt_id = _uloz_gcal_spatnu_vazbu_do_dopytov(spracovane)
+        if dopyt_id > 0:
+            spracovane["dopyt_id"] = dopyt_id
+        if raw_id:
+            zn.add(raw_id)
+            if raw_id not in poradie_id:
+                poradie_id.append(raw_id)
+            hashe[raw_id] = str(spracovane.get("obsah_hash") or _obsahovy_hash(spracovane))
+            stav["spracovane_id"] = poradie_id[-3000:]
+            stav["obsahove_hashe"] = {k: hashe[k] for k in stav["spracovane_id"] if k in hashe}
+            stav["posledna_kontrola"] = dt.datetime.now().isoformat(timespec="seconds")
+            _uloz_stav(stav)
+
+    return spracovane
 
 
 # ==========================================
@@ -684,7 +869,9 @@ def _uloz_gcal_spatnu_vazbu_do_dopytov(polozka: dict[str, Any]) -> int:
     if not ev_id:
         return 0
     teraz = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
-    datum_akcie = str(polozka.get("datum_akcie") or polozka.get("datum_zisteny") or dt.date.today().strftime("%Y-%m-%d"))[:10]
+    datum_akcie = str(
+        polozka.get("datum_akcie") or polozka.get("datum_zisteny") or dt.date.today().strftime("%Y-%m-%d")
+    )[:10]
     predmet = str(polozka.get("predmet") or "Udalosť z Google Kalendára").strip()
     partner = str(polozka.get("partner") or "").strip()
     miesto = str(polozka.get("miesto") or "").strip()
@@ -759,7 +946,8 @@ def _uloz_gcal_spatnu_vazbu_do_dopytov(polozka: dict[str, Any]) -> int:
                 rec_id = int(cur.lastrowid or 0)
             conn.commit()
             return rec_id
-    except Exception:
+    except Exception as exc:
+        _zaznamenaj_chybu(f"Chyba pri zápise spätnej väzby z GCal do dopyty: {exc}")
         return 0
 
 
@@ -775,6 +963,9 @@ def spracuj_spatnu_vazbu_z_kalendara(udalosti_z_kalendara: list[dict[str, Any]])
     stav = _nacitaj_stav()
     poradie_id: list[str] = list(stav.get("spracovane_id", []))
     zname_id: set[str] = set(poradie_id)
+    hashe: dict[str, str] = dict(stav.get("obsahove_hashe") or {})
+    znami_partneri = _nacitaj_partnerov_z_db()
+    zname_gcal_udalosti = _nacitaj_zname_gcal_udalosti()
     vysledky: list[dict[str, Any]] = []
 
     for ud in udalosti_z_kalendara:
@@ -788,7 +979,14 @@ def spracuj_spatnu_vazbu_z_kalendara(udalosti_z_kalendara: list[dict[str, Any]])
             raw_ev_id = f"gcal_{digest}"
 
         polozka = {**ud, "id": raw_ev_id, "kanal": "gcal"}
-        spracovane = spracuj_vstup_cez_5_krokov(polozka, vetva="gcal", zname_id=zname_id)
+        spracovane = spracuj_vstup_cez_5_krokov(
+            polozka,
+            vetva="gcal",
+            zname_id=zname_id,
+            obsahove_hashe=hashe,
+            znami_partneri=znami_partneri,
+            zname_gcal_udalosti=zname_gcal_udalosti,
+        )
         if not spracovane.get("moze_pokracovat"):
             continue
 
@@ -801,10 +999,13 @@ def spracuj_spatnu_vazbu_z_kalendara(udalosti_z_kalendara: list[dict[str, Any]])
             spracovane["dopyt_id"] = dopyt_id
 
         zname_id.add(raw_ev_id)
-        poradie_id.append(raw_ev_id)
+        if raw_ev_id not in poradie_id:
+            poradie_id.append(raw_ev_id)
+        hashe[raw_ev_id] = str(spracovane.get("obsah_hash") or _obsahovy_hash(spracovane))
         vysledky.append(spracovane)
 
     stav["spracovane_id"] = poradie_id[-3000:]
+    stav["obsahove_hashe"] = {k: hashe[k] for k in stav["spracovane_id"] if k in hashe}
     stav["posledna_kontrola"] = dt.datetime.now().isoformat(timespec="seconds")
     _uloz_stav(stav)
     return vysledky
@@ -834,6 +1035,8 @@ def nacitaj_nove(
     stav = _nacitaj_stav()
     poradie_id: list[str] = list(stav.get("spracovane_id", []))
     zname_id: set[str] = set(poradie_id)
+    hashe: dict[str, str] = dict(stav.get("obsahove_hashe") or {})
+    znami_partneri = _nacitaj_partnerov_z_db()
     dt_od_casu = _parsuj_iso_bez_tz(od_casu)
 
     kandidati: list[dict[str, Any]] = []
@@ -857,7 +1060,7 @@ def nacitaj_nove(
         if not isinstance(s, dict):
             continue
         msg_id = str(s.get("id") or "").strip()
-        if not msg_id or msg_id in zname_id:
+        if not msg_id:
             continue
 
         precitane = bool(s.get("precitane", False))
@@ -870,7 +1073,13 @@ def nacitaj_nove(
             if dt_spravy is not None and dt_spravy < dt_od_casu:
                 continue
 
-        spracovane = spracuj_vstup_cez_5_krokov(s, vetva="media", zname_id=zname_id)
+        spracovane = spracuj_vstup_cez_5_krokov(
+            s,
+            vetva="media",
+            zname_id=zname_id,
+            obsahove_hashe=hashe,
+            znami_partneri=znami_partneri,
+        )
         if not spracovane.get("moze_pokracovat"):
             continue
 
@@ -880,11 +1089,14 @@ def nacitaj_nove(
 
         nove_spravy.append(spracovane)
         zname_id.add(msg_id)
-        poradie_id.append(msg_id)
+        if msg_id not in poradie_id:
+            poradie_id.append(msg_id)
+        hashe[msg_id] = str(spracovane.get("obsah_hash") or _obsahovy_hash(spracovane))
 
     nove_spravy.sort(key=lambda x: str(x.get("cas_prijatia") or ""))
 
     stav["spracovane_id"] = poradie_id[-3000:]
+    stav["obsahove_hashe"] = {k: hashe[k] for k in stav["spracovane_id"] if k in hashe}
     stav["posledna_kontrola"] = dt.datetime.now().isoformat(timespec="seconds")
     _uloz_stav(stav)
     return nove_spravy
@@ -899,6 +1111,10 @@ def render() -> None:
     )
     st.info(zostava_do_dalsiej_kontroly())
 
+    posledna_chyba = _nacitaj_poslednu_chybu()
+    if posledna_chyba:
+        st.warning(f"Posledné diagnostické upozornenie: {posledna_chyba}")
+
     with st.form("vstup_brana_sms_form"):
         s1, s2 = st.columns([1.5, 2.5])
         odos = s1.text_input("Odosielateľ SMS / zdroja", value="Koordinátor")
@@ -907,6 +1123,10 @@ def render() -> None:
             if txt.strip():
                 sms_rec = pridaj_realnu_sms(odosielatel=odos.strip() or "Koordinátor", text=txt.strip())
                 res = spracuj_vstup_cez_5_krokov(sms_rec, vetva="media")
+                _oznac_id_ako_spracovane(
+                    str(sms_rec.get("id") or ""),
+                    obsah_hash=str(res.get("obsah_hash") or ""),
+                )
                 st.success(
                     f"Spracované ({res.get('stav_spracovania')}): partner={res.get('partner') or '—'}, "
                     f"krajina={res.get('krajina')}, zóna={res.get('zona')}, cieľ={res.get('cielovy_objekt')}."
@@ -922,7 +1142,8 @@ def render() -> None:
                 "SELECT id, datum_vytvorenia, datum_akcie, odosielatel, predmet, org, miesto, hodiny, krajina, mena, zona, stav FROM dopyty WHERE zdroj_kanal = 'gcal' ORDER BY id DESC LIMIT 25",
                 conn,
             )
-    except Exception:
+    except Exception as exc:
+        _zaznamenaj_chybu(f"Chyba pri načítaní záznamov GCal z dopyty: {exc}")
         df = pd.DataFrame()
 
     if df.empty:

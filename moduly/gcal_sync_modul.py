@@ -1,7 +1,3 @@
-# ==============================================================================
-# moduly/gcal_sync_modul.py - GOOGLE KALENDÁR SYNCHRONIZÁCIA & SPÄTNÁ VÄZBA
-# ==============================================================================
-
 from __future__ import annotations
 
 import datetime as dt
@@ -38,7 +34,6 @@ except Exception:
     GCAL_LIBS_AVAILABLE = False
 
 SCOPES: list[str] = ["https://www.googleapis.com/auth/calendar"]
-
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -50,12 +45,39 @@ def _get_table_columns(cur: Any, table: str) -> set[str]:
 
 
 def _timezone_pre_krajinu(krajina: str | None) -> ZoneInfo:
-    u = str(krajina or "").upper()
-    tz_name = "Europe/Prague" if ("ČR" in u or "CZ" in u or "CZK" in u) else "Europe/Bratislava"
+    kod = str(krajina or "SR").strip().upper()
+    if any(x in kod for x in ("ČR", "CZ", "PRAHA", "BRNO", "KČ", "CZK")):
+        return ZoneInfo("Europe/Prague")
+    return ZoneInfo("Europe/Bratislava")
+
+
+def _parse_hhmm(cas_str: str | None, default_hod: int = 9, default_min: int = 0) -> tuple[int, int]:
+    raw = str(cas_str or "").strip()
+    if not raw:
+        return default_hod, default_min
     try:
-        return ZoneInfo(tz_name)
+        parts = raw[:5].split(":")
+        hod = max(0, min(23, int(parts[0])))
+        min_ = max(0, min(59, int(parts[1]))) if len(parts) > 1 else 0
+        return hod, min_
     except Exception:
-        return dt.datetime.now().astimezone().tzinfo or dt.timezone.utc
+        return default_hod, default_min
+
+
+def _zostav_iso_cas(
+    datum_str: str,
+    cas_str: str,
+    krajina: str = "SR",
+    default_hod: int = 9,
+    default_min: int = 0,
+) -> str:
+    tz = _timezone_pre_krajinu(krajina)
+    try:
+        d = dt.date.fromisoformat(str(datum_str or dt.date.today().isoformat())[:10])
+    except Exception:
+        d = dt.date.today()
+    hod, min_ = _parse_hhmm(cas_str, default_hod=default_hod, default_min=default_min)
+    return dt.datetime.combine(d, dt.time(hod, min_), tzinfo=tz).isoformat()
 
 
 def init_gcal_db() -> None:
@@ -143,8 +165,7 @@ def _zapis_notifikaciu_gcal(
                 """
                 INSERT OR IGNORE INTO notifikacie (
                     notif_key, dopyt_id, zona, typ_udalosti, titulok, sprava, precitane, vytvorene
-                )
-                VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?)
                 """,
                 (notif_key, zdroj_id, zona, typ_udalosti, titulok, sprava, teraz_str),
             )
@@ -167,95 +188,61 @@ def _najdi_subor(env_var: str, kandidati: list[str]) -> str | None:
 
 
 def _ziskaj_gcal_sluzbu(allow_interactive_auth: bool = False) -> tuple[Any | None, str]:
-    """
-    Vytvorí autorizovaný klient Google Calendar API cez OAuth token/credentials
-    alebo Service Account JSON.
-    """
+    """Vytvorí autorizovaný klient Google Calendar API cez OAuth token/credentials alebo Service Account JSON."""
     if not GCAL_LIBS_AVAILABLE:
         return None, "Chýbajú knižnice google-api-python-client / google-auth / google-auth-oauthlib."
 
-    sa_file = _najdi_subor(
-        "ETIEN_GCAL_SERVICE_ACCOUNT_FILE",
-        ["service_account.json", "Archív/service_account.json", "gcal_service_account.json"],
+    sa_path = _najdi_subor(
+        "ETIEN_GCAL_SERVICE_ACCOUNT_JSON",
+        ["credentials/service_account.json", "service_account.json", "gcal_service_account.json"],
     )
-    if sa_file:
+    if sa_path:
         try:
-            creds = service_account.Credentials.from_service_account_file(sa_file, scopes=SCOPES)
-            service = build("calendar", "v3", credentials=creds, cache_discovery=False)
-            return service, f"Pripojené cez Service Account ({os.path.basename(sa_file)})."
+            creds = service_account.Credentials.from_service_account_file(sa_path, scopes=SCOPES)
+            return build("calendar", "v3", credentials=creds, cache_discovery=False), "Service Account OK"
         except Exception as exc:
-            return None, f"Chyba Service Account pripojenia: {exc}"
+            return None, f"Chyba Service Account: {exc}"
 
-    token_file = _najdi_subor(
-        "ETIEN_GCAL_TOKEN_FILE",
-        ["token.json", "Archív/token.json", "gcal_token.json"],
+    token_path = _najdi_subor(
+        "ETIEN_GCAL_TOKEN_JSON",
+        ["credentials/token.json", "token.json", "gcal_token.json"],
     ) or os.path.join(BASE_DIR, "token.json")
-
-    creds_file = _najdi_subor(
-        "ETIEN_GCAL_CREDENTIALS_FILE",
-        ["credentials.json", "Archív/credentials.json", "client_secret.json"],
+    creds_path = _najdi_subor(
+        "ETIEN_GCAL_CREDENTIALS_JSON",
+        ["credentials/credentials.json", "credentials.json"],
     )
 
-    creds: Any = None
-    if os.path.exists(token_file):
+    creds: Credentials | None = None
+    if token_path and os.path.exists(token_path):
         try:
-            creds = Credentials.from_authorized_user_file(token_file, SCOPES)
+            creds = Credentials.from_authorized_user_file(token_path, SCOPES)
         except Exception:
             creds = None
 
     if creds and creds.expired and creds.refresh_token:
         try:
             creds.refresh(Request())
-            with open(token_file, "w", encoding="utf-8") as f:
+            with open(token_path, "w", encoding="utf-8") as f:
                 f.write(creds.to_json())
         except Exception:
             creds = None
 
     if not creds or not creds.valid:
-        if allow_interactive_auth and creds_file and os.path.exists(creds_file):
+        if allow_interactive_auth and creds_path and os.path.exists(creds_path):
             try:
-                flow = InstalledAppFlow.from_client_secrets_file(creds_file, SCOPES)
+                flow = InstalledAppFlow.from_client_secrets_file(creds_path, SCOPES)
                 creds = flow.run_local_server(port=0)
-                with open(token_file, "w", encoding="utf-8") as f:
+                with open(token_path, "w", encoding="utf-8") as f:
                     f.write(creds.to_json())
             except Exception as exc:
-                return None, f"Nepodarilo sa dokončiť OAuth prihlásenie: {exc}"
+                return None, f"OAuth prihlásenie zlyhalo: {exc}"
         else:
-            return None, "Nie je aktívny Google token / credentials (nastavte token.json, credentials.json alebo service_account.json)."
+            return None, "Chýba platný token alebo credentials pre Google Kalendár."
 
     try:
-        service = build("calendar", "v3", credentials=creds, cache_discovery=False)
-        return service, "Pripojené k Google Kalendáru cez OAuth token."
+        return build("calendar", "v3", credentials=creds, cache_discovery=False), "OAuth OK"
     except Exception as exc:
-        return None, f"Chyba pri vytváraní Google Calendar klienta: {exc}"
-
-
-def _zostav_iso_cas(
-    datum_str: str,
-    cas_str: str,
-    krajina: str = "SR",
-    default_hod: int = 9,
-    default_min: int = 0,
-) -> str:
-    d_clean = str(datum_str or "").strip()[:10]
-    try:
-        d_obj = dt.datetime.strptime(d_clean, "%Y-%m-%d").date()
-    except Exception:
-        d_obj = dt.date.today()
-
-    c_clean = str(cas_str or "").strip()
-    h_val, m_val = default_hod, default_min
-    if ":" in c_clean:
-        parts = c_clean.split(":", 1)
-        try:
-            h_val = max(0, min(23, int(parts[0])))
-            m_val = max(0, min(59, int(parts[1][:2])))
-        except Exception:
-            pass
-
-    tz = _timezone_pre_krajinu(krajina)
-    start_local = dt.datetime.combine(d_obj, dt.time(h_val, m_val), tzinfo=tz)
-    return start_local.isoformat(timespec="seconds")
+        return None, f"Chyba inicializácie klienta GCal: {exc}"
 
 
 def vytvor_rýchly_gcal_odkaz(
@@ -269,36 +256,24 @@ def vytvor_rýchly_gcal_odkaz(
     popis: str = "",
     krajina_kod: str = "SR",
 ) -> str:
-    """Vygeneruje priamy odkaz na pridanie udalosti do Google Kalendára bez potreby API."""
-    tz = _timezone_pre_krajinu(krajina_kod)
-    start_iso = _zostav_iso_cas(datum_str, zaciatok_str, krajina=krajina_kod, default_hod=9, default_min=0)
-    end_iso = _zostav_iso_cas(datum_str, koniec_str, krajina=krajina_kod, default_hod=15, default_min=0)
-    dt_s = dt.datetime.fromisoformat(start_iso).astimezone(tz)
-    dt_e = dt.datetime.fromisoformat(end_iso).astimezone(tz)
-    if dt_e <= dt_s:
-        dt_e = dt_s + dt.timedelta(hours=2)
+    """Vytvorí rýchly odkaz na pridanie udalosti do webového Google Kalendára."""
+    start_dt = dt.datetime.fromisoformat(_zostav_iso_cas(datum_str, zaciatok_str, krajina=krajina_kod))
+    end_dt = dt.datetime.fromisoformat(_zostav_iso_cas(datum_str, koniec_str, krajina=krajina_kod))
+    if end_dt <= start_dt:
+        end_dt = start_dt + dt.timedelta(hours=4)
 
-    org_clean = str(organizacia or miesto or "Partner").strip()
-    sluzba_clean = str(sluzba or "Služba").strip()
-    summary = f"{sluzba_clean} – {org_clean}" if org_clean else sluzba_clean
-    details = (
-        f"Organizácia: {org_clean}\n"
-        f"Služba: {sluzba_clean}\n"
-        f"Miesto: {str(miesto or org_clean).strip()}\n"
-        f"Navrhovaný čas odchodu: {str(odchod_str or zaciatok_str or '').strip()}\n"
-        f"Entita / krajina: {krajina_kod}\n"
-        f"{str(popis or '').strip()}"
-    ).strip()
-
+    fmt = "%Y%m%dT%H%M%SZ"
+    dates_param = f"{start_dt.astimezone(dt.timezone.utc).strftime(fmt)}/{end_dt.astimezone(dt.timezone.utc).strftime(fmt)}"
+    title = f"{sluzba} – {organizacia}".strip(" –")
+    details_parts = [p for p in [popis, f"Odchod: {odchod_str}" if odchod_str else ""] if p]
     params = {
         "action": "TEMPLATE",
-        "text": summary,
-        "dates": f"{dt_s.strftime('%Y%m%dT%H%M%S')}/{dt_e.strftime('%Y%m%dT%H%M%S')}",
-        "details": details,
-        "location": str(miesto or org_clean).strip(),
-        "ctz": getattr(tz, "key", "Europe/Bratislava"),
+        "text": title,
+        "dates": dates_param,
+        "location": miesto or organizacia,
+        "details": "\n".join(details_parts),
     }
-    return "https://calendar.google.com/calendar/render?" + urllib.parse.urlencode(params)
+    return f"https://calendar.google.com/calendar/render?{urllib.parse.urlencode(params)}"
 
 
 def _uloz_alebo_aktualizuj_vazbu(
@@ -328,10 +303,12 @@ def _uloz_alebo_aktualizuj_vazbu(
                     dedup_key, gcal_event_id, calendar_id, zdroj_modul, zdroj_id,
                     organizacia, sluzba, datum_akcie, odchod_cas, zaciatok_cas,
                     koniec_cas, miesto, krajina, sync_stav, aktualizovane
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(dedup_key) DO UPDATE SET
-                    gcal_event_id = excluded.gcal_event_id,
+                    gcal_event_id = CASE
+                        WHEN excluded.gcal_event_id != '' THEN excluded.gcal_event_id
+                        ELSE gcal_vazby.gcal_event_id
+                    END,
                     calendar_id = excluded.calendar_id,
                     organizacia = excluded.organizacia,
                     sluzba = excluded.sluzba,
@@ -367,255 +344,6 @@ def _uloz_alebo_aktualizuj_vazbu(
         pass
 
 
-def _odosli_udalost_do_google_kalendara(
-    zdroj_modul: str,
-    zdroj_id: int | None,
-    sluzba: str,
-    organizacia: str,
-    miesto: str,
-    datum_str: str,
-    zaciatok_str: str,
-    koniec_str: str,
-    odchod_str: str,
-    popis: str,
-    krajina_kod: str,
-) -> dict[str, Any]:
-    """
-    Zapíše alebo aktualizuje udalosť v Google Kalendári a uloží väzbu v gcal_vazby.
-    """
-    init_gcal_db()
-    calendar_id = str(os.getenv("ETIEN_GCAL_CALENDAR_ID") or "primary").strip() or "primary"
-    org_clean = str(organizacia or miesto or "Partner").strip()
-    sluzba_clean = str(sluzba or "Služba").strip()
-    miesto_clean = str(miesto or org_clean).strip()
-    datum_clean = str(datum_str or dt.date.today().strftime("%Y-%m-%d")).strip()[:10]
-    zac_clean = str(zaciatok_str or "09:00").strip()[:5]
-    kon_clean = str(koniec_str or "15:00").strip()[:5]
-    odch_clean = str(odchod_str or zac_clean).strip()[:5]
-
-    dedup_key = hashlib.sha256(
-        f"{zdroj_modul}|{zdroj_id}|{datum_clean}|{zac_clean}|{org_clean}|{sluzba_clean}".encode("utf-8")
-    ).hexdigest()[:24]
-
-    existing_event_id = ""
-    try:
-        with get_connection() as conn:
-            row = conn.execute(
-                "SELECT gcal_event_id FROM gcal_vazby WHERE dedup_key = ? LIMIT 1",
-                (dedup_key,),
-            ).fetchone()
-            if row and row[0]:
-                existing_event_id = str(row[0]).strip()
-    except Exception:
-        pass
-
-    start_iso = _zostav_iso_cas(datum_clean, zac_clean, krajina=krajina_kod, default_hod=9, default_min=0)
-    end_iso = _zostav_iso_cas(datum_clean, kon_clean, krajina=krajina_kod, default_hod=15, default_min=0)
-    if end_iso <= start_iso:
-        dt_start = dt.datetime.fromisoformat(start_iso)
-        end_iso = (dt_start + dt.timedelta(hours=4)).isoformat(timespec="seconds")
-
-    gcal_url = vytvor_rýchly_gcal_odkaz(
-        datum_str=datum_clean,
-        zaciatok_str=zac_clean,
-        koniec_str=kon_clean,
-        sluzba=sluzba_clean,
-        organizacia=org_clean,
-        miesto=miesto_clean,
-        odchod_str=odch_clean,
-        popis=popis,
-        krajina_kod=krajina_kod,
-    )
-
-    summary = f"{sluzba_clean} – {org_clean}" if org_clean else sluzba_clean
-    description_lines = [
-        f"Organizácia: {org_clean}",
-        f"Služba: {sluzba_clean}",
-        f"Miesto výkonu: {miesto_clean}",
-        f"Navrhovaný čas odchodu: {odch_clean}",
-        f"Čas služby: {zac_clean} – {kon_clean}",
-        f"Entita / krajina: {krajina_kod}",
-        f"Zdroj: {zdroj_modul} #{zdroj_id or ''}",
-    ]
-    if str(popis or "").strip():
-        description_lines.append(str(popis).strip())
-    description = "\n".join(description_lines).strip()
-
-    event_body: dict[str, Any] = {
-        "summary": summary,
-        "location": miesto_clean,
-        "description": description,
-        "start": {"dateTime": start_iso},
-        "end": {"dateTime": end_iso},
-    }
-
-    service, status_msg = _ziskaj_gcal_sluzbu(allow_interactive_auth=False)
-    if service is None:
-        _uloz_alebo_aktualizuj_vazbu(
-            dedup_key=dedup_key,
-            gcal_event_id=existing_event_id,
-            calendar_id=calendar_id,
-            zdroj_modul=zdroj_modul,
-            zdroj_id=zdroj_id,
-            organizacia=org_clean,
-            sluzba=sluzba_clean,
-            datum_akcie=datum_clean,
-            odchod_cas=odch_clean,
-            zaciatok_cas=zac_clean,
-            koniec_cas=kon_clean,
-            miesto=miesto_clean,
-            krajina=krajina_kod,
-            sync_stav="CAKA_NA_PRIHLASENIE",
-        )
-        return {
-            "ok": False,
-            "event_id": existing_event_id,
-            "dedup_key": dedup_key,
-            "url": gcal_url,
-            "message": f"Google Kalendár: podklad uložený (odchod {odch_clean}, {zac_clean}–{kon_clean}), čaká na prihlásenie ({status_msg}).",
-        }
-
-    try:
-        if existing_event_id:
-            updated = service.events().update(calendarId=calendar_id, eventId=existing_event_id, body=event_body).execute()
-            ev_id = str(updated.get("id") or existing_event_id)
-            akcia_txt = "aktualizovaná"
-        else:
-            created = service.events().insert(calendarId=calendar_id, body=event_body).execute()
-            ev_id = str(created.get("id") or "")
-            akcia_txt = "zapísaná"
-
-        _uloz_alebo_aktualizuj_vazbu(
-            dedup_key=dedup_key,
-            gcal_event_id=ev_id,
-            calendar_id=calendar_id,
-            zdroj_modul=zdroj_modul,
-            zdroj_id=zdroj_id,
-            organizacia=org_clean,
-            sluzba=sluzba_clean,
-            datum_akcie=datum_clean,
-            odchod_cas=odch_clean,
-            zaciatok_cas=zac_clean,
-            koniec_cas=kon_clean,
-            miesto=miesto_clean,
-            krajina=krajina_kod,
-            sync_stav="SYNCHRONIZOVANE",
-        )
-        _zapis_notifikaciu_gcal(
-            zona="ZELENÁ",
-            typ_udalosti="GOOGLE KALENDÁR",
-            titulok=f"Google Kalendár: udalosť {akcia_txt} ({org_clean})",
-            sprava=f"{sluzba_clean} | {datum_clean} | Odchod {odch_clean} | Čas {zac_clean}–{kon_clean} | {miesto_clean}.",
-            zdroj_id=zdroj_id,
-        )
-        return {
-            "ok": True,
-            "event_id": ev_id,
-            "dedup_key": dedup_key,
-            "url": gcal_url,
-            "message": f"Google Kalendár: udalosť {akcia_txt} ({datum_clean}, odchod {odch_clean}, {zac_clean}–{kon_clean}).",
-        }
-    except Exception as exc:
-        _uloz_alebo_aktualizuj_vazbu(
-            dedup_key=dedup_key,
-            gcal_event_id=existing_event_id,
-            calendar_id=calendar_id,
-            zdroj_modul=zdroj_modul,
-            zdroj_id=zdroj_id,
-            organizacia=org_clean,
-            sluzba=sluzba_clean,
-            datum_akcie=datum_clean,
-            odchod_cas=odch_clean,
-            zaciatok_cas=zac_clean,
-            koniec_cas=kon_clean,
-            miesto=miesto_clean,
-            krajina=krajina_kod,
-            sync_stav="CHYBA_SYNCHRONIZACIE",
-        )
-        return {
-            "ok": False,
-            "event_id": existing_event_id,
-            "dedup_key": dedup_key,
-            "url": gcal_url,
-            "message": f"Google Kalendár: chyba zápisu ({exc}), väzba bola uložená.",
-        }
-
-
-def uloz_udalost_z_vyjazdu(
-    vyjazd_id: int | None = None,
-    blok: dict[str, Any] | None = None,
-    krajina_kod: str = "SR",
-    **kwargs: Any,
-) -> dict[str, Any]:
-    """Vstupný bod pre výjazdový modul po uložení v zelenej zóne."""
-    b: dict[str, Any] = {**kwargs, **(blok or {})}
-    return _odosli_udalost_do_google_kalendara(
-        zdroj_modul="vyjazd_modul",
-        zdroj_id=vyjazd_id,
-        sluzba=str(b.get("title") or b.get("sluzba") or "Výjazd"),
-        organizacia=str(b.get("organization") or b.get("organizacia") or b.get("location") or ""),
-        miesto=str(b.get("location") or b.get("miesto") or b.get("organization") or ""),
-        datum_str=str(b.get("date") or b.get("datum") or dt.date.today().strftime("%Y-%m-%d")),
-        zaciatok_str=str(b.get("start_time") or b.get("zaciatok_sluzby") or b.get("zaciatok") or "09:00"),
-        koniec_str=str(b.get("end_time") or b.get("koniec_sluzby") or b.get("koniec") or "15:00"),
-        odchod_str=str(
-            b.get("departure_time")
-            or b.get("navrhovany_odchod")
-            or b.get("odchod")
-            or b.get("start_time")
-            or b.get("zaciatok_sluzby")
-            or "09:00"
-        ),
-        popis=str(b.get("details") or b.get("popis") or ""),
-        krajina_kod=str(b.get("krajina") or krajina_kod or "SR"),
-    )
-
-
-def uloz_udalost_z_dopytu(
-    dopyt_id: int | None = None,
-    datum: str = "",
-    zaciatok: str = "09:00",
-    koniec: str = "15:00",
-    odchod: str = "",
-    hodiny: float = 4.0,
-    sluzba: str = "Supervízia",
-    organizacia: str = "",
-    miesto: str = "",
-    popis: str = "",
-    krajina: str = "SR",
-    **kwargs: Any,
-) -> dict[str, Any]:
-    """Vstupný bod pre dopytový modul po uložení v zelenej zóne."""
-    kon_vyp = koniec
-    if not koniec:
-        try:
-            dt_s = dt.datetime.strptime(
-                f"{datum or dt.date.today().strftime('%Y-%m-%d')} {zaciatok or '09:00'}",
-                "%Y-%m-%d %H:%M",
-            )
-            kon_vyp = (dt_s + dt.timedelta(hours=max(1.0, float(hodiny or 4.0)))).strftime("%H:%M")
-        except Exception:
-            kon_vyp = "15:00"
-
-    return _odosli_udalost_do_google_kalendara(
-        zdroj_modul="dopyty_modul",
-        zdroj_id=dopyt_id,
-        sluzba=sluzba,
-        organizacia=organizacia or miesto,
-        miesto=miesto or organizacia,
-        datum_str=datum or dt.date.today().strftime("%Y-%m-%d"),
-        zaciatok_str=zaciatok or "09:00",
-        koniec_str=kon_vyp,
-        odchod_str=odchod or zaciatok or "09:00",
-        popis=popis or str(kwargs.get("poznamka") or ""),
-        krajina_kod=krajina,
-    )
-
-
-vytvor_udalost_z_dopytu = uloz_udalost_z_dopytu
-sync_outgoing_event = uloz_udalost_z_dopytu
-
-
 def skontroluj_kolizie_v_kalendari(
     datum_str: str,
     zaciatok_str: str,
@@ -623,7 +351,7 @@ def skontroluj_kolizie_v_kalendari(
     krajina_kod: str = "SR",
     buffer_minut: int = 30,
 ) -> dict[str, Any]:
-    """Skontroluje prekryv alebo príliš tesný odstup udalostí v Google Kalendári (vrátane rezervy)."""
+    """Skontroluje časový prekryv alebo tesnú rezervu v Google Kalendári a v lokálnych väzbách."""
     init_gcal_db()
     calendar_id = str(os.getenv("ETIEN_GCAL_CALENDAR_ID") or "primary").strip() or "primary"
     tz = _timezone_pre_krajinu(krajina_kod)
@@ -673,15 +401,24 @@ def skontroluj_kolizie_v_kalendari(
     try:
         with get_connection() as conn:
             rows = conn.execute(
-                "SELECT organizacia, sluzba, odchod_cas, zaciatok_cas, koniec_cas FROM gcal_vazby WHERE datum_akcie = ?",
+                """
+                SELECT organizacia, sluzba, odchod_cas, zaciatok_cas, koniec_cas
+                FROM gcal_vazby
+                WHERE datum_akcie = ?
+                  AND sync_stav IN ('SYNCHRONIZOVANE', 'CAKA_NA_PRIHLASENIE', 'PRIPRAVENE')
+                """,
                 (str(datum_str or "")[:10],),
             ).fetchall()
             for r in rows:
                 od_c = str(r["odchod_cas"] or r["zaciatok_cas"] or "09:00")[:5]
                 do_c = str(r["koniec_cas"] or "11:00")[:5]
                 try:
-                    v_s = dt.datetime.fromisoformat(_zostav_iso_cas(datum_str, od_c, krajina=krajina_kod)).astimezone(tz)
-                    v_e = dt.datetime.fromisoformat(_zostav_iso_cas(datum_str, do_c, krajina=krajina_kod)).astimezone(tz)
+                    v_s = dt.datetime.fromisoformat(
+                        _zostav_iso_cas(datum_str, od_c, krajina=krajina_kod)
+                    ).astimezone(tz)
+                    v_e = dt.datetime.fromisoformat(
+                        _zostav_iso_cas(datum_str, do_c, krajina=krajina_kod)
+                    ).astimezone(tz)
                     if v_s < req_end and v_e > req_start:
                         kolizie.append(
                             {
@@ -697,6 +434,478 @@ def skontroluj_kolizie_v_kalendari(
         pass
 
     return {"ma_koliziu": len(kolizie) > 0, "pocet": len(kolizie), "kolizie": kolizie}
+
+
+def _vyhodnot_kalendarove_pravidla(
+    datum_str: str,
+    zaciatok_str: str,
+    koniec_str: str,
+    odchod_str: str,
+    sluzba: str,
+    popis: str,
+    krajina_kod: str,
+) -> dict[str, Any]:
+    """Vyhodnotí pravidlá dňa (Home Office pondelok/piatok, víkendy), strop 10 h a presuny."""
+    dovody: list[str] = []
+    odporucania: list[str] = []
+    vyzaduje_vynimku = False
+
+    try:
+        d = dt.date.fromisoformat(str(datum_str)[:10])
+    except Exception:
+        d = dt.date.today()
+
+    weekday = d.weekday()
+    tz = _timezone_pre_krajinu(krajina_kod)
+    start_dt = dt.datetime.fromisoformat(_zostav_iso_cas(datum_str, zaciatok_str, krajina=krajina_kod)).astimezone(tz)
+    end_dt = dt.datetime.fromisoformat(_zostav_iso_cas(datum_str, koniec_str, krajina=krajina_kod)).astimezone(tz)
+    if end_dt <= start_dt:
+        end_dt = start_dt + dt.timedelta(hours=4)
+
+    dep_dt = dt.datetime.fromisoformat(
+        _zostav_iso_cas(datum_str, odchod_str or zaciatok_str, krajina=krajina_kod)
+    ).astimezone(tz)
+
+    spojeny_text = f"{sluzba} {popis}".lower()
+    ma_presun_alebo_ubyt = (dep_dt < start_dt) or any(
+        k in spojeny_text for k in ("presun", "cesta", "km", "ubyt", "hotel", "nocľah", "noclah")
+    )
+
+    if weekday in (0, 4) and ma_presun_alebo_ubyt:
+        vyzaduje_vynimku = True
+        den_nazov = "Pondelok" if weekday == 0 else "Piatok"
+        dovody.append(f"{den_nazov} je nastavený ako Home Office režim; terénny presun alebo odchýlka vyžaduje výnimku.")
+        odporucania.append("Zvážte presun terénneho bloku na utorok–štvrtok alebo potvrďte výnimku.")
+
+    if weekday in (5, 6):
+        povolene_vikend = any(k in spojeny_text for k in ("supervíz", "superviz", "vzdeláv", "vzdelav", "kurz"))
+        if not povolene_vikend:
+            vyzaduje_vynimku = True
+            dovody.append("Víkendová udalosť mimo supervízie, vzdelávania alebo kurzu vyžaduje potvrdenie výnimky.")
+
+    trvanie_h = max(0.0, (end_dt - start_dt).total_seconds() / 3600.0)
+    celkove_okno_h = max(trvanie_h, (end_dt - min(dep_dt, start_dt)).total_seconds() / 3600.0)
+    if trvanie_h > 10.0 or celkove_okno_h > 10.0:
+        vyzaduje_vynimku = True
+        dovody.append(f"Prekročený denný strop 10 hodín (trvanie {trvanie_h:.1f} h, okno s odchodom {celkove_okno_h:.1f} h).")
+        odporucania.append("Rozdeľte blok na viac dní alebo skráťte aktívne okno pod 10 hodín.")
+
+    if dep_dt < start_dt:
+        presun_h = (start_dt - dep_dt).total_seconds() / 3600.0
+        if presun_h >= 4.0:
+            odporucania.append(f"Presun trvá približne {presun_h:.1f} h – zvážte zreťazenie trás alebo ubytovanie.")
+
+    return {
+        "vyzaduje_vynimku": vyzaduje_vynimku,
+        "dovody": dovody,
+        "odporucania": odporucania,
+    }
+
+
+def _odosli_udalost_do_google_kalendara(
+    zdroj_modul: str,
+    zdroj_id: int | None,
+    sluzba: str,
+    organizacia: str,
+    miesto: str,
+    datum_str: str,
+    zaciatok_str: str,
+    koniec_str: str,
+    odchod_str: str,
+    popis: str,
+    krajina_kod: str,
+) -> dict[str, Any]:
+    """Zapíše alebo aktualizuje udalosť v Google Kalendári a uloží väzbu v gcal_vazby."""
+    init_gcal_db()
+    calendar_id = str(os.getenv("ETIEN_GCAL_CALENDAR_ID") or "primary").strip() or "primary"
+    org_clean = str(organizacia or miesto or "Partner").strip()
+    sluzba_clean = str(sluzba or "Služba").strip()
+    miesto_clean = str(miesto or org_clean).strip()
+    datum_clean = str(datum_str or dt.date.today().strftime("%Y-%m-%d")).strip()[:10]
+    zac_clean = str(zaciatok_str or "09:00").strip()
+    kon_clean = str(koniec_str or "15:00").strip()
+    odch_clean = str(odchod_str or zac_clean).strip()
+
+    dedup_key = hashlib.sha256(
+        f"{zdroj_modul}|{zdroj_id}|{datum_clean}|{zac_clean}|{org_clean}|{sluzba_clean}".encode("utf-8")
+    ).hexdigest()[:24]
+
+    gcal_url = vytvor_rýchly_gcal_odkaz(
+        datum_str=datum_clean,
+        zaciatok_str=zac_clean,
+        koniec_str=kon_clean,
+        sluzba=sluzba_clean,
+        organizacia=org_clean,
+        miesto=miesto_clean,
+        odchod_str=odch_clean,
+        popis=popis,
+        krajina_kod=krajina_kod,
+    )
+
+    service, status_msg = _ziskaj_gcal_sluzbu(allow_interactive_auth=False)
+    if service is None:
+        _uloz_alebo_aktualizuj_vazbu(
+            dedup_key=dedup_key,
+            gcal_event_id="",
+            calendar_id=calendar_id,
+            zdroj_modul=zdroj_modul,
+            zdroj_id=zdroj_id,
+            organizacia=org_clean,
+            sluzba=sluzba_clean,
+            datum_akcie=datum_clean,
+            odchod_cas=odch_clean,
+            zaciatok_cas=zac_clean,
+            koniec_cas=kon_clean,
+            miesto=miesto_clean,
+            krajina=krajina_kod,
+            sync_stav="CAKA_NA_PRIHLASENIE",
+        )
+        return {
+            "ok": False,
+            "blocked": False,
+            "status": "CAKA_NA_PRIHLASENIE",
+            "dedup_key": dedup_key,
+            "url": gcal_url,
+            "message": f"Udalosť je uložená na neskoršiu synchronizáciu ({status_msg}).",
+        }
+
+    tz = _timezone_pre_krajinu(krajina_kod)
+    start_dt = dt.datetime.fromisoformat(_zostav_iso_cas(datum_clean, zac_clean, krajina=krajina_kod)).astimezone(tz)
+    end_dt = dt.datetime.fromisoformat(_zostav_iso_cas(datum_clean, kon_clean, krajina=krajina_kod)).astimezone(tz)
+    if end_dt <= start_dt:
+        end_dt = start_dt + dt.timedelta(hours=4)
+
+    popis_lines = [p for p in [popis, f"Odchod: {odch_clean}" if odch_clean else "", f"Zdroj: {zdroj_modul}"] if p]
+    body = {
+        "summary": f"{sluzba_clean} – {org_clean}".strip(" –"),
+        "location": miesto_clean,
+        "description": "\n".join(popis_lines),
+        "start": {"dateTime": start_dt.isoformat(), "timeZone": tz.key},
+        "end": {"dateTime": end_dt.isoformat(), "timeZone": tz.key},
+    }
+
+    existujuce_id = ""
+    try:
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT gcal_event_id FROM gcal_vazby WHERE dedup_key = ? LIMIT 1",
+                (dedup_key,),
+            ).fetchone()
+            if row and row["gcal_event_id"]:
+                existujuce_id = str(row["gcal_event_id"]).strip()
+    except Exception:
+        existujuce_id = ""
+
+    try:
+        if existujuce_id:
+            ev = service.events().update(calendarId=calendar_id, eventId=existujuce_id, body=body).execute()
+        else:
+            ev = service.events().insert(calendarId=calendar_id, body=body).execute()
+        ev_id = str((ev or {}).get("id") or existujuce_id or "").strip()
+        _uloz_alebo_aktualizuj_vazbu(
+            dedup_key=dedup_key,
+            gcal_event_id=ev_id,
+            calendar_id=calendar_id,
+            zdroj_modul=zdroj_modul,
+            zdroj_id=zdroj_id,
+            organizacia=org_clean,
+            sluzba=sluzba_clean,
+            datum_akcie=datum_clean,
+            odchod_cas=odch_clean,
+            zaciatok_cas=zac_clean,
+            koniec_cas=kon_clean,
+            miesto=miesto_clean,
+            krajina=krajina_kod,
+            sync_stav="SYNCHRONIZOVANE",
+        )
+        _zapis_notifikaciu_gcal(
+            zona="ZELENÁ",
+            typ_udalosti="SYNC GCAL",
+            titulok=f"Synchronizované do Google Kalendára ({org_clean})",
+            sprava=f"{datum_clean} ({zac_clean}–{kon_clean}) | {sluzba_clean}",
+            zdroj_id=zdroj_id,
+        )
+        return {
+            "ok": True,
+            "blocked": False,
+            "status": "SYNCHRONIZOVANE",
+            "gcal_event_id": ev_id,
+            "dedup_key": dedup_key,
+            "url": gcal_url,
+            "message": f"Udalosť bola zapísaná do Google Kalendára ({datum_clean}).",
+        }
+    except Exception as exc:
+        _uloz_alebo_aktualizuj_vazbu(
+            dedup_key=dedup_key,
+            gcal_event_id=existujuce_id,
+            calendar_id=calendar_id,
+            zdroj_modul=zdroj_modul,
+            zdroj_id=zdroj_id,
+            organizacia=org_clean,
+            sluzba=sluzba_clean,
+            datum_akcie=datum_clean,
+            odchod_cas=odch_clean,
+            zaciatok_cas=zac_clean,
+            koniec_cas=kon_clean,
+            miesto=miesto_clean,
+            krajina=krajina_kod,
+            sync_stav="CHYBA_SYNCHRONIZACIE",
+        )
+        return {
+            "ok": False,
+            "blocked": False,
+            "status": "CHYBA_SYNCHRONIZACIE",
+            "dedup_key": dedup_key,
+            "url": gcal_url,
+            "message": f"Chyba pri zápise do Google Kalendára: {exc}",
+        }
+
+
+def odosli_udalost_s_kontrolou(
+    zdroj_modul: str = "gcal_ui",
+    zdroj_id: int | None = None,
+    sluzba: str = "Služba",
+    organizacia: str = "",
+    miesto: str = "",
+    datum_str: str = "",
+    zaciatok_str: str = "09:00",
+    koniec_str: str = "15:00",
+    odchod_str: str = "",
+    popis: str = "",
+    krajina_kod: str = "SR",
+    vyzaduje_vynimku: bool = False,
+    vynimka_potvrdena: bool = False,
+    kolizia_potvrdena: bool = False,
+    kontrola_kolizii: bool = True,
+    buffer_minut: int = 30,
+) -> dict[str, Any]:
+    """Vyhodnotí pravidlá, kolízie a odošle udalosť do Google Kalendára."""
+    init_gcal_db()
+    calendar_id = str(os.getenv("ETIEN_GCAL_CALENDAR_ID") or "primary").strip() or "primary"
+    org_clean = str(organizacia or miesto or "Partner").strip()
+    sluzba_clean = str(sluzba or "Služba").strip()
+    miesto_clean = str(miesto or org_clean).strip()
+    datum_clean = str(datum_str or dt.date.today().strftime("%Y-%m-%d")).strip()[:10]
+    zac_clean = str(zaciatok_str or "09:00").strip()
+    kon_clean = str(koniec_str or "15:00").strip()
+    odch_clean = str(odchod_str or zac_clean).strip()
+    krajina_clean = str(krajina_kod or "SR").strip() or "SR"
+
+    dedup_key = hashlib.sha256(
+        f"{zdroj_modul}|{zdroj_id}|{datum_clean}|{zac_clean}|{org_clean}|{sluzba_clean}".encode("utf-8")
+    ).hexdigest()[:24]
+
+    gcal_url = vytvor_rýchly_gcal_odkaz(
+        datum_str=datum_clean,
+        zaciatok_str=zac_clean,
+        koniec_str=kon_clean,
+        sluzba=sluzba_clean,
+        organizacia=org_clean,
+        miesto=miesto_clean,
+        odchod_str=odch_clean,
+        popis=popis,
+        krajina_kod=krajina_clean,
+    )
+
+    pravidla_res = _vyhodnot_kalendarove_pravidla(
+        datum_str=datum_clean,
+        zaciatok_str=zac_clean,
+        koniec_str=kon_clean,
+        odchod_str=odch_clean,
+        sluzba=sluzba_clean,
+        popis=popis,
+        krajina_kod=krajina_clean,
+    )
+    celkova_vynimka = bool(vyzaduje_vynimku) or bool(pravidla_res.get("vyzaduje_vynimku"))
+    dovody_vynimky = list(pravidla_res.get("dovody") or [])
+    odporucania = list(pravidla_res.get("odporucania") or [])
+
+    if celkova_vynimka and not bool(vynimka_potvrdena):
+        dovod_txt = " ".join(dovody_vynimky) if dovody_vynimky else "Udalosť vyžaduje potvrdenie výnimky."
+        _uloz_alebo_aktualizuj_vazbu(
+            dedup_key=dedup_key,
+            gcal_event_id="",
+            calendar_id=calendar_id,
+            zdroj_modul=zdroj_modul,
+            zdroj_id=zdroj_id,
+            organizacia=org_clean,
+            sluzba=sluzba_clean,
+            datum_akcie=datum_clean,
+            odchod_cas=odch_clean,
+            zaciatok_cas=zac_clean,
+            koniec_cas=kon_clean,
+            miesto=miesto_clean,
+            krajina=krajina_clean,
+            sync_stav="CAKA_NA_VYBER_VYNIMKY",
+        )
+        _zapis_notifikaciu_gcal(
+            zona="ČERVENÁ",
+            typ_udalosti="VÝNIMKA GCAL",
+            titulok=f"Zablokované odoslanie do GCal ({org_clean})",
+            sprava=f"{datum_clean} ({zac_clean}–{kon_clean}) | {dovod_txt}",
+            zdroj_id=zdroj_id,
+        )
+        return {
+            "ok": False,
+            "blocked": True,
+            "reason": "vynimka_nepotvrdena",
+            "dovody": dovody_vynimky,
+            "odporucania": odporucania,
+            "dedup_key": dedup_key,
+            "url": gcal_url,
+            "message": f"Odoslanie do Google Kalendára bolo pozastavené: {dovod_txt}",
+        }
+
+    potvrdenie_kolizie = bool(kolizia_potvrdena) or bool(vynimka_potvrdena)
+    if bool(kontrola_kolizii):
+        kol_res = skontroluj_kolizie_v_kalendari(
+            datum_str=datum_clean,
+            zaciatok_str=odch_clean or zac_clean,
+            koniec_str=kon_clean,
+            krajina_kod=krajina_clean,
+            buffer_minut=buffer_minut,
+        )
+        if kol_res.get("ma_koliziu") and not potvrdenie_kolizie:
+            kol_popis = ", ".join(
+                f"{k.get('nazov')} ({k.get('od')}–{k.get('do')})"
+                for k in (kol_res.get("kolizie") or [])
+            )
+            _uloz_alebo_aktualizuj_vazbu(
+                dedup_key=dedup_key,
+                gcal_event_id="",
+                calendar_id=calendar_id,
+                zdroj_modul=zdroj_modul,
+                zdroj_id=zdroj_id,
+                organizacia=org_clean,
+                sluzba=sluzba_clean,
+                datum_akcie=datum_clean,
+                odchod_cas=odch_clean,
+                zaciatok_cas=zac_clean,
+                koniec_cas=kon_clean,
+                miesto=miesto_clean,
+                krajina=krajina_clean,
+                sync_stav="KOLIZIA_KALENDARA",
+            )
+            _zapis_notifikaciu_gcal(
+                zona="ORANŽOVÁ",
+                typ_udalosti="KOLÍZIA GCAL",
+                titulok=f"Kolízia v kalendári ({org_clean})",
+                sprava=f"{datum_clean} | Zistená kolízia: {kol_popis}",
+                zdroj_id=zdroj_id,
+            )
+            return {
+                "ok": False,
+                "blocked": True,
+                "reason": "kolizia_v_kalendari",
+                "kolizie": kol_res.get("kolizie") or [],
+                "dovody": dovody_vynimky,
+                "odporucania": odporucania,
+                "dedup_key": dedup_key,
+                "url": gcal_url,
+                "message": f"Zistená kolízia v kalendári ({kol_popis}). Potvrďte výnimku alebo upravte čas.",
+            }
+
+    vysledok = _odosli_udalost_do_google_kalendara(
+        zdroj_modul=zdroj_modul,
+        zdroj_id=zdroj_id,
+        sluzba=sluzba_clean,
+        organizacia=org_clean,
+        miesto=miesto_clean,
+        datum_str=datum_clean,
+        zaciatok_str=zac_clean,
+        koniec_str=kon_clean,
+        odchod_str=odch_clean,
+        popis=popis,
+        krajina_kod=krajina_clean,
+    )
+    vysledok["dovody"] = dovody_vynimky
+    vysledok["odporucania"] = odporucania
+    return vysledok
+
+
+def uloz_udalost_z_vyjazdu(
+    vyjazd_id: int | None = None,
+    blok: dict[str, Any] | None = None,
+    krajina_kod: str = "SR",
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Vstupný bod pre výjazdový modul po uložení v zelenej zóne."""
+    b: dict[str, Any] = {**kwargs, **(blok or {})}
+    return odosli_udalost_s_kontrolou(
+        zdroj_modul="vyjazd_modul",
+        zdroj_id=vyjazd_id,
+        sluzba=str(b.get("title") or b.get("sluzba") or "Výjazd"),
+        organizacia=str(b.get("organization") or b.get("organizacia") or b.get("location") or ""),
+        miesto=str(b.get("location") or b.get("miesto") or b.get("organization") or ""),
+        datum_str=str(b.get("date") or b.get("datum") or dt.date.today().strftime("%Y-%m-%d")),
+        zaciatok_str=str(b.get("start_time") or b.get("zaciatok_sluzby") or b.get("zaciatok") or "09:00"),
+        koniec_str=str(b.get("end_time") or b.get("koniec_sluzby") or b.get("koniec") or "15:00"),
+        odchod_str=str(
+            b.get("departure_time")
+            or b.get("navrhovany_odchod")
+            or b.get("odchod")
+            or b.get("start_time")
+            or b.get("zaciatok_sluzby")
+            or "09:00"
+        ),
+        popis=str(b.get("details") or b.get("popis") or ""),
+        krajina_kod=str(b.get("krajina") or krajina_kod or "SR"),
+        vyzaduje_vynimku=bool(b.get("vyzaduje_vynimku", b.get("requires_override", False))),
+        vynimka_potvrdena=bool(b.get("vynimka_potvrdena", b.get("override_confirmed", False))),
+        kolizia_potvrdena=bool(b.get("kolizia_potvrdena", False)),
+        kontrola_kolizii=bool(b.get("kontrola_kolizii", True)),
+        buffer_minut=int(b.get("buffer_minut", 30) or 30),
+    )
+
+
+def uloz_udalost_z_dopytu(
+    dopyt_id: int | None = None,
+    datum: str = "",
+    zaciatok: str = "09:00",
+    koniec: str = "15:00",
+    odchod: str = "",
+    hodiny: float = 4.0,
+    sluzba: str = "Supervízia",
+    organizacia: str = "",
+    miesto: str = "",
+    popis: str = "",
+    krajina: str = "SR",
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Vstupný bod pre dopytový modul po uložení v zelenej zóne."""
+    kon_vyp = koniec
+    if not koniec:
+        try:
+            dt_s = dt.datetime.strptime(
+                f"{datum or dt.date.today().strftime('%Y-%m-%d')} {zaciatok or '09:00'}",
+                "%Y-%m-%d %H:%M",
+            )
+            kon_vyp = (dt_s + dt.timedelta(hours=max(1.0, float(hodiny or 4.0)))).strftime("%H:%M")
+        except Exception:
+            kon_vyp = "15:00"
+
+    return odosli_udalost_s_kontrolou(
+        zdroj_modul="dopyty_modul",
+        zdroj_id=dopyt_id,
+        sluzba=sluzba,
+        organizacia=organizacia or miesto,
+        miesto=miesto or organizacia,
+        datum_str=datum or dt.date.today().strftime("%Y-%m-%d"),
+        zaciatok_str=zaciatok or "09:00",
+        koniec_str=kon_vyp,
+        odchod_str=odchod or zaciatok or "09:00",
+        popis=popis or str(kwargs.get("poznamka") or ""),
+        krajina_kod=krajina,
+        vyzaduje_vynimku=bool(kwargs.get("vyzaduje_vynimku", kwargs.get("requires_override", False))),
+        vynimka_potvrdena=bool(kwargs.get("vynimka_potvrdena", kwargs.get("override_confirmed", False))),
+        kolizia_potvrdena=bool(kwargs.get("kolizia_potvrdena", False)),
+        kontrola_kolizii=bool(kwargs.get("kontrola_kolizii", True)),
+        buffer_minut=int(kwargs.get("buffer_minut", 30) or 30),
+    )
+
+
+vytvor_udalost_z_dopytu = uloz_udalost_z_dopytu
+sync_outgoing_event = uloz_udalost_z_dopytu
 
 
 def zosynchronizuj_cakajuce_vazby(limit: int = 25) -> dict[str, Any]:
@@ -747,10 +956,20 @@ def zosynchronizuj_cakajuce_vazby(limit: int = 25) -> dict[str, Any]:
     }
 
 
+def _format_cas_z_iso(raw_str: str, fallback: str = "09:00") -> str:
+    txt = str(raw_str or "").strip()
+    if not txt:
+        return fallback
+    try:
+        return dt.datetime.fromisoformat(txt).strftime("%H:%M")
+    except Exception:
+        return txt[11:16] if len(txt) >= 16 else fallback
+
+
 def nacitaj_a_spracuj_spatnu_vazbu(dni_dozadu: int = 7, dni_dopredu: int = 30) -> dict[str, Any]:
     """
     Načíta udalosti z Google Kalendára, odfiltruje tie, ktoré už vytvoril systém v gcal_vazby,
-    a odovzdá ich do vstup_brana.py (5-krokový motor) a fakturacia_modul.py (pre iDoklady).
+    a odovzdá ich do vstup_brana.py a fakturacia_modul.py.
     """
     init_gcal_db()
     calendar_id = str(os.getenv("ETIEN_GCAL_CALENDAR_ID") or "primary").strip() or "primary"
@@ -758,38 +977,35 @@ def nacitaj_a_spracuj_spatnu_vazbu(dni_dozadu: int = 7, dni_dopredu: int = 30) -
     if service is None:
         return {"ok": False, "pocet": 0, "message": f"Spätná väzba z Google Kalendára neprebehla: {status_msg}"}
 
-    zname_event_ids: set[str] = set()
-    try:
-        with get_connection() as conn:
-            rows = conn.execute(
-                "SELECT gcal_event_id FROM gcal_vazby WHERE gcal_event_id IS NOT NULL AND gcal_event_id != ''"
-            ).fetchall()
-            zname_event_ids = {str(r[0]).strip() for r in rows if r and r[0]}
-    except Exception:
-        zname_event_ids = set()
-
-    tz_local = _timezone_pre_krajinu("SR")
-    now_local = dt.datetime.now(tz_local)
-    time_min = (now_local - dt.timedelta(days=max(1, int(dni_dozadu)))).isoformat()
-    time_max = (now_local + dt.timedelta(days=max(1, int(dni_dopredu)))).isoformat()
+    tz = _timezone_pre_krajinu("SR")
+    now_local = dt.datetime.now(tz)
+    t_min = (now_local - dt.timedelta(days=max(1, int(dni_dozadu)))).isoformat()
+    t_max = (now_local + dt.timedelta(days=max(1, int(dni_dopredu)))).isoformat()
 
     try:
-        events_resp = (
+        items = (
             service.events()
-            .list(
-                calendarId=calendar_id,
-                timeMin=time_min,
-                timeMax=time_max,
-                singleEvents=True,
-                orderBy="startTime",
-            )
+            .list(calendarId=calendar_id, timeMin=t_min, timeMax=t_max, singleEvents=True)
             .execute()
+            .get("items")
+            or []
         )
-        items = events_resp.get("items") or []
     except Exception as exc:
         return {"ok": False, "pocet": 0, "message": f"Chyba pri čítaní Google Kalendára: {exc}"}
 
-    externe_udalosti: list[dict[str, Any]] = []
+    zname_event_ids: set[str] = set()
+    try:
+        with get_connection() as conn:
+            for r in conn.execute(
+                "SELECT gcal_event_id FROM gcal_vazby WHERE gcal_event_id IS NOT NULL AND gcal_event_id != ''"
+            ).fetchall():
+                zname_event_ids.add(str(r[0]).strip())
+    except Exception:
+        pass
+
+    spracovane_pocet = 0
+    chyby_integracie: list[str] = []
+
     for ev in items:
         if not isinstance(ev, dict) or ev.get("status") == "cancelled":
             continue
@@ -797,166 +1013,190 @@ def nacitaj_a_spracuj_spatnu_vazbu(dni_dozadu: int = 7, dni_dopredu: int = 30) -
         if not ev_id or ev_id in zname_event_ids:
             continue
 
-        start_raw = str((ev.get("start") or {}).get("dateTime") or (ev.get("start") or {}).get("date") or "")
-        end_raw = str((ev.get("end") or {}).get("dateTime") or (ev.get("end") or {}).get("date") or "")
-        hodiny_odhad = 4.0
+        summary = str(ev.get("summary") or "").strip()
+        description = str(ev.get("description") or "").strip()
+        location = str(ev.get("location") or "").strip()
+        s_raw = str((ev.get("start") or {}).get("dateTime") or (ev.get("start") or {}).get("date") or "").strip()
+        e_raw = str((ev.get("end") or {}).get("dateTime") or (ev.get("end") or {}).get("date") or "").strip()
+
+        datum_akcie = s_raw[:10] if len(s_raw) >= 10 else dt.date.today().strftime("%Y-%m-%d")
+        hodiny_odhad = 2.0
         try:
-            if "T" in start_raw and "T" in end_raw:
-                dt_s = dt.datetime.fromisoformat(start_raw)
-                dt_e = dt.datetime.fromisoformat(end_raw)
-                rozdiely_h = (dt_e - dt_s).total_seconds() / 3600.0
-                if rozdiely_h > 0:
-                    hodiny_odhad = round(rozdiely_h, 2)
+            if "T" in s_raw and "T" in e_raw:
+                dt_s = dt.datetime.fromisoformat(s_raw)
+                dt_e = dt.datetime.fromisoformat(e_raw)
+                diff_h = (dt_e - dt_s).total_seconds() / 3600.0
+                if diff_h > 0:
+                    hodiny_odhad = round(diff_h, 2)
         except Exception:
             pass
 
-        summary = str(ev.get("summary") or "Udalosť z Google Kalendára").strip()
-        desc = str(ev.get("description") or "").strip()
-        loc = str(ev.get("location") or "").strip()
-        org_email = str(((ev.get("organizer") or {}).get("email")) or "").strip()
+        vysledok_brany: dict[str, Any] = {}
+        if _vstup_brana is not None and hasattr(_vstup_brana, "spracuj_vstup"):
+            try:
+                vysledok_brany = (
+                    _vstup_brana.spracuj_vstup(
+                        {
+                            "zdroj_kanal": "gcal",
+                            "odosielatel": "Google Kalendár",
+                            "predmet": summary or "Udalosť z Google Kalendára",
+                            "text": f"{summary}\n{location}\n{description}".strip(),
+                            "datum_akcie": datum_akcie,
+                            "miesto": location,
+                            "hodiny": hodiny_odhad,
+                        }
+                    )
+                    or {}
+                )
+            except Exception as exc:
+                chyby_integracie.append(f"vstup_brana ({ev_id}): {exc}")
 
-        externe_udalosti.append(
-            {
-                "id": ev_id,
-                "event_id": ev_id,
-                "kanal": "gcal",
-                "odosielatel": org_email or loc or "Google Kalendár",
-                "predmet": summary,
-                "location": loc,
-                "cas_prijatia": start_raw or dt.datetime.now(tz_local).isoformat(timespec="seconds"),
-                "hodiny": hodiny_odhad,
-                "text": f"{summary}\n{loc}\n{desc}".strip(),
-            }
+        if _fakturacia_modul is not None and hasattr(
+            _fakturacia_modul, "spracuj_udalost_z_kalendara_pre_fakturaciu"
+        ):
+            try:
+                _fakturacia_modul.spracuj_udalost_z_kalendara_pre_fakturaciu(
+                    {
+                        "gcal_event_id": ev_id,
+                        "summary": summary,
+                        "description": description,
+                        "location": location,
+                        "datum_akcie": datum_akcie,
+                        "hodiny": hodiny_odhad,
+                        "vstup_brana": vysledok_brany,
+                    }
+                )
+            except Exception as exc:
+                chyby_integracie.append(f"fakturacia_modul ({ev_id}): {exc}")
+
+        dedup_key = hashlib.sha256(f"gcal_in|{ev_id}|{datum_akcie}".encode("utf-8")).hexdigest()[:24]
+        _uloz_alebo_aktualizuj_vazbu(
+            dedup_key=dedup_key,
+            gcal_event_id=ev_id,
+            calendar_id=calendar_id,
+            zdroj_modul="gcal_spatna_vazba",
+            zdroj_id=None,
+            organizacia=location or summary or "Google Kalendár",
+            sluzba=summary or "Udalosť z kalendára",
+            datum_akcie=datum_akcie,
+            odchod_cas="",
+            zaciatok_cas=_format_cas_z_iso(s_raw, "09:00"),
+            koniec_cas=_format_cas_z_iso(e_raw, "11:00"),
+            miesto=location,
+            krajina="SR",
+            sync_stav="SPRACOVANE_Z_GCAL",
         )
-
-    spracovane: list[dict[str, Any]] = []
-    if externe_udalosti and _vstup_brana is not None and hasattr(_vstup_brana, "spracuj_spatnu_vazbu_z_kalendara"):
-        spracovane = _vstup_brana.spracuj_spatnu_vazbu_z_kalendara(externe_udalosti)
-    else:
-        spracovane = externe_udalosti
-
-    podklady_vytvorene = 0
-    if _fakturacia_modul is not None and hasattr(_fakturacia_modul, "spracuj_udalost_z_kalendara_pre_fakturaciu"):
-        for sp in spracovane:
-            res_f = _fakturacia_modul.spracuj_udalost_z_kalendara_pre_fakturaciu(sp)
-            if res_f:
-                podklady_vytvorene += 1
-
-    if spracovane:
         _zapis_notifikaciu_gcal(
             zona="ŽLTÁ",
-            typ_udalosti="SPÄTNÁ VÄZBA Z KALENDÁRA",
-            titulok=f"Google Kalendár: spracovaných {len(spracovane)} nových/zmenených udalostí",
-            sprava=f"Vytvorených alebo doplnených podkladov pre iDoklady: {podklady_vytvorene}.",
+            typ_udalosti="SPÄTNÁ VÄZBA GCAL",
+            titulok=f"Nová udalosť z Google Kalendára ({summary or ev_id})",
+            sprava=f"Dátum {datum_akcie} | Odhad {hodiny_odhad} h | Miesto: {location or '-'}.",
+            zdroj_id=None,
         )
+        zname_event_ids.add(ev_id)
+        spracovane_pocet += 1
+
+    msg = f"Spätná väzba z Google Kalendára dokončená: spracovaných {spracovane_pocet} nových udalostí."
+    if chyby_integracie:
+        msg += f" Upozornenia: {'; '.join(chyby_integracie)}"
 
     return {
         "ok": True,
-        "pocet": len(spracovane),
-        "podklady": podklady_vytvorene,
-        "message": f"Google Kalendár skontrolovaný. Nové/zmenené udalosti: {len(spracovane)} | Podklady pre iDoklady: {podklady_vytvorene}.",
+        "pocet": spracovane_pocet,
+        "chyby": chyby_integracie,
+        "message": msg,
     }
 
 
 def render() -> None:
+    """Prehľad väzieb Google Kalendára, kontrola pravidiel/kolízií s checkboxom a spätná väzba."""
     init_gcal_db()
-    st.header("🗓️ Google Kalendár – Synchronizácia & Spätná väzba")
+    st.header("📅 Google Kalendár – synchronizácia, výnimky & kolízie")
     st.caption(
-        "Priamy zápis udalostí po zelenej zóne (služba, začiatok a koniec, miesto, organizácia, čas odchodu), "
-        "kontrola kolízií, fronta čakajúcich väzieb a spätná väzba z Google Kalendára bez slučiek a duplicít."
+        "Stráži Home Office, víkendy, strop 10 h, presuny a kolízie pred zápisom do Google Kalendára a spracúva spätnú väzbu."
     )
 
-    service, status_msg = _ziskaj_gcal_sluzbu(allow_interactive_auth=False)
-    if service is not None:
-        st.success(f"🟢 {status_msg}")
-    else:
-        st.warning(f"🟠 {status_msg}")
-
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        if st.button("🔄 Spätná väzba z GCal", use_container_width=True, type="primary"):
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        if st.button("🔄 Synchronizovať čakajúce väzby", use_container_width=True):
+            res = zosynchronizuj_cakajuce_vazby()
+            st.info(res.get("message", ""))
+            st.rerun()
+    with col2:
+        if st.button("📥 Načítať spätnú väzbu z GCal", use_container_width=True):
             res = nacitaj_a_spracuj_spatnu_vazbu()
-            if res.get("ok"):
-                st.success(res.get("message", "Hotovo."))
-            else:
-                st.warning(res.get("message", "Nepodarilo sa vykonať synchronizáciu."))
+            st.info(res.get("message", ""))
             st.rerun()
-    with c2:
-        if st.button("📤 Odoslať čakajúce väzby", use_container_width=True):
-            res_q = zosynchronizuj_cakajuce_vazby()
-            if res_q.get("ok"):
-                st.success(res_q.get("message", "Hotovo."))
-            else:
-                st.warning(res_q.get("message", "Nepodarilo sa odoslať čakajúce väzby."))
-            st.rerun()
-    with c3:
-        if st.button("🔐 Autorizovať OAuth", use_container_width=True):
-            srv_auth, auth_msg = _ziskaj_gcal_sluzbu(allow_interactive_auth=True)
-            if srv_auth is not None:
-                st.success(f"🟢 {auth_msg}")
-            else:
-                st.error(auth_msg)
-            st.rerun()
+    with col3:
+        _, auth_msg = _ziskaj_gcal_sluzbu(allow_interactive_auth=False)
+        st.caption(f"Stav API: {auth_msg}")
 
-    st.markdown("---")
-    st.subheader("➕ Rýchly zápis udalosti a kontrola kolízií")
-    with st.form("gcal_rychly_zapis_form"):
-        f1, f2, f3, f4 = st.columns([2, 2, 1.3, 1.2])
-        org_in = f1.text_input("Organizácia / klient", placeholder="napr. DSS Partizánske")
-        sluzba_in = f2.text_input("Služba / typ akcie", value="Supervízia")
-        datum_in = f3.date_input("Dátum", value=dt.date.today())
-        kraj_in = f4.selectbox("Krajina", ["SR", "ČR"], index=0)
+    with st.expander("🛡️ Overenie a odoslanie udalosti s potvrdením výnimky", expanded=False):
+        f_col1, f_col2, f_col3 = st.columns(3)
+        with f_col1:
+            u_datum = st.date_input("Dátum akcie", value=dt.date.today(), key="gcal_ui_datum")
+            u_odchod = st.text_input("Čas odchodu (HH:MM)", value="08:30", key="gcal_ui_odchod")
+        with f_col2:
+            u_zaciatok = st.text_input("Začiatok (HH:MM)", value="09:00", key="gcal_ui_zaciatok")
+            u_koniec = st.text_input("Koniec (HH:MM)", value="15:00", key="gcal_ui_koniec")
+        with f_col3:
+            u_sluzba = st.text_input("Služba", value="Supervízia", key="gcal_ui_sluzba")
+            u_org = st.text_input("Organizácia / miesto", value="", key="gcal_ui_org")
 
-        t1, t2, t3, t4 = st.columns([1.2, 1.2, 1.2, 2.4])
-        odchod_in = t1.time_input("Odchod", value=dt.time(8, 0))
-        zac_in = t2.time_input("Začiatok", value=dt.time(9, 0))
-        kon_in = t3.time_input("Koniec", value=dt.time(13, 0))
-        miesto_in = t4.text_input("Miesto výkonu", placeholder="napr. Partizánske")
+        u_krajina = st.selectbox("Krajina / entita", options=["SR", "ČR"], index=0, key="gcal_ui_krajina")
+        u_popis = st.text_area("Poznámka / trasa / ubytovanie", value="", height=70, key="gcal_ui_popis")
+        u_potvrd = st.checkbox(
+            "Potvrdzujem výnimku / prekryv v kalendári (povoliť zápis aj pri upozornení alebo kolízii)",
+            value=False,
+            key="gcal_ui_vynimka_potvrdena",
+        )
 
-        popis_in = st.text_input("Poznámka / podklad", placeholder="Voliteľná poznámka do popisu udalosti")
-        sub_gcal = st.form_submit_button("📅 Skontrolovať kolízie a uložiť / odoslať")
-
-        if sub_gcal:
-            d_txt = datum_in.strftime("%Y-%m-%d")
-            z_txt = zac_in.strftime("%H:%M")
-            k_txt = kon_in.strftime("%H:%M")
-            o_txt = odchod_in.strftime("%H:%M")
-            kol = skontroluj_kolizie_v_kalendari(d_txt, o_txt, k_txt, krajina_kod=kraj_in, buffer_minut=30)
-            if kol.get("ma_koliziu"):
-                for k_item in kol.get("kolizie") or []:
-                    st.warning(
-                        f"⚠️ Možná kolízia ({k_item.get('zdroj')}): {k_item.get('nazov')} "
-                        f"v čase {k_item.get('od')}–{k_item.get('do')} (vrátane rezervy)."
-                    )
-            res_u = _odosli_udalost_do_google_kalendara(
-                zdroj_modul="gcal_sync_modul",
+        if st.button("📤 Skontrolovať a odoslať do Google Kalendára", type="primary", key="gcal_ui_odoslat"):
+            res = odosli_udalost_s_kontrolou(
+                zdroj_modul="gcal_ui",
                 zdroj_id=None,
-                sluzba=sluzba_in,
-                organizacia=org_in,
-                miesto=miesto_in or org_in,
-                datum_str=d_txt,
-                zaciatok_str=z_txt,
-                koniec_str=k_txt,
-                odchod_str=o_txt,
-                popis=popis_in,
-                krajina_kod=kraj_in,
+                sluzba=u_sluzba,
+                organizacia=u_org,
+                miesto=u_org,
+                datum_str=u_datum.strftime("%Y-%m-%d"),
+                zaciatok_str=u_zaciatok,
+                koniec_str=u_koniec,
+                odchod_str=u_odchod,
+                popis=u_popis,
+                krajina_kod=u_krajina,
+                vynimka_potvrdena=u_potvrd,
+                kolizia_potvrdena=u_potvrd,
             )
-            if res_u.get("ok"):
-                st.success(res_u.get("message", "Udalosť bola zapísaná."))
+            for odp in res.get("odporucania") or []:
+                st.info(odp)
+            if res.get("blocked"):
+                st.warning(res.get("message", "Odoslanie bolo pozastavené."))
+                for dv in res.get("dovody") or []:
+                    st.write(f"• {dv}")
+            elif res.get("ok"):
+                st.success(res.get("message", "Udalosť bola spracovaná."))
             else:
-                st.info(res_u.get("message", "Väzba bola uložená."))
-            if res_u.get("url"):
-                st.link_button("🔗 Otvoriť šablónu v Google Kalendári", res_u["url"])
+                st.info(res.get("message", ""))
+            if res.get("url"):
+                st.link_button("Otvoriť rýchly odkaz v Google Kalendári", res["url"])
 
-    st.markdown("---")
-    st.subheader("🔗 Prepojené udalosti a väzby (`gcal_vazby`)")
     try:
         with get_connection() as conn:
-            df_vazby = pd.read_sql("SELECT * FROM gcal_vazby ORDER BY id DESC", conn)
+            rows = conn.execute(
+                """
+                SELECT id, datum_akcie, odchod_cas, zaciatok_cas, koniec_cas,
+                       organizacia, sluzba, miesto, krajina, sync_stav, gcal_event_id, aktualizovane
+                FROM gcal_vazby
+                ORDER BY id DESC
+                LIMIT 100
+                """
+            ).fetchall()
+        data = [dict(r) for r in rows]
     except Exception:
-        df_vazby = pd.DataFrame()
+        data = []
 
-    if df_vazby.empty:
-        st.info("Zatiaľ nie sú zaevidované žiadne kalendárové väzby.")
-    else:
-        st.dataframe(df_vazby, use_container_width=True, hide_index=True)
+    if not data:
+        st.info("Zatiaľ nie sú zapísané žiadne kalendárové väzby.")
+        return
+
+    st.dataframe(pd.DataFrame(data), use_container_width=True, hide_index=True)
