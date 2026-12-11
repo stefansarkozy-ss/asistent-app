@@ -1,11 +1,44 @@
 # ==========================================
-# validator.py - ETIENs ASISTENT (VRCHOLOVÝ ŠÉF & DOZOR)
+# validator.py - ETIEN AI VALIDÁTOR (VRCHOLOVÝ ŠÉF, DOZOR & ROZHODCA)
 # ==========================================
 
-import datetime
-from databaze import get_connection
+from __future__ import annotations
 
-SUPERVIZNE_MODALITY_MAP = {
+import datetime as dt
+import hashlib
+import math
+import sqlite3
+from typing import Any
+
+from databaze import get_connection
+from pravidla import (
+    HODINOVE_SADZBY,
+    KURZ_EUR_CZK,
+    LEGISLATIVA,
+    MAX_DENNY_LIMIT_HODIN,
+    ZONA_CERVENA,
+    ZONA_ODZNAK,
+    ZONA_ORANZOVA,
+    ZONA_POPIS,
+    ZONA_PORADIE,
+    ZONA_ZELENA,
+    ZONA_ZLTA,
+    _cislo as _pravidla_cislo,
+    ako_cas,
+    ako_datum,
+    je_krizovy_text,
+    kod_krajiny,
+    navrhni_zretazenie_trasy,
+    odchod_a_koniec,
+    peniaze,
+    rozpoznej_kontext_lokality,
+    vyhodnot_harmonogram,
+    vyhodnot_zonu_semafora,
+    vypocitaj_naklady,
+    zostav_hlavicku_idoklady,
+)
+
+SUPERVIZNE_MODALITY_MAP: dict[str, str] = {
     "reflektujúci": "Individuálna supervízia (Reflektujúci tím)",
     "debriefing": "Akútny krízový debriefing",
     "manažérsk": "Manažérska a riadiaca supervízia",
@@ -18,158 +51,846 @@ SUPERVIZNE_MODALITY_MAP = {
 }
 
 
+def _num(hodnota: Any, default: float = 0.0) -> float:
+    """Bezpečne prevedie hodnotu na float a ošetrí None, NaN, inf aj čiarku."""
+    if hodnota is None or isinstance(hodnota, bool):
+        return default
+    if isinstance(hodnota, (int, float)):
+        val = float(hodnota)
+        return default if (math.isnan(val) or math.isinf(val)) else val
+    text = str(hodnota).strip().replace(",", ".")
+    if not text or text.lower() in {"nan", "none", "null"}:
+        return default
+    try:
+        val = float(text)
+        return default if (math.isnan(val) or math.isinf(val)) else val
+    except ValueError:
+        return _pravidla_cislo(hodnota, default)
+
+
+def _to_date(datum_obj: Any) -> dt.date:
+    """Normalizuje dátum na dt.date bez rizika chyby pri neštandardnom vstupe."""
+    parsed = ako_datum(datum_obj)
+    if parsed is not None:
+        return parsed
+    if isinstance(datum_obj, dt.datetime):
+        return datum_obj.date()
+    if isinstance(datum_obj, dt.date):
+        return datum_obj
+    return dt.datetime.now().date()
+
+
+class _SpojenieContext:
+    """Kontextový manažér pre spojenie z databaze.get_connection()."""
+
+    def __init__(self) -> None:
+        self._raw = get_connection()
+        self._cm = self._raw.__enter__() if hasattr(self._raw, "__enter__") else None
+        self.conn = self._cm if self._cm is not None else self._raw
+
+    def __enter__(self) -> Any:
+        return self.conn
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if self._cm is not None and hasattr(self._raw, "__exit__"):
+            self._raw.__exit__(exc_type, exc_val, exc_tb)
+        elif self.conn is not None and hasattr(self.conn, "close"):
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+
+
 class EtienAsistentValidator:
     """
-    Vrcholový Asistent ETIENs (Bos systému):
-    - Riadi a audituje všetky procesy, dopyty a toky dát.
-    - Sémantická analýza textu, detekcia jurisdikcie (SR / ČR 2026).
-    - Etická, právna, ekonomická a psychologická vrstva (ochrana pred vyhorením, Home Office Piatok/Pondelok).
-    - Technický watchdog pre kontrolu plynulosti a integrity databázy.
+    Zjednotený vrcholový validátor, rozhodca a dozor pre Etien AI:
+    - Stojí nad pravidlami (pravidla.py) a pod dirigentom (app.py).
+    - Rozhoduje v 4-zónovom semafore (🔴, 🟠, 🟡, 🟢) s automatickým posunom
+      🟠 -> 🟡 po doplnení chýbajúcich údajov.
+    - Kontroluje harmonogram, zreťazenie trás, časové okná, ekonomiku,
+      jurisdikcie SR/ČR (EUR/CZK) a pripravenosť pre Google Kalendár a iDoklady.
+    - Pri výnimkách a krízach má vždy posledné slovo super boss.
     """
 
-    def __init__(self):
+    HOME_OFFICE_DNI = (0, 4)  # Pondelok (0), Piatok (4)
+    HLAVNE_DNI = (1, 2, 3)  # Utorok (1), Streda (2), Štvrtok (3)
+    VIKEND_DNI = (5, 6)  # Sobota (5), Nedeľa (6)
+
+    def __init__(self) -> None:
+        self._potvrdene_vynimky: set[str] = set()
         self._init_audit_tables()
 
-    def _init_audit_tables(self):
+    def _init_audit_tables(self) -> None:
         try:
-            conn = get_connection()
-            cursor = conn.cursor()
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS ai_alias_map (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    klucove_slovo TEXT UNIQUE,
-                    partner_nazov TEXT,
-                    typ_sluzby TEXT,
-                    avg_hodiny REAL,
-                    krajina TEXT
+            with _SpojenieContext() as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS ai_alias_map (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        klucove_slovo TEXT UNIQUE,
+                        partner_nazov TEXT,
+                        typ_sluzby TEXT,
+                        avg_hodiny REAL,
+                        krajina TEXT,
+                        pocet_interakcii INTEGER DEFAULT 1,
+                        posledna_interakcia TEXT
+                    )
+                    """
                 )
-            """)
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS etien_audit_logs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    timestamp TEXT,
-                    jurisdikcia TEXT,
-                    eticky_status TEXT,
-                    pravny_status TEXT,
-                    ekonomicky_status TEXT,
-                    psychologicky_status TEXT,
-                    detaily TEXT
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS etien_audit_logs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        timestamp TEXT,
+                        jurisdikcia TEXT,
+                        eticky_status TEXT,
+                        pravny_status TEXT,
+                        ekonomicky_status TEXT,
+                        psychologicky_status TEXT,
+                        detaily TEXT
+                    )
+                    """
                 )
-            """)
-            conn.commit()
-            conn.close()
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS notifikacie (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        notif_key TEXT UNIQUE,
+                        dopyt_id INTEGER,
+                        zona TEXT,
+                        typ_udalosti TEXT,
+                        titulok TEXT,
+                        sprava TEXT,
+                        precitane INTEGER DEFAULT 0,
+                        vytvorene TEXT
+                    )
+                    """
+                )
+                conn.commit()
         except Exception:
             pass
 
-    def ucis_sa_z_interakcie(self, klucove_slovo: str, partner_nazov: str, typ_sluzby: str, hodiny: float, krajina: str):
+    @staticmethod
+    def rozpoznaj_modalitu_supervizie(text_alebo_sluzba: str) -> str | None:
+        """Vyhľadá zhodu v SUPERVIZNE_MODALITY_MAP pre spresnenie odborného zamerania."""
+        q = str(text_alebo_sluzba or "").strip().lower()
+        if not q:
+            return None
+        for koren, popis_modality in SUPERVIZNE_MODALITY_MAP.items():
+            if koren in q:
+                return popis_modality
+        return None
+
+    def zaznamenaj_rozhodnutie_super_bossa(self, kluc_kontextu: str, schvalene: bool = True) -> None:
+        """Uloží rozhodnutie super bossa pre daný kontext v rámci aktívneho behu."""
+        k = str(kluc_kontextu or "").strip().lower()
+        if not k:
+            return
+        if schvalene:
+            self._potvrdene_vynimky.add(k)
+        else:
+            self._potvrdene_vynimky.discard(k)
+
+    def je_vynimka_potvrdena(self, kluc_kontextu: str, aktualny_priznak: bool = False) -> bool:
+        if aktualny_priznak:
+            return True
+        k = str(kluc_kontextu or "").strip().lower()
+        return bool(k and k in self._potvrdene_vynimky)
+
+    def posud_prechod_zony(
+        self,
+        chybajuce_udaje: list[str],
+        je_kriza: bool,
+        vyzaduje_vynimku: bool,
+        vynimka_potvrdena: bool,
+        komplet_spracovane: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Jednotný rozhodovací mostík pre zóny semafora:
+        - ak chýbajú kľúčové údaje -> ORANŽOVÁ (po doplnení automaticky do ŽLTEJ)
+        - pri kríze alebo nevyriešenej výnimke -> ČERVENÁ (posledné slovo má super boss)
+        - pri doplnených údajoch bez blokujúcej výnimky -> ŽLTÁ alebo ZELENÁ
+        """
+        semafor = vyhodnot_zonu_semafora(
+            chybajuce_udaje=chybajuce_udaje,
+            je_kriza=je_kriza,
+            vyzaduje_vynimku=vyzaduje_vynimku,
+            vynimka_potvrdena=vynimka_potvrdena,
+            komplet_spracovane=komplet_spracovane and not chybajuce_udaje,
+        )
+        mozny_posun_do_zelenej = (not chybajuce_udaje) and (not vyzaduje_vynimku or vynimka_potvrdena)
+        return {
+            "zona": semafor["zona"],
+            "odznak": semafor["odznak"],
+            "popis": semafor["popis"],
+            "poradie": semafor["poradie"],
+            "mozny_posun_do_zelenej": mozny_posun_do_zelenej,
+            "potrebuje_super_bossa": bool(je_kriza or (vyzaduje_vynimku and not vynimka_potvrdena)),
+        }
+
+    def _zapis_notifikaciu(
+        self,
+        zona: str,
+        typ_udalosti: str,
+        titulok: str,
+        sprava: str,
+        dopyt_id: int | None = None,
+    ) -> None:
+        """Zapíše notifikáciu pri dôležitých zmenách (kríza, výnimka, chyba watchdoga)."""
+        teraz_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+        notif_key = hashlib.sha256(
+            f"val|{zona}|{typ_udalosti}|{titulok}|{sprava}|{dopyt_id}".encode("utf-8")
+        ).hexdigest()[:24]
         try:
-            conn = get_connection()
-            cursor = conn.cursor()
-            cursor.execute("""
-                INSERT OR REPLACE INTO ai_alias_map (klucove_slovo, partner_nazov, typ_sluzby, avg_hodiny, krajina)
-                VALUES (?, ?, ?, ?, ?)
-            """, (klucove_slovo.lower(), partner_nazov, typ_sluzby, hodiny, krajina))
-            conn.commit()
-            conn.close()
+            with _SpojenieContext() as conn:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO notifikacie (
+                        notif_key, dopyt_id, zona, typ_udalosti, titulok, sprava, precitane, vytvorene
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+                    """,
+                    (notif_key, dopyt_id, zona, typ_udalosti, titulok, sprava, teraz_str),
+                )
+                conn.commit()
         except Exception:
             pass
 
-    def audit_systemovej_plynulosti(self) -> dict:
-        system_warnings = []
+    def _uloz_audit_log(
+        self,
+        jurisdikcia: str,
+        eticky_status: str,
+        pravny_status: str,
+        ekonomicky_status: str,
+        psychologicky_status: str,
+        detaily: str,
+    ) -> None:
+        try:
+            with _SpojenieContext() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO etien_audit_logs (
+                        timestamp, jurisdikcia, eticky_status, pravny_status,
+                        ekonomicky_status, psychologicky_status, detaily
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        str(jurisdikcia or ""),
+                        str(eticky_status or ""),
+                        str(pravny_status or ""),
+                        str(ekonomicky_status or ""),
+                        str(psychologicky_status or ""),
+                        str(detaily or ""),
+                    ),
+                )
+                conn.commit()
+        except Exception:
+            pass
+
+    def ucis_sa_z_interakcie(
+        self,
+        klucove_slovo: str,
+        partner_nazov: str,
+        typ_sluzby: str,
+        hodiny: float,
+        krajina: str,
+    ) -> None:
+        kluc = str(klucove_slovo or "").strip().lower()
+        if not kluc:
+            return
+        hod = _num(hodiny, 0.0)
+        kraj_kod = kod_krajiny(krajina or partner_nazov)
+        teraz = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            with _SpojenieContext() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO ai_alias_map (
+                        klucove_slovo, partner_nazov, typ_sluzby, avg_hodiny, krajina,
+                        pocet_interakcii, posledna_interakcia
+                    )
+                    VALUES (?, ?, ?, ?, ?, 1, ?)
+                    ON CONFLICT(klucove_slovo) DO UPDATE SET
+                        partner_nazov = excluded.partner_nazov,
+                        typ_sluzby = excluded.typ_sluzby,
+                        avg_hodiny = excluded.avg_hodiny,
+                        krajina = excluded.krajina,
+                        pocet_interakcii = COALESCE(ai_alias_map.pocet_interakcii, 0) + 1,
+                        posledna_interakcia = excluded.posledna_interakcia
+                    """,
+                    (
+                        kluc,
+                        str(partner_nazov or ""),
+                        str(typ_sluzby or ""),
+                        hod,
+                        kraj_kod,
+                        teraz,
+                    ),
+                )
+                conn.commit()
+        except Exception:
+            pass
+
+    def navrhni_podla_partnera(self, dotaz: str) -> dict[str, Any] | None:
+        """Navrhne službu, krajinu, hodiny, menu, entitu a trasu podľa profilu partnera alebo pravidiel."""
+        q = str(dotaz or "").strip().lower()
+        if not q:
+            return None
+        try:
+            with _SpojenieContext() as conn:
+                conn.row_factory = sqlite3.Row
+                riadky_alias = conn.execute(
+                    "SELECT klucove_slovo, partner_nazov, typ_sluzby, avg_hodiny, krajina FROM ai_alias_map"
+                ).fetchall()
+                for r in riadky_alias:
+                    kluc = str(r["klucove_slovo"] or "").strip().lower()
+                    pat = str(r["partner_nazov"] or "").strip().lower()
+                    if (kluc and (kluc in q or q in kluc)) or (pat and (pat in q or q in pat)):
+                        kraj = kod_krajiny(r["krajina"] or q)
+                        hlavicka = zostav_hlavicku_idoklady(kraj)
+                        kontext = rozpoznej_kontext_lokality(r["partner_nazov"] or dotaz)
+                        sluzba_val = r["typ_sluzby"] or "Supervízia"
+                        return {
+                            "partner": r["partner_nazov"] or dotaz,
+                            "sluzba": sluzba_val,
+                            "modalita": self.rozpoznaj_modalitu_supervizie(sluzba_val),
+                            "hodiny": _num(r["avg_hodiny"], 6.0),
+                            "krajina": kraj,
+                            "mena": hlavicka["mena"],
+                            "entita": hlavicka["entita"],
+                            "km": kontext["km_tam"],
+                            "zdroj": "ai_alias_map",
+                        }
+
+                tabulky = {
+                    row[0]
+                    for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                if "dopyty" in tabulky:
+                    stlpce = {r[1] for r in conn.execute("PRAGMA table_info(dopyty)").fetchall()}
+                    if {"miesto", "sluzby", "hodiny", "krajina", "km"}.issubset(stlpce):
+                        riadok_hist = conn.execute(
+                            "SELECT miesto, sluzby, hodiny, krajina, km FROM dopyty WHERE LOWER(COALESCE(miesto, '')) LIKE ? ORDER BY id DESC LIMIT 1",
+                            (f"%{q}%",),
+                        ).fetchone()
+                        if riadok_hist:
+                            kraj = kod_krajiny(riadok_hist["krajina"] or q)
+                            hlavicka = zostav_hlavicku_idoklady(kraj)
+                            sluzba_val = riadok_hist["sluzby"] or "Supervízia"
+                            return {
+                                "partner": riadok_hist["miesto"] or dotaz,
+                                "sluzba": sluzba_val,
+                                "modalita": self.rozpoznaj_modalitu_supervizie(sluzba_val),
+                                "hodiny": _num(riadok_hist["hodiny"], 6.0),
+                                "krajina": kraj,
+                                "mena": hlavicka["mena"],
+                                "entita": hlavicka["entita"],
+                                "km": _num(riadok_hist["km"], 0.0),
+                                "zdroj": "história dopytov",
+                            }
+        except Exception:
+            pass
+
+        kontext_fallback = rozpoznej_kontext_lokality(dotaz)
+        if kontext_fallback["lokalita"] and (kontext_fallback["km_tam"] > 0 or kontext_fallback["ico"]):
+            return {
+                "partner": kontext_fallback["lokalita"],
+                "sluzba": "Supervízia",
+                "modalita": self.rozpoznaj_modalitu_supervizie("Supervízia"),
+                "hodiny": 6.0,
+                "krajina": kontext_fallback["krajina"],
+                "mena": kontext_fallback["mena"],
+                "entita": kontext_fallback["entita"],
+                "km": kontext_fallback["km_tam"],
+                "zdroj": "pravidla & register partnerov",
+            }
+        return None
+
+    def navrhni_spajanie_vyjazdov(
+        self,
+        datum_obj: Any,
+        lokalita: str,
+        cas_zaciatku: Any = None,
+        hodiny: Any = 0.0,
+    ) -> list[str]:
+        """Navrhne zreťazenie výjazdov a upozorní na časový prekryv v ten istý deň."""
+        navrhy: list[str] = []
+        den = _to_date(datum_obj)
+        lok_txt = str(lokalita or "").strip()
+        lok_low = lok_txt.lower()
+        dalsie_miesta: list[str] = [lok_txt] if lok_txt else []
+
+        try:
+            w_start = (den - dt.timedelta(days=den.weekday())).strftime("%Y-%m-%d")
+            w_end = (den + dt.timedelta(days=6 - den.weekday())).strftime("%Y-%m-%d")
+            den_str = den.strftime("%Y-%m-%d")
+
+            with _SpojenieContext() as conn:
+                conn.row_factory = sqlite3.Row
+                tabulky = {
+                    row[0]
+                    for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                if "dopyty" not in tabulky:
+                    return navrhy
+                stlpce = {r[1] for r in conn.execute("PRAGMA table_info(dopyty)").fetchall()}
+                if not {"datum_akcie", "miesto", "sluzby"}.issubset(stlpce):
+                    return navrhy
+                has_cas = "cas_zaciatku" in stlpce
+                has_hod = "hodiny" in stlpce
+                sel_cols = "datum_akcie, miesto, sluzby"
+                if has_cas:
+                    sel_cols += ", cas_zaciatku"
+                if has_hod:
+                    sel_cols += ", hodiny"
+                riadky = conn.execute(
+                    f"SELECT {sel_cols} FROM dopyty WHERE datum_akcie BETWEEN ? AND ?",
+                    (w_start, w_end),
+                ).fetchall()
+
+            miesta_rovnaky_den: list[str] = []
+            novy_cas = ako_cas(cas_zaciatku)
+            novy_hod = max(0.0, _num(hodiny, 0.0))
+
+            for r in riadky:
+                d_akcie = str(r["datum_akcie"] or "").strip()
+                m_txt = str(r["miesto"] or "").strip()
+                m_low = m_txt.lower()
+                if d_akcie == den_str and m_txt:
+                    miesta_rovnaky_den.append(m_txt)
+                    dalsie_miesta.append(m_txt)
+                    if novy_cas is not None and novy_hod > 0 and has_cas:
+                        ex_cas = ako_cas(r["cas_zaciatku"])
+                        ex_hod = max(1.0, _num(r["hodiny"] if has_hod else 2.0, 2.0))
+                        if ex_cas is not None:
+                            _, s_new, e_new = odchod_a_koniec(den, novy_cas, novy_hod, 0)
+                            _, s_ex, e_ex = odchod_a_koniec(den, ex_cas, ex_hod, 0)
+                            if s_new < e_ex and s_ex < e_new:
+                                navrhy.append(
+                                    f"Časový prekryv v deň {den_str} s existujúcou položkou ({m_txt}, {ex_cas.strftime('%H:%M')}) – overte poradie a presuny."
+                                )
+                if m_low and lok_low and (m_low in lok_low or lok_low in m_low):
+                    navrhy.append(
+                        f"V rovnakom týždni je už naplánovaný smer `{m_txt}` ({d_akcie}) – zvážte zreťazenie výjazdu."
+                    )
+
+            if miesta_rovnaky_den:
+                miesta_den = ", ".join(sorted(set(miesta_rovnaky_den)))
+                navrhy.insert(
+                    0,
+                    f"V rovnaký deň ({den_str}) už máte položku ({miesta_den}) – odporúča sa zreťaziť trasu a prepojiť služby.",
+                )
+        except Exception:
+            pass
+
+        zretazenie = navrhni_zretazenie_trasy(dalsie_miesta)
+        if zretazenie.get("da_sa_zretazit") and zretazenie.get("poznamka"):
+            navrhy.append(str(zretazenie["poznamka"]))
+
+        return list(dict.fromkeys(navrhy))
+
+    def audit_systemovej_plynulosti(self) -> dict[str, Any]:
+        system_warnings: list[str] = []
         is_healthy = True
 
         try:
-            conn = get_connection()
-            cursor = conn.cursor()
-            cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
-            tabulky = [row[0] for row in cursor.fetchall()]
-            
-            povinne_tabulky = ["dopyty", "vnutorne_faktury", "ai_alias_map", "partneri"]
-            chybajuce = [t for t in povinne_tabulky if t not in tabulky]
-            
-            if chybajuce:
-                system_warnings.append(f"🚨 [ETIENs Neurosystém - Watchdog]: Chýbajú kľúčové tabuľky: {', '.join(chybajuce)}")
-                is_healthy = False
-            else:
-                system_warnings.append("🟢 [ETIENs Neurosystém - Watchdog]: Databázová štruktúra a homeostáza sú v poriadku.")
+            with _SpojenieContext() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                tabulky = {row[0] for row in cursor.fetchall()}
 
-            cursor.execute("SELECT COUNT(*) FROM dopyty WHERE stav LIKE '%VYJEDNÁVANIE%' AND (hodiny IS NULL OR hodiny = 0)")
-            zaseknute = cursor.fetchone()[0]
-            if zaseknute > 0:
-                system_warnings.append(f"⚠️ [ETIENs Neurosystém]: Detekovaných {zaseknute} rozpracovaných dopytov bez hodinovej dotácie.")
+                povinne_tabulky = ["dopyty", "vnutorne_faktury", "ai_alias_map", "partneri"]
+                chybajuce = [t for t in povinne_tabulky if t not in tabulky]
 
-            conn.close()
+                if chybajuce:
+                    system_warnings.append(
+                        f"🚨 [Watchdog]: Chýbajú kľúčové tabuľky: {', '.join(chybajuce)}"
+                    )
+                    is_healthy = False
+                    self._zapis_notifikaciu(
+                        zona=ZONA_CERVENA,
+                        typ_udalosti="WATCHDOG",
+                        titulok="Chýbajú kľúčové tabuľky v databáze",
+                        sprava=f"Chýbajú: {', '.join(chybajuce)}.",
+                    )
+
+                if "dopyty" in tabulky:
+                    stlpce_dopyty = {r[1] for r in cursor.execute("PRAGMA table_info(dopyty)")}
+                    if {"stav", "hodiny"}.issubset(stlpce_dopyty):
+                        cursor.execute(
+                            "SELECT COUNT(*) FROM dopyty WHERE stav LIKE '%VYJEDNÁVANIE%' AND (hodiny IS NULL OR hodiny = 0)"
+                        )
+                        zaseknute = int(cursor.fetchone()[0] or 0)
+                        if zaseknute > 0:
+                            system_warnings.append(
+                                f"🟠 [Dozor]: {zaseknute} rozpracovaných dopytov bez hodinovej dotácie."
+                            )
+        except sqlite3.Error as e:
+            system_warnings.append(f"🚨 [Watchdog]: Chyba databázového auditu: {e}")
+            is_healthy = False
+            self._zapis_notifikaciu(
+                zona=ZONA_CERVENA,
+                typ_udalosti="WATCHDOG",
+                titulok="Chyba databázového auditu",
+                sprava=str(e),
+            )
         except Exception as e:
-            system_warnings.append(f"🚨 [ETIENs Neurosystém]: Chyba databázového auditu: {e}")
+            system_warnings.append(f"🚨 [Watchdog]: Neočakávaná chyba auditu: {e}")
             is_healthy = False
 
         return {
             "system_healthy": is_healthy,
-            "system_warnings": system_warnings
+            "system_warnings": system_warnings,
         }
 
-    def audit_request(self, surovy_text: str, hodiny: float, datum_obj: datetime.date, service_type: str, krajina: str) -> dict:
-        weekday = datum_obj.weekday()
-        t_lower = surovy_text.lower()
-        warnings = []
-        requires_override = False
-        role_reports = {}
-
-        is_cz = "ČESK" in krajina.upper() or "CZ" in krajina.upper() or "KČ" in t_lower
-        jurisdikcia_nazov = "Česká republika (ČR) - ETIENs Institut s.r.o." if is_cz else "Slovensko (SR) - PhDr. Štefan Šarközy"
-        mena = "CZK" if is_cz else "EUR"
-
-        mgr_notes = []
-        # PIATOK: Home Office režim
-        if weekday == 4:
-            mgr_notes.append("Piatok je podľa biorytmu vyhradený pre Home Office (administratíva/príprava).")
-            warnings.append("⚠️ [Manažér - ETIENs]: Výjazd je plánovaný na Piatok (Home Office deň). Vyžaduje vašu výnimku.")
-            requires_override = True
-        # PONDELOK: Obmedzený režim / Home office
-        elif weekday == 0:
-            mgr_notes.append("Pondelok - obmedzený režim / pokojný nástup na Home Office.")
-            warnings.append("ℹ️ [Manažér - ETIENs]: Pondelok je optimálny pre domáci režim bez náročných presunov.")
-        # VÍKENDY: Striktne iba vzdelávanie/supervízia
-        elif weekday in [5, 6]:
-            is_edu_or_sup = any(w in service_type.lower() for w in ["supervízia", "supervizia", "vzdelávanie", "vzdelavanie", "kurz"])
-            if not is_edu_or_sup:
-                warnings.append("🚨 [Manažér / Etik - ETIENs]: Víkendy sú vyhradené výhradne pre vzdelávanie alebo supervíziu!")
-                requires_override = True
-        role_reports["manazer"] = mgr_notes
-
-        psy_notes = []
-        if hodiny < 4.0:
-            warnings.append(f"⚠️ [Psychológ - ETIENs]: Nízka časová dotácia ({hodiny}h).")
-        elif hodiny > 10.0:
-            warnings.append(f"🚨 [Psychológ - ETIENs]: Kritické prekročenie denného limitu ({hodiny}h > 10h)!")
-            requires_override = True
-        role_reports["psycholog_socialny"] = psy_notes
-
-        role_reports["etik_pravnik"] = [f"Jurisdikcia overená: {jurisdikcia_nazov}.", "Ochrana mlčanlivosti a GDPR pod dohľadom."]
-        role_reports["ekonom"] = [f"Mena a platné účtovné štandardy 2026: {mena}."]
+    def prehlad_dozoru(self) -> dict[str, Any]:
+        """Vráti kompaktný prehľad dozoru pre pozadie a bočnú lištu bez zahlcovania hlavného protokolu."""
+        audit = self.audit_systemovej_plynulosti()
+        neprecitane = 0
+        try:
+            with _SpojenieContext() as conn:
+                tabulky = {
+                    row[0]
+                    for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                if "notifikacie" in tabulky:
+                    row = conn.execute(
+                        "SELECT COUNT(*) FROM notifikacie WHERE COALESCE(precitane, 0) = 0"
+                    ).fetchone()
+                    neprecitane = int(row[0] or 0) if row else 0
+        except Exception:
+            neprecitane = 0
 
         return {
-            "requires_override": requires_override,
-            "warnings": warnings,
-            "role_reports": role_reports,
-            "krajina_zistena": jurisdikcia_nazov,
-            "mena": mena
+            "system_healthy": audit["system_healthy"],
+            "system_warnings": audit["system_warnings"],
+            "neprecitane_notifikacie": neprecitane,
         }
 
-    def je_kompletne(self, org_val, hodiny_val):
+    def over_pripravenost_fakturacie(self, zaznam: dict[str, Any] | None) -> dict[str, Any]:
+        """Overí pripravenosť záznamu zaradeného do 'Fa' pre podklady SR/ČR a iDoklady."""
+        d = zaznam if isinstance(zaznam, dict) else {}
+        partner = str(
+            d.get("partner") or d.get("org") or d.get("odberatel") or d.get("odosielatel") or ""
+        ).strip()
+        suma = _num(d.get("celkova_suma") if "celkova_suma" in d else d.get("suma_celkom"), 0.0)
+        hodiny = _num(d.get("hodiny"), 0.0)
+        kraj = kod_krajiny(d.get("krajina") or d.get("mena") or d.get("entita") or partner)
+        hlavicka = zostav_hlavicku_idoklady(kraj)
+
+        chybajuce: list[str] = []
+        if not partner:
+            chybajuce.append("partner / odberateľ")
+        if suma <= 0.0 and hodiny <= 0.0:
+            chybajuce.append("suma alebo rozsah hodín")
+
+        return {
+            "pripravene_pre_fa": len(chybajuce) == 0,
+            "chybajuce": chybajuce,
+            "krajina": kraj,
+            "mena": hlavicka["mena"],
+            "entita": hlavicka["entita"],
+            "idoklady_okruh": hlavicka["idoklady_okruh"],
+        }
+
+    def audit_request(
+        self,
+        surovy_text: str,
+        hodiny: float,
+        datum_obj: Any,
+        service_type: str,
+        krajina: str,
+        hodiny_cesta: float = 0.0,
+        km: float = 0.0,
+        ubytovanie_eur: float = 0.0,
+        odmena_eur: float = 0.0,
+        min_hod_vynos: float = 50.0,
+        sadzba_cesta_eur: float = 25.0,
+        ulozit_log: bool = True,
+        vynimka_potvrdena: bool = False,
+        komplet_spracovane: bool = False,
+        partner_nazov: str = "",
+        ma_datum: bool = True,
+        cas_zaciatku: Any = None,
+    ) -> dict[str, Any]:
+        den = _to_date(datum_obj)
+        t_lower = str(surovy_text or "").lower()
+        serv_lower = str(service_type or "").lower()
+        kombinovany_text = f"{t_lower} {serv_lower}".strip()
+
+        hod = max(0.0, _num(hodiny, 0.0))
+        hod_cesta = max(0.0, _num(hodiny_cesta, 0.0))
+        km_val = max(0.0, _num(km, 0.0))
+        ubyt_val = max(0.0, _num(ubytovanie_eur, 0.0))
+        odmena_val = max(0.0, _num(odmena_eur, 0.0))
+
+        kod_kraj = kod_krajiny(krajina or kombinovany_text)
+        hlavicka_idok = zostav_hlavicku_idoklady(kod_kraj)
+        info_kraj = LEGISLATIVA[kod_kraj]
+        mena = hlavicka_idok["mena"]
+        jurisdikcia_nazov = hlavicka_idok["entita"]
+
+        predvolena_min_hod = 1250.0 if kod_kraj == "ČR" else 50.0
+        predvolena_cesta_sadzba = 625.0 if kod_kraj == "ČR" else 25.0
+        min_vynos = _num(min_hod_vynos, predvolena_min_hod)
+        sadzba_cesta = _num(sadzba_cesta_eur, predvolena_cesta_sadzba)
+
+        naklady_pravidla = vypocitaj_naklady(
+            krajina=kod_kraj,
+            sluzba=service_type or "Supervízia",
+            hodiny_sluzby=hod,
+            km_tam=km_val,
+            spatocna=False,
+        )
+
+        warnings: list[str] = []
+        chybajuce_udaje: list[str] = []
+        requires_override = False
+        role_reports: dict[str, list[str]] = {}
+
+        partner_cisty = str(partner_nazov or "").strip()
+        if not partner_cisty and not str(surovy_text or "").strip():
+            chybajuce_udaje.append("partner / organizácia alebo text podnetu")
+        if not ma_datum:
+            chybajuce_udaje.append("dátum akcie")
+        if hod <= 0.0 and odmena_val <= 0.0:
+            chybajuce_udaje.append("rozsah hodín alebo suma")
+
+        modalita = self.rozpoznaj_modalitu_supervizie(kombinovany_text)
+        if ("supervízi" in kombinovany_text or "supervizi" in kombinovany_text) and not any(
+            upresnenie in kombinovany_text
+            for upresnenie in [
+                "skupinov",
+                "individuáln",
+                "individualn",
+                "reflektujúc",
+                "debriefing",
+                "manažérsk",
+                "metodick",
+                "vyhoreni",
+                "etick",
+                "trauma",
+                "intervenci",
+                "kouč",
+            ]
+        ):
+            warnings.append("Upresnite typ supervízie (skupinová alebo individuálna).")
+
+        harm = vyhodnot_harmonogram(den, hod, service_type, km_tam=km_val)
+        for v in harm.get("varovania") or []:
+            warnings.append(str(v))
+        if harm.get("vyzaduje_vynimku"):
+            requires_override = True
+
+        je_kriza = je_krizovy_text(kombinovany_text)
+        if je_kriza:
+            warnings.append("Detekovaný krízový / akútny kontext – žiada vašu pozornosť (posledné slovo máte vy).")
+            requires_override = True
+
+        naklady_km = round(km_val * float(info_kraj["nahrada_za_km"]), 2)
+        naklady_ubytovanie = round(ubyt_val, 2)
+        hodnota_casu_cesta = round(hod_cesta * sadzba_cesta, 2)
+        naklady_spolu = round(naklady_km + naklady_ubytovanie + _num(naklady_pravidla.get("stravne"), 0.0), 2)
+        spolu_hodiny = max(hod + hod_cesta, 0.5)
+        cisty_vynos = round(odmena_val - naklady_spolu, 2) if odmena_val > 0 else 0.0
+        realny_hod_vynos = round(cisty_vynos / spolu_hodiny, 2) if odmena_val > 0 else 0.0
+        odporucany_doplatok = (
+            round(max(0.0, (min_vynos * spolu_hodiny) - cisty_vynos), 2) if odmena_val > 0 else 0.0
+        )
+
+        if odmena_val > 0 and realny_hod_vynos < min_vynos:
+            warnings.append(
+                f"Reálny hodinový výnos ({peniaze(realny_hod_vynos, mena)}/h) je pod cieľovou hranicou – "
+                f"odporúčaná úprava/doplatok: +{peniaze(odporucany_doplatok, mena)}."
+            )
+            requires_override = True
+
+        spojenia = self.navrhni_spajanie_vyjazdov(
+            den,
+            partner_cisty or surovy_text,
+            cas_zaciatku=cas_zaciatku,
+            hodiny=hod,
+        )
+
+        kluc_kontextu = f"{den.isoformat()}|{partner_cisty or surovy_text}|{service_type}|{kod_kraj}"
+        efektivne_potvrdenie = self.je_vynimka_potvrdena(kluc_kontextu, bool(vynimka_potvrdena))
+
+        semafor = self.posud_prechod_zony(
+            chybajuce_udaje=chybajuce_udaje,
+            je_kriza=je_kriza,
+            vyzaduje_vynimku=requires_override,
+            vynimka_potvrdena=efektivne_potvrdenie,
+            komplet_spracovane=bool(komplet_spracovane),
+        )
+
+        role_reports["manazer"] = [f"Režim dňa ({den.isoformat()}): limit {MAX_DENNY_LIMIT_HODIN:g} h."]
+        role_reports["psycholog_socialny"] = [
+            f"Sledovanie zaťaženia a rovnováhy aktívne{f' | Modalita: {modalita}' if modalita else ''}."
+        ]
+        role_reports["dispecer_trasy"] = (
+            spojenia if spojenia else ["Žiadna kolízia trás; možno naplánovať samostatne alebo zreťaziť."]
+        )
+        role_reports["ekonom"] = [
+            f"iDoklady okruh: {hlavicka_idok['idoklady_okruh']} ({mena}) | Sadzba služby: {peniaze(HODINOVE_SADZBY[kod_kraj].get(service_type, 55.0), mena)}/h."
+        ]
+        role_reports["etik_pravnik"] = [
+            f"Entita: {jurisdikcia_nazov} | Posledné slovo pri výnimkách má super boss."
+        ]
+
+        if ulozit_log:
+            self._uloz_audit_log(
+                jurisdikcia=jurisdikcia_nazov,
+                eticky_status=semafor["zona"],
+                pravny_status=hlavicka_idok["idoklady_okruh"],
+                ekonomicky_status=f"Čistý: {peniaze(cisty_vynos, mena)} | Doplatok: +{peniaze(odporucany_doplatok, mena)}",
+                psychologicky_status="KRÍZA / VÝNIMKA" if requires_override else semafor["zona"],
+                detaily=f"Zóna: {semafor['zona']} | Dátum: {den} | Služba: {service_type} | Hod: {hod}h | Km: {km_val}",
+            )
+
+        if semafor["zona"] == ZONA_CERVENA or je_kriza:
+            self._zapis_notifikaciu(
+                zona=semafor["zona"],
+                typ_udalosti="VALIDÁTOR – VÝNIMKA / KRÍZA",
+                titulok=f"{semafor['odznak']} {partner_cisty or service_type or 'Podnet'} ({kod_kraj})",
+                sprava=" ; ".join(warnings) if warnings else "Vyžaduje potvrdenie výnimky.",
+            )
+
+        return {
+            "zona": semafor["zona"],
+            "odznak": semafor["odznak"],
+            "popis_zony": semafor["popis"],
+            "poradie_zony": semafor["poradie"],
+            "modalita": modalita,
+            "chybajuce_udaje": chybajuce_udaje,
+            "pripraveny_na_zelenu": semafor["mozny_posun_do_zelenej"],
+            "pripraveny_pre_idoklady": semafor["mozny_posun_do_zelenej"],
+            "idoklady_hlavicka": hlavicka_idok,
+            "requires_override": requires_override,
+            "vynimka_potvrdena": efektivne_potvrdenie,
+            "warnings": warnings,
+            "role_reports": role_reports,
+            "krajina_kod": kod_kraj,
+            "krajina_zistena": jurisdikcia_nazov,
+            "mena": mena,
+            "kurz_eur_czk": KURZ_EUR_CZK,
+            "naklady_km": naklady_km,
+            "naklady_ubytovanie": naklady_ubytovanie,
+            "hodnota_casu_cesta": hodnota_casu_cesta,
+            "naklady_spolu": naklady_spolu,
+            "cisty_vynos": cisty_vynos,
+            "realny_hod_vynos": realny_hod_vynos,
+            "odporucany_doplatok": odporucany_doplatok,
+            "spojenia": spojenia,
+        }
+
+    def vyhodnot_celok(self, zaznam: dict[str, Any] | None) -> dict[str, Any]:
+        """
+        Jednotný vstup pre dirigenta app.py a všetky moduly (dopyty, výjazdy,
+        fakturácia/iDoklady, vstupná brána, Google Kalendár).
+        """
+        d = zaznam if isinstance(zaznam, dict) else {}
+        partner = str(
+            d.get("organizacia") or d.get("odberatel") or d.get("miesto") or d.get("partner") or ""
+        ).strip()
+        text = str(d.get("text") or d.get("predmet") or d.get("popis") or d.get("poznamka") or partner).strip()
+        sluzba = str(d.get("sluzba") or d.get("sluzby") or d.get("typ_sluzby") or "Supervízia").strip()
+        krajina = str(d.get("krajina") or d.get("entita") or partner or text).strip()
+        hodiny = _num(d.get("hodiny"), 0.0)
+        km = _num(d.get("km"), 0.0)
+        cesta_h = _num(d.get("hodiny_cesta") if "hodiny_cesta" in d else d.get("cas_cesta_h"), 0.0)
+        ubyt = _num(d.get("ubytovanie_eur") if "ubytovanie_eur" in d else d.get("ubytovanie"), 0.0)
+        odmena = _num(d.get("odmena_eur") if "odmena_eur" in d else d.get("suma_celkom"), 0.0)
+        raw_datum = d.get("datum") or d.get("datum_akcie") or d.get("datum_zisteny")
+        ma_datum = ako_datum(raw_datum) is not None
+
+        return self.audit_request(
+            surovy_text=text,
+            hodiny=hodiny,
+            datum_obj=raw_datum or dt.date.today(),
+            service_type=sluzba,
+            krajina=krajina,
+            hodiny_cesta=cesta_h,
+            km=km,
+            ubytovanie_eur=ubyt,
+            odmena_eur=odmena,
+            ulozit_log=False,
+            vynimka_potvrdena=bool(d.get("vynimka_potvrdena")),
+            komplet_spracovane=bool(d.get("komplet_spracovane")),
+            partner_nazov=partner,
+            ma_datum=ma_datum,
+            cas_zaciatku=d.get("cas_zaciatku") or d.get("zaciatok"),
+        )
+
+    def balicek_pre_dirigenta(self, zaznamy: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        """Pripraví prehľadný súhrn pre dirigenta app.py naprieč 4 zónami a iDokladmi SR/ČR."""
+        polozky = [z for z in (zaznamy or []) if isinstance(z, dict)]
+        vyhodnotenia = [self.vyhodnot_celok(p) for p in polozky]
+        pocty = {
+            ZONA_CERVENA: sum(1 for v in vyhodnotenia if v["zona"] == ZONA_CERVENA),
+            ZONA_ORANZOVA: sum(1 for v in vyhodnotenia if v["zona"] == ZONA_ORANZOVA),
+            ZONA_ZLTA: sum(1 for v in vyhodnotenia if v["zona"] == ZONA_ZLTA),
+            ZONA_ZELENA: sum(1 for v in vyhodnotenia if v["zona"] == ZONA_ZELENA),
+        }
+        vsetky_spojenia: list[str] = []
+        for v in vyhodnotenia:
+            vsetky_spojenia.extend(v.get("spojenia") or [])
+
+        return {
+            "pocty_zon": pocty,
+            "vyzaduju_super_bossa": pocty[ZONA_CERVENA] + pocty[ZONA_ORANZOVA],
+            "odporucane_zretazenia": list(dict.fromkeys(vsetky_spojenia)),
+            "idoklady_okruhy": {
+                "SR": zostav_hlavicku_idoklady("SR"),
+                "ČR": zostav_hlavicku_idoklady("ČR"),
+            },
+        }
+
+    def je_kompletne(self, org_val: Any, hodiny_val: Any) -> bool:
         """Spätná kompatibilita pre overenie úplnosti záznamu."""
-        if not org_val or org_val == "-- Vyberte zo zoznamu --":
+        org_str = str(org_val or "").strip()
+        if not org_str or org_str == "-- Vyberte zo zoznamu --":
             return False
-        if hodiny_val <= 0:
+        if _num(hodiny_val, 0.0) <= 0:
             return False
         return True
 
-    def skontroluj(self, polia: dict) -> tuple[bool, str]:
-        """Spätná kompatibilita pre jednoduchú validáciu dopytu."""
-        org = polia.get("org", "")
-        hodiny = float(polia.get("hodiny", 0.0))
-        
-        if self.je_kompletne(org, hodiny):
-            return True, "Validácia úspešná: Dáta sedia a výjazd je kompletný."
-        else:
-            return False, "Validácia: Záznam obsahuje neúplné údaje (chýba organizácia alebo hodiny)."
+    def skontroluj(self, polia: dict[str, Any] | None) -> tuple[bool, str]:
+        """Spätná kompatibilita pre jednoduchú validáciu dopytu / záznamu."""
+        data = polia if isinstance(polia, dict) else {}
+        partner = str(
+            data.get("organizacia")
+            or data.get("org")
+            or data.get("odberatel")
+            or data.get("miesto")
+            or data.get("partner")
+            or ""
+        ).strip()
+        text = str(
+            data.get("text") or data.get("predmet") or data.get("popis") or data.get("poznamka") or ""
+        ).strip()
+        hodiny = _num(data.get("hodiny"), 0.0)
+        suma = _num(
+            data.get("celkova_suma") if "celkova_suma" in data else data.get("suma_celkom"),
+            0.0,
+        )
+
+        if not partner and not text:
+            return False, "Chýba partner / organizácia alebo popis dopytu."
+        if hodiny <= 0.0 and suma <= 0.0:
+            return False, "Doplňte počet hodín alebo sumu."
+        return True, "Údaje sú v poriadku."
+
+
+__all__ = [
+    "EtienAsistentValidator",
+    "SUPERVIZNE_MODALITY_MAP",
+    "ZONA_CERVENA",
+    "ZONA_ORANZOVA",
+    "ZONA_ZLTA",
+    "ZONA_ZELENA",
+    "ZONA_ODZNAK",
+    "ZONA_POPIS",
+    "ZONA_PORADIE",
+]
