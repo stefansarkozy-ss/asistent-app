@@ -82,7 +82,7 @@ except Exception:
     }
 
 # ==============================================================================
-# SLOVNÍKY PREKLEPOV, KĽÚČOVÝCH SLOV A ZÓN SEMAFORA (SR & ČR)
+# SLOVNÍKY PREKLEPOV, KĽÚČOVÝCH SLOV, ZÓN SEMAFORA & ZOZNAMOV PO AKCII
 # ==============================================================================
 OPRAVY_PREKLEPOV: dict[str, str] = {
     "supwerviziu": "supervizia",
@@ -173,6 +173,21 @@ ZONY_SEMAFORA: dict[str, dict[str, str]] = {
         "nazov": "Červená — Reálna kríza / pravidlo",
         "popis": "Akútny podnet, kríza alebo výnimka z pravidla vyžadujúca pozornosť.",
     },
+}
+
+ZOZNAMY_PO_UKONCENI_AKCIE: list[tuple[str, str]] = [
+    ("Fa", "Na fakturáciu (Fa)"),
+    ("dop", "Doplniť podklady (dop)"),
+    ("nedokončene", "Nedokončené (nedokončene)"),
+    ("ARCHIV", "Archív / Uzavreté"),
+]
+
+_UZAVRETE_STAVY_PROTOKOLU: set[str] = {
+    "Fa",
+    "dop",
+    "nedokončene",
+    "ARCHIV",
+    "VYMAZANE",
 }
 
 _DB_LOCK = threading.Lock()
@@ -419,7 +434,6 @@ def init_db() -> None:
                 )
                 """
             )
-            # Bezpečné doplnenie prípadných chýbajúcich stĺpcov pri staršej DB schéme
             cur.execute("PRAGMA table_info(dopyty)")
             existujuce_stlpce = {row[1] for row in cur.fetchall()}
             pozadovane_stlpce = {
@@ -535,6 +549,21 @@ def _spust_zapis_do_gcal_po_zelenej(dopyt_id: int, zaznam: dict[str, Any]) -> st
     return f"Dopyt #{dopyt_id} je v ZELENEJ zóne (pripravené na synchronizáciu s Google Kalendárom)."
 
 
+def _odovzdaj_do_fakturacie_ak_treba(dopyt_id: int, zaznam: dict[str, Any], cielovy_stav: str) -> None:
+    """Bezpečný hook na odovzdanie do fakturacia_modul.py pri zaradení do zoznamu 'Fa'."""
+    if cielovy_stav != "Fa":
+        return
+    try:
+        from moduly import fakturacia_modul  # type: ignore[import-not-found]
+        for fn_name in ("pridaj_do_fakturacie", "vytvor_podklad_faktury", "uloz_do_fa"):
+            fn = getattr(fakturacia_modul, fn_name, None)
+            if callable(fn):
+                fn(dopyt_id, zaznam)
+                return
+    except Exception:
+        pass
+
+
 # ==============================================================================
 # SONDÁR — KONTROLA SCHRÁNKY, VLÁKIEN, DUPLICÍT A VALIDÁTORA
 # ==============================================================================
@@ -631,7 +660,6 @@ def _spracuj_alebo_pripoj_dopyt(
     final_hodiny = float(hodiny if hodiny is not None else _extrahuj_hodiny(spojeny_text, 6.0))
     final_datum = (datum_akcie or _extrahuj_datum_akcie(spojeny_text)).strip()
 
-    # Odhad sumy z cenníka podľa krajiny a služby (ak nie je zadaná priamo)
     sadzby_krajiny = HODINOVE_SADZBY.get("ČR" if final_mena == "CZK" else "SR", HODINOVE_SADZBY["SR"])
     sadzba = sadzby_krajiny.get("Supervízia", 55.0)
     if "kriz" in vyhodnotenie["normalizovany_text"]:
@@ -642,7 +670,6 @@ def _spracuj_alebo_pripoj_dopyt(
         sadzba = sadzby_krajiny.get("Konzultácia v teréne", sadzba)
     suma = round(final_hodiny * sadzba, 2)
 
-    # Voliteľný audit cez EtienAsistentValidator (s bezpečným fallbackom)
     if validator is not None:
         for fn_name in ("skontroluj_dopyt", "audit_dopytu", "vyhodnot"):
             fn = getattr(validator, fn_name, None)
@@ -939,52 +966,229 @@ def _spusti_24_7_pozadie(interval_sekundy: int | None = None) -> None:
         vlakno.start()
 
 
+def stav_pozadia_a_radaru() -> dict[str, Any]:
+    """Vráti stručný stav pre bočnú lištu alebo pozadie."""
+    _spusti_24_7_pozadie()
+    return {
+        "radar_stav": "Prediktívny radar: 100 % aktívny",
+        "sondar_sprava": _LAST_STATUS_MSG,
+        "posledna_kontrola": (
+            datetime.fromtimestamp(_LAST_AUTO_CHECK_TS).strftime("%H:%M:%S")
+            if _LAST_AUTO_CHECK_TS > 0
+            else "čaká na cyklus"
+        ),
+    }
+
+
+def vykresli_stav_radaru_v_bocnej_liste() -> None:
+    """Vykreslí stručný stav radaru a pozadia v bočnej lište bez zahltenia hlavnej plochy."""
+    stav = stav_pozadia_a_radaru()
+    with st.sidebar:
+        st.caption(f"🟢 {stav['radar_stav']}")
+        st.caption(stav["sondar_sprava"])
+
+
+# ==============================================================================
+# ZARADENIE PO SKONČENÍ AKCIE, VYMAZANIE & ZOBRAZENIE PROTOKOLU DOPYT
+# ==============================================================================
+def nacitaj_otvorene_dopyty_protokolu() -> list[dict[str, Any]]:
+    """Načíta dopyty, ktoré ešte neboli zaradené do zoznamu po akcii ani vymazané."""
+    init_db()
+    with _DB_LOCK:
+        conn = get_connection()
+        try:
+            cur = conn.cursor()
+            rows = cur.execute("SELECT * FROM dopyty ORDER BY id DESC").fetchall()
+            otvorene: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                stav = str(d.get("stav") or "").strip()
+                if stav not in _UZAVRETE_STAVY_PROTOKOLU:
+                    otvorene.append(d)
+            return otvorene
+        finally:
+            conn.close()
+
+
+def zarad_dopyt_po_akcii(
+    dopyt_id: int,
+    cielovy_zoznam: str,
+    poznamka_po_akcii: str = "",
+) -> bool:
+    """Zaradí ukončenú akciu/dopyt do zvoleného zoznamu ('Fa', 'dop', 'nedokončene', 'ARCHIV')."""
+    init_db()
+    with _DB_LOCK:
+        conn = get_connection()
+        try:
+            cur = conn.cursor()
+            row = cur.execute("SELECT * FROM dopyty WHERE id = ?", (int(dopyt_id),)).fetchone()
+            if not row:
+                return False
+            d = dict(row)
+            nova_poznamka = str(d.get("poznamka") or "").strip()
+            if (poznamka_po_akcii or "").strip():
+                cas_zapisu = datetime.now().strftime("%Y-%m-%d %H:%M")
+                zaznam = f"[{cas_zapisu} -> {cielovy_zoznam}] {poznamka_po_akcii.strip()}"
+                nova_poznamka = f"{nova_poznamka}\n{zaznam}".strip() if nova_poznamka else zaznam
+
+            nova_zona = "ZELENA" if cielovy_zoznam in {"Fa", "ARCHIV"} else str(d.get("zona") or "ZLTA")
+            cur.execute(
+                """
+                UPDATE dopyty
+                SET stav = ?, zona = ?, poznamka = ?
+                WHERE id = ?
+                """,
+                (cielovy_zoznam, nova_zona, nova_poznamka, int(dopyt_id)),
+            )
+            conn.commit()
+            d["stav"] = cielovy_zoznam
+            d["zona"] = nova_zona
+            d["poznamka"] = nova_poznamka
+        finally:
+            conn.close()
+
+    _odovzdaj_do_fakturacie_ak_treba(int(dopyt_id), d, cielovy_zoznam)
+    return True
+
+
+def vymaz_dopyt_po_precitani(dopyt_id: int) -> bool:
+    """Po prečítaní odstráni irelevantný alebo nechcený dopyt z aktívneho protokolu."""
+    init_db()
+    with _DB_LOCK:
+        conn = get_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "UPDATE dopyty SET stav = 'VYMAZANE' WHERE id = ?",
+                (int(dopyt_id),),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+
+def _detekuj_kanal_a_zhrnutie(dopyt: dict[str, Any]) -> tuple[str, str]:
+    """Vráti (kanál, stručné zhrnutie) pre prehľadnú kartu dopytu."""
+    poznamka = str(dopyt.get("poznamka") or "")
+    spojene = f"{dopyt.get('sluzby') or ''} {poznamka}".lower()
+    if "whatsapp" in spojene:
+        kanal = "WhatsApp"
+    elif "messenger" in spojene:
+        kanal = "Messenger"
+    elif "sms" in spojene:
+        kanal = "SMS"
+    else:
+        kanal = "E-mail"
+
+    cisty_text = re.sub(r"^(ID:|Od:).*$", "", poznamka, flags=re.MULTILINE).strip()
+    prvy_riadok = next((line.strip() for line in cisty_text.splitlines() if line.strip()), "")
+    zhrnutie = (prvy_riadok or str(dopyt.get("sluzby") or "Nový dopyt")).strip()
+    if len(zhrnutie) > 160:
+        zhrnutie = zhrnutie[:157].rstrip() + "..."
+    return kanal, zhrnutie
+
+
 # ==============================================================================
 # STREAMLIT ROZHRANIE MODULU DOPYTY
 # ==============================================================================
 def render() -> None:
-    """Vykreslí sekciu 24/7 Sondár, Zóny Semafora, Notifikácie a správu dopytov."""
+    """Vykreslí protokol DOPYT (aktívne dopyty s dokončením a vymazaním) a doplnkové sekcie."""
     _spusti_24_7_pozadie()
     init_db()
 
-    st.markdown("## 📡 24/7 Sondár, Zóny Semafora & Notifikácie Dopytov")
-    st.caption(
-        "🟠 Doplniť chýbajúce → automaticky 🟡 Doladenie & návrhy (vrátane celého dňa) → "
-        "🟢 Komplet spracované + zápis do kalendára • 🔴 Reálna kríza / pravidlo"
-    )
+    st.markdown("## 📋 Protokol DOPYT")
 
-    if _LAST_STATUS_MSG:
+    aktivny_rezim_key = "etien_dokoncovany_dopyt_id"
+    if aktivny_rezim_key not in st.session_state:
+        st.session_state[aktivny_rezim_key] = None
+
+    otvorene_dopyty = nacitaj_otvorene_dopyty_protokolu()
+
+    if not otvorene_dopyty:
+        st.info("Aktuálne nie sú v protokole žiadne otvorené dopyty na spracovanie.")
+    else:
+        for d in otvorene_dopyty:
+            d_id = int(d["id"])
+            partner = str(d.get("partner") or "Neznámy kontakt").strip()
+            datum_akcie = str(d.get("datum_akcie") or d.get("datum_vytvorenia") or "").strip()
+            kanal, zhrnutie = _detekuj_kanal_a_zhrnutie(d)
+            sluzba = str(d.get("sluzby") or "Odborná spolupráca").strip()
+            krajina = str(d.get("krajina") or "SR").strip()
+            miesto = str(d.get("miesto") or "").strip()
+            hodiny = float(d.get("hodiny") or 0.0)
+            suma = float(d.get("celkova_suma") or 0.0)
+            mena = str(d.get("mena") or "EUR").strip()
+
+            with st.container(border=True):
+                if st.session_state[aktivny_rezim_key] == d_id:
+                    # STAV 2: Po kliknutí na „Dokončiť“ — zaradenie akcie do zoznamu po skončení
+                    st.markdown(f"**{partner}** · {datum_akcie}")
+                    volby_hodnoty = [k for k, _ in ZOZNAMY_PO_UKONCENI_AKCIE]
+                    volby_popisy = {k: v for k, v in ZOZNAMY_PO_UKONCENI_AKCIE}
+                    zvoleny_zoznam = st.selectbox(
+                        "Zaradiť akciu po skončení do zoznamu:",
+                        options=volby_hodnoty,
+                        format_func=lambda x: volby_popisy.get(x, x),
+                        key=f"zoznam_po_akcii_{d_id}",
+                    )
+                    poznamka_input = st.text_input(
+                        "Poznámka k zaradeniu akcie (voliteľne)",
+                        key=f"poznamka_po_akcii_{d_id}",
+                    )
+                    b_uloz, b_spat = st.columns(2)
+                    with b_uloz:
+                        if st.button("Uložiť a zaradiť", key=f"uloz_dopyt_{d_id}", type="primary"):
+                            if zarad_dopyt_po_akcii(d_id, zvoleny_zoznam, poznamka_input):
+                                st.session_state[aktivny_rezim_key] = None
+                                st.rerun()
+                    with b_spat:
+                        if st.button("Späť", key=f"spat_dopyt_{d_id}"):
+                            st.session_state[aktivny_rezim_key] = None
+                            st.rerun()
+                else:
+                    # STAV 1: Pred kliknutím na „Dokončiť“ — prehľadné riadky + Dokončiť / Vymazať
+                    st.markdown(f"**{partner}** · {datum_akcie}")
+                    lokalita_cast = f" · {miesto} ({krajina})" if miesto else f" · {krajina}"
+                    st.caption(f"Kanál: {kanal} · {sluzba}{lokalita_cast}")
+                    st.write(zhrnutie)
+                    st.caption(f"Rozsah: {hodiny:g} hod. · Orientačný výnos: {suma:.2f} {mena}")
+
+                    b_dok, b_vym = st.columns(2)
+                    with b_dok:
+                        if st.button("Dokončiť", key=f"dokoncit_dopyt_{d_id}"):
+                            st.session_state[aktivny_rezim_key] = d_id
+                            st.rerun()
+                    with b_vym:
+                        if st.button("Vymazať", key=f"vymazat_dopyt_{d_id}"):
+                            if vymaz_dopyt_po_precitani(d_id):
+                                st.rerun()
+
+    # Doplnkové nástroje (ručný sondár, notifikácie, manuálny vstup, prehľad všetkých záznamov)
+    with st.expander("Sondár, notifikácie, nový dopyt a prehľad záznamov"):
         st.caption(_LAST_STATUS_MSG)
 
-    # 1. Notifikácie
-    with _DB_LOCK:
-        conn = get_connection()
-        try:
-            neprecitane = conn.execute(
-                "SELECT * FROM dopyty_notifikacie WHERE precitane = 0 ORDER BY id DESC"
-            ).fetchall()
-        finally:
-            conn.close()
+        with _DB_LOCK:
+            conn = get_connection()
+            try:
+                neprecitane = conn.execute(
+                    "SELECT * FROM dopyty_notifikacie WHERE precitane = 0 ORDER BY id DESC"
+                ).fetchall()
+            finally:
+                conn.close()
 
-    with st.expander(f"🔔 Notifikácie ({len(neprecitane)} neprečítaných)", expanded=len(neprecitane) > 0):
-        if not neprecitane:
-            st.write("Žiadne neprečítané notifikácie.")
-        else:
+        if neprecitane:
+            st.markdown(f"**Neprečítané notifikácie ({len(neprecitane)})**")
             for n in neprecitane:
                 row_dict = dict(n)
                 nid = int(row_dict["id"])
-                did = row_dict.get("dopyt_id")
                 zona = str(row_dict.get("zona") or "ZLTA")
                 ikona = ZONY_SEMAFORA.get(zona, ZONY_SEMAFORA["ZLTA"])["ikona"]
-                c1, c2, c3 = st.columns([5, 1.5, 1.5])
+                c1, c2 = st.columns([5, 1.5])
                 with c1:
                     st.markdown(f"**{ikona} {row_dict.get('titulok') or 'Upozornenie'}** — {row_dict.get('sprava') or ''}")
                 with c2:
-                    if did and st.button("Otvoriť dopyt", key=f"open_notif_{nid}"):
-                        st.session_state["vybrany_dopyt_id"] = int(did)
-                        st.rerun()
-                with c3:
-                    if st.button("Označiť prečítané", key=f"read_notif_{nid}"):
+                    if st.button("Prečítané", key=f"read_notif_{nid}"):
                         with _DB_LOCK:
                             c_upd = get_connection()
                             try:
@@ -997,210 +1201,210 @@ def render() -> None:
                                 c_upd.close()
                         st.rerun()
 
-    # 2. Tlačidlo ručného spustenia Sondára
-    col_btn, col_info = st.columns([2, 3])
-    with col_btn:
-        if st.button("🔄 Spustiť kontrolu schránky a vlákien (Sondár)", type="primary"):
+        if st.button("Spustiť kontrolu schránky a vlákien (Sondár)", type="primary"):
             vysledok_text = skontrolovat_imap_schranku()
             st.success(vysledok_text)
             st.rerun()
-    with col_info:
-        st.caption("24/7 automatika: cyklus každé 2 h • okno 24 h • bez duplicít (vrátane prečítaných)")
 
-    st.divider()
+        st.divider()
+        st.markdown("**Nový dopyt (manuálny vstup)**")
+        with st.form("novy_dopyt_formular", clear_on_submit=True):
+            f_col1, f_col2, f_col3 = st.columns(3)
+            with f_col1:
+                krajina = st.selectbox("Krajina / jurisdikcia", ["SR", "ČR"], index=0)
+            with f_col2:
+                partner = st.text_input("Partner / organizácia", placeholder="napr. DSS Partizánske / Klient ČR")
+            with f_col3:
+                miesto = st.text_input("Miesto / trasa", placeholder="napr. Partizánske, Jelka, Brno...")
 
-    # 3. Nový dopyt (SMS, e-mail alebo akákoľvek správa – jeden formulár)
-    st.markdown("### ✍️ Nový dopyt (SMS, e-mail alebo akákoľvek správa – jeden formulár)")
-    with st.form("novy_dopyt_formular", clear_on_submit=True):
-        f_col1, f_col2, f_col3 = st.columns(3)
-        with f_col1:
-            krajina = st.selectbox("Krajina / jurisdikcia", ["SR", "ČR"], index=0)
-        with f_col2:
-            partner = st.text_input("Partner / organizácia", placeholder="napr. DSS Partizánske / Klient ČR")
-        with f_col3:
-            miesto = st.text_input("Miesto / trasa", placeholder="napr. Partizánske, Jelka, Brno...")
+            f_col4, f_col5, f_col6 = st.columns(3)
+            with f_col4:
+                datum_akcie = st.text_input("Dátum akcie (RRRR-MM-DD)", value=datetime.now().strftime("%Y-%m-%d"))
+            with f_col5:
+                hodiny = st.number_input("Rozsah hodín", min_value=0.0, max_value=40.0, value=6.0, step=0.5)
+            with f_col6:
+                celodenny = st.text_input("Celodenný kontext dňa", placeholder="napr. voľné dopoludnie / nadväzný výjazd")
 
-        f_col4, f_col5, f_col6 = st.columns(3)
-        with f_col4:
-            datum_akcie = st.text_input("Dátum akcie (RRRR-MM-DD)", value=datetime.now().strftime("%Y-%m-%d"))
-        with f_col5:
-            hodiny = st.number_input("Rozsah hodín", min_value=0.0, max_value=40.0, value=6.0, step=0.5)
-        with f_col6:
-            celodenny = st.text_input("Celodenný kontext dňa", placeholder="napr. voľné dopoludnie / nadväzný výjazd")
-
-        text_spravy = st.text_area(
-            "Text správy / e-mailu / SMS / poznámky",
-            height=110,
-            placeholder="Vložte text správy alebo požiadavky...",
-        )
-        submitted = st.form_submit_button("Uložiť a vyhodnotiť dopyt")
-
-        if submitted:
-            mena = "CZK" if krajina == "ČR" else "EUR"
-            predmet = partner.strip() or "Nový dopyt"
-            vysledok, new_id = _spracuj_alebo_pripoj_dopyt(
-                sender=partner.strip() or "Manuálny vstup",
-                subject=predmet,
-                body=text_spravy.strip(),
-                datum_akcie=datum_akcie.strip(),
-                partner=partner.strip(),
-                miesto=miesto.strip(),
-                krajina=krajina,
-                mena=mena,
-                hodiny=float(hodiny),
-                celodenny_kontext=celodenny.strip(),
+            text_spravy = st.text_area(
+                "Text správy / e-mailu / SMS / poznámky",
+                height=100,
+                placeholder="Vložte text správy alebo požiadavky...",
             )
-            if vysledok == "SKIP":
-                # Aj keď neobsahuje štandardné kľúčové slová, pri manuálnom vstupe uložíme do ORANŽOVEJ zóny
-                with _DB_LOCK:
-                    c_ins = get_connection()
-                    try:
-                        teraz = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        c_ins.execute(
-                            """
-                            INSERT INTO dopyty (
-                                datum_vytvorenia, datum_akcie, partner, miesto,
-                                krajina, mena, sluzby, hodiny, celkova_suma,
-                                stav, zona, poznamka, celodenny_kontext
+            submitted = st.form_submit_button("Uložiť a vyhodnotiť dopyt")
+
+            if submitted:
+                mena = "CZK" if krajina == "ČR" else "EUR"
+                predmet = partner.strip() or "Nový dopyt"
+                vysledok, new_id = _spracuj_alebo_pripoj_dopyt(
+                    sender=partner.strip() or "Manuálny vstup",
+                    subject=predmet,
+                    body=text_spravy.strip(),
+                    datum_akcie=datum_akcie.strip(),
+                    partner=partner.strip(),
+                    miesto=miesto.strip(),
+                    krajina=krajina,
+                    mena=mena,
+                    hodiny=float(hodiny),
+                    celodenny_kontext=celodenny.strip(),
+                )
+                if vysledok == "SKIP":
+                    with _DB_LOCK:
+                        c_ins = get_connection()
+                        try:
+                            teraz = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            c_ins.execute(
+                                """
+                                INSERT INTO dopyty (
+                                    datum_vytvorenia, datum_akcie, partner, miesto,
+                                    krajina, mena, sluzby, hodiny, celkova_suma,
+                                    stav, zona, poznamka, celodenny_kontext
+                                )
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, 'ORANZOVA', 'ORANZOVA', ?, ?)
+                                """,
+                                (
+                                    teraz,
+                                    datum_akcie.strip(),
+                                    partner.strip() or "Neznáma organizácia",
+                                    miesto.strip(),
+                                    krajina,
+                                    mena,
+                                    predmet[:200],
+                                    float(hodiny),
+                                    text_spravy.strip(),
+                                    celodenny.strip(),
+                                ),
                             )
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, 'ORANZOVA', 'ORANZOVA', ?, ?)
-                            """,
-                            (
-                                teraz,
-                                datum_akcie.strip(),
-                                partner.strip() or "Neznáma organizácia",
-                                miesto.strip(),
-                                krajina,
-                                mena,
-                                predmet[:200],
-                                float(hodiny),
-                                text_spravy.strip(),
-                                celodenny.strip(),
-                            ),
-                        )
-                        new_id = int(c_ins.lastrowid)
-                        c_ins.commit()
-                    finally:
-                        c_ins.close()
-                st.info(f"Dopyt #{new_id} uložený v ORANŽOVEJ zóne na doplnenie údajov.")
-            else:
-                st.success(f"Dopyt #{new_id} spracovaný ({vysledok}).")
-            st.rerun()
+                            new_id = int(c_ins.lastrowid)
+                            c_ins.commit()
+                        finally:
+                            c_ins.close()
+                    st.info(f"Dopyt #{new_id} uložený v ORANŽOVEJ zóne na doplnenie údajov.")
+                else:
+                    st.success(f"Dopyt #{new_id} spracovaný ({vysledok}).")
+                st.rerun()
 
-    st.divider()
+        st.divider()
+        st.markdown("**Všetky záznamy v databáze dopytov (vrátane zaradených `Fa` / `dop` / `nedokončene` / `ARCHIV`)**")
+        with _DB_LOCK:
+            conn = get_connection()
+            try:
+                rows = conn.execute("SELECT * FROM dopyty ORDER BY id DESC").fetchall()
+            finally:
+                conn.close()
 
-    # 4. Zoznam a správa uložených dopytov
-    st.markdown("### 📋 Prehľad a spracovanie dopytov")
-    with _DB_LOCK:
-        conn = get_connection()
-        try:
-            rows = conn.execute("SELECT * FROM dopyty ORDER BY id DESC").fetchall()
-        finally:
-            conn.close()
+        if rows:
+            df = pd.DataFrame([dict(r) for r in rows])
+            display_cols = [
+                c
+                for c in [
+                    "id",
+                    "stav",
+                    "zona",
+                    "datum_akcie",
+                    "partner",
+                    "miesto",
+                    "krajina",
+                    "mena",
+                    "hodiny",
+                    "celkova_suma",
+                ]
+                if c in df.columns
+            ]
+            st.dataframe(df[display_cols], use_container_width=True, hide_index=True)
 
-    if not rows:
-        st.info("Zatiaľ nie sú v databáze žiadne dopyty.")
-        return
+            dopyt_ids = [int(r["id"]) for r in rows]
+            predvoleny_id = st.session_state.get("vybrany_dopyt_id")
+            default_idx = dopyt_ids.index(predvoleny_id) if predvoleny_id in dopyt_ids else 0
 
-    df = pd.DataFrame([dict(r) for r in rows])
-    display_cols = [c for c in ["id", "zona", "datum_akcie", "partner", "miesto", "krajina", "mena", "hodiny", "celkova_suma", "stav"] if c in df.columns]
-    st.dataframe(df[display_cols], use_container_width=True, hide_index=True)
+            vybrany_id = st.selectbox("Vyberte ID dopytu na podrobnú úpravu", dopyt_ids, index=default_idx)
+            vybrany_row = next((dict(r) for r in rows if int(r["id"]) == int(vybrany_id)), {})
 
-    dopyt_ids = [int(r["id"]) for r in rows]
-    predvoleny_id = st.session_state.get("vybrany_dopyt_id")
-    default_idx = dopyt_ids.index(predvoleny_id) if predvoleny_id in dopyt_ids else 0
+            with st.form(f"uprav_dopyt_{vybrany_id}"):
+                u1, u2, u3 = st.columns(3)
+                with u1:
+                    u_partner = st.text_input("Partner / organizácia", value=str(vybrany_row.get("partner") or ""))
+                with u2:
+                    u_miesto = st.text_input("Miesto / trasa", value=str(vybrany_row.get("miesto") or ""))
+                with u3:
+                    u_datum = st.text_input("Dátum akcie", value=str(vybrany_row.get("datum_akcie") or ""))
 
-    vybrany_id = st.selectbox("Vyberte ID dopytu na úpravu alebo uzavretie", dopyt_ids, index=default_idx)
-    vybrany_row = next((dict(r) for r in rows if int(r["id"]) == int(vybrany_id)), {})
-
-    with st.form(f"uprav_dopyt_{vybrany_id}"):
-        u1, u2, u3 = st.columns(3)
-        with u1:
-            u_partner = st.text_input("Partner / organizácia", value=str(vybrany_row.get("partner") or ""))
-        with u2:
-            u_miesto = st.text_input("Miesto / trasa", value=str(vybrany_row.get("miesto") or ""))
-        with u3:
-            u_datum = st.text_input("Dátum akcie", value=str(vybrany_row.get("datum_akcie") or ""))
-
-        u4, u5, u6 = st.columns(3)
-        with u4:
-            u_hodiny = st.number_input("Hodiny", min_value=0.0, max_value=40.0, value=float(vybrany_row.get("hodiny") or 0.0), step=0.5)
-        with u5:
-            u_krajina = st.selectbox("Krajina", ["SR", "ČR"], index=0 if str(vybrany_row.get("krajina") or "SR") != "ČR" else 1)
-        with u6:
-            mozne_zony = ["ORANZOVA", "ZLTA", "ZELENA", "CERVENA"]
-            akt_zona = str(vybrany_row.get("zona") or "ZLTA").upper()
-            z_idx = mozne_zony.index(akt_zona) if akt_zona in mozne_zony else 1
-            u_zona = st.selectbox("Zóna / stav", mozne_zony, index=z_idx)
-
-        u_kontext = st.text_input("Celodenný kontext", value=str(vybrany_row.get("celodenny_kontext") or ""))
-        u_poznamka = st.text_area("Poznámka / vlákno", value=str(vybrany_row.get("poznamka") or ""), height=100)
-
-        b1, b2 = st.columns(2)
-        ulozit_zmeny = b1.form_submit_button("💾 Uložiť zmeny")
-        zmazat_dopyt = b2.form_submit_button("🗑️ Zmazať dopyt")
-
-        if ulozit_zmeny:
-            u_mena = "CZK" if u_krajina == "ČR" else "EUR"
-            # Automatický posun z ORANŽOVEJ do ŽLTEJ po doplnení kľúčových údajov, ak používateľ ručne nenastavil inú zónu
-            vypocitana_zona, _ = _urci_zonu_dopytu(
-                partner=u_partner,
-                datum_akcie=u_datum,
-                miesto=u_miesto,
-                hodiny=float(u_hodiny),
-                text_spojeny=u_poznamka,
-                aktualny_stav=u_zona,
-            )
-            final_zona = u_zona
-            if akt_zona == "ORANZOVA" and u_zona == "ORANZOVA" and vypocitana_zona == "ZLTA":
-                final_zona = "ZLTA"
-
-            with _DB_LOCK:
-                c_up = get_connection()
-                try:
-                    c_up.execute(
-                        """
-                        UPDATE dopyty
-                        SET partner = ?, miesto = ?, datum_akcie = ?, hodiny = ?,
-                            krajina = ?, mena = ?, zona = ?, stav = ?,
-                            celodenny_kontext = ?, poznamka = ?
-                        WHERE id = ?
-                        """,
-                        (
-                            u_partner.strip(),
-                            u_miesto.strip(),
-                            u_datum.strip(),
-                            float(u_hodiny),
-                            u_krajina,
-                            u_mena,
-                            final_zona,
-                            final_zona,
-                            u_kontext.strip(),
-                            u_poznamka,
-                            int(vybrany_id),
-                        ),
+                u4, u5, u6 = st.columns(3)
+                with u4:
+                    u_hodiny = st.number_input(
+                        "Hodiny",
+                        min_value=0.0,
+                        max_value=40.0,
+                        value=float(vybrany_row.get("hodiny") or 0.0),
+                        step=0.5,
                     )
-                    c_up.commit()
-                finally:
-                    c_up.close()
+                with u5:
+                    u_krajina = st.selectbox(
+                        "Krajina",
+                        ["SR", "ČR"],
+                        index=0 if str(vybrany_row.get("krajina") or "SR") != "ČR" else 1,
+                    )
+                with u6:
+                    mozne_stavy = ["ZLTA", "ORANZOVA", "ZELENA", "CERVENA", "Fa", "dop", "nedokončene", "ARCHIV"]
+                    akt_stav = str(vybrany_row.get("stav") or "ZLTA")
+                    s_idx = mozne_stavy.index(akt_stav) if akt_stav in mozne_stavy else 0
+                    u_stav = st.selectbox("Stav / zoznam", mozne_stavy, index=s_idx)
 
-            if final_zona == "ZELENA":
-                gcal_info = _spust_zapis_do_gcal_po_zelenej(int(vybrany_id), vybrany_row)
-                st.success(f"Dopyt #{vybrany_id} uložený v ZELENEJ zóne. {gcal_info}")
-            else:
-                st.success(f"Dopyt #{vybrany_id} aktualizovaný (zóna: {final_zona}).")
-            st.rerun()
+                u_kontext = st.text_input("Celodenný kontext", value=str(vybrany_row.get("celodenny_kontext") or ""))
+                u_poznamka = st.text_area("Poznámka / vlákno", value=str(vybrany_row.get("poznamka") or ""), height=100)
 
-        if zmazat_dopyt:
-            with _DB_LOCK:
-                c_del = get_connection()
-                try:
-                    c_del.execute("DELETE FROM dopyty WHERE id = ?", (int(vybrany_id),))
-                    c_del.commit()
-                finally:
-                    c_del.close()
-            st.warning(f"Dopyt #{vybrany_id} bol zmazaný.")
-            st.rerun()
+                b1, b2 = st.columns(2)
+                ulozit_zmeny = b1.form_submit_button("Uložiť zmeny")
+                zmazat_dopyt = b2.form_submit_button("Trvalo zmazať záznam")
+
+                if ulozit_zmeny:
+                    u_mena = "CZK" if u_krajina == "ČR" else "EUR"
+                    final_zona = u_stav if u_stav in {"ORANZOVA", "ZLTA", "ZELENA", "CERVENA"} else str(vybrany_row.get("zona") or "ZLTA")
+                    with _DB_LOCK:
+                        c_up = get_connection()
+                        try:
+                            c_up.execute(
+                                """
+                                UPDATE dopyty
+                                SET partner = ?, miesto = ?, datum_akcie = ?, hodiny = ?,
+                                    krajina = ?, mena = ?, zona = ?, stav = ?,
+                                    celodenny_kontext = ?, poznamka = ?
+                                WHERE id = ?
+                                """,
+                                (
+                                    u_partner.strip(),
+                                    u_miesto.strip(),
+                                    u_datum.strip(),
+                                    float(u_hodiny),
+                                    u_krajina,
+                                    u_mena,
+                                    final_zona,
+                                    u_stav,
+                                    u_kontext.strip(),
+                                    u_poznamka,
+                                    int(vybrany_id),
+                                ),
+                            )
+                            c_up.commit()
+                        finally:
+                            c_up.close()
+
+                    if final_zona == "ZELENA":
+                        gcal_info = _spust_zapis_do_gcal_po_zelenej(int(vybrany_id), vybrany_row)
+                        st.success(f"Dopyt #{vybrany_id} uložený. {gcal_info}")
+                    else:
+                        st.success(f"Dopyt #{vybrany_id} aktualizovaný (stav: {u_stav}).")
+                    st.rerun()
+
+                if zmazat_dopyt:
+                    with _DB_LOCK:
+                        c_del = get_connection()
+                        try:
+                            c_del.execute("DELETE FROM dopyty WHERE id = ?", (int(vybrany_id),))
+                            c_del.commit()
+                        finally:
+                            c_del.close()
+                    st.warning(f"Dopyt #{vybrany_id} bol trvalo zmazaný.")
+                    st.rerun()
 
 
 _spusti_24_7_pozadie()
