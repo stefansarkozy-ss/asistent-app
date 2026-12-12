@@ -46,60 +46,76 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-    .stApp {
-        background-color: #f8fafc;
-        color: #0f172a;
+    .stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"] {
+        background-color: #f8fafc !important;
+        color: #0f172a !important;
     }
     [data-testid="stSidebar"] {
-        background: linear-gradient(180deg, #050811 0%, #0f172a 100%);
-        border-right: 1px solid rgba(56, 189, 248, 0.25);
+        background: linear-gradient(180deg, #050811 0%, #0f172a 100%) !important;
+        border-right: 1px solid rgba(56, 189, 248, 0.25) !important;
     }
-    [data-testid="stSidebar"] * {
+    [data-testid="stSidebar"] label,
+    [data-testid="stSidebar"] p,
+    [data-testid="stSidebar"] span,
+    [data-testid="stSidebar"] div[data-testid="stMarkdownContainer"] {
         color: #f8fafc !important;
     }
-    [data-testid="stSidebar"] .stButton > button:not([kind="primary"]) {
-        background-color: rgba(30, 41, 59, 0.9) !important;
-        color: #f8fafc !important;
-        border: 1px solid rgba(148, 163, 184, 0.35) !important;
-    }
-    [data-testid="stSidebar"] .stButton > button:not([kind="primary"]):hover {
-        background-color: rgba(51, 65, 85, 1) !important;
-        border-color: #38bdf8 !important;
-    }
-    .main .stButton > button:not([kind="primary"]) {
-        background-color: #e2e8f0 !important;
-        color: #0f172a !important;
-        border: 1px solid #94a3b8 !important;
+    /* Všetky tlačidlá v hlavnej časti (okrem primárnych) */
+    [data-testid="stAppViewContainer"] .stButton > button,
+    [data-testid="stAppViewContainer"] button[kind="secondary"] {
+        background-color: #1e293b !important;
+        color: #ffffff !important;
+        border: 1px solid #475569 !important;
         font-weight: 600 !important;
         border-radius: 8px !important;
     }
-    .main .stButton > button:not([kind="primary"]):hover {
-        background-color: #cbd5e1 !important;
-        color: #020617 !important;
-        border-color: #0284c7 !important;
+    [data-testid="stAppViewContainer"] .stButton > button *,
+    [data-testid="stAppViewContainer"] button[kind="secondary"] * {
+        color: #ffffff !important;
     }
-    .stButton > button[kind="primary"] {
+    [data-testid="stAppViewContainer"] .stButton > button:hover {
+        background-color: #334155 !important;
+        border-color: #38bdf8 !important;
+        color: #ffffff !important;
+    }
+    /* Primárne tlačidlá */
+    [data-testid="stAppViewContainer"] .stButton > button[kind="primary"],
+    [data-testid="stAppViewContainer"] button[kind="primary"] {
         background: linear-gradient(135deg, #0284c7 0%, #1d4ed8 100%) !important;
         color: #ffffff !important;
         border: none !important;
         font-weight: 600 !important;
         border-radius: 8px !important;
     }
-    .stButton > button[kind="primary"]:hover {
-        filter: brightness(1.08);
+    [data-testid="stAppViewContainer"] .stButton > button[kind="primary"] * {
+        color: #ffffff !important;
+    }
+    /* Tlačidlá v bočnom paneli */
+    [data-testid="stSidebar"] .stButton > button {
+        background-color: #1e293b !important;
+        color: #f8fafc !important;
+        border: 1px solid rgba(148, 163, 184, 0.4) !important;
+    }
+    [data-testid="stSidebar"] .stButton > button * {
+        color: #f8fafc !important;
+    }
+    [data-testid="stSidebar"] .stButton > button[kind="primary"] {
+        background: linear-gradient(135deg, #0284c7 0%, #1d4ed8 100%) !important;
+        color: #ffffff !important;
+        border: none !important;
     }
     [data-testid="stVerticalBlockBorderWrapper"] {
-        background-color: #ffffff;
-        border-radius: 12px;
+        background-color: #ffffff !important;
+        border-radius: 12px !important;
         border-color: #e2e8f0 !important;
-        box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+        box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04) !important;
     }
     [data-testid="stMetric"] {
-        background-color: #ffffff;
-        padding: 0.9rem 1.1rem;
-        border-radius: 12px;
-        border: 1px solid #e2e8f0;
-        box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
+        background-color: #ffffff !important;
+        padding: 0.9rem 1.1rem !important;
+        border-radius: 12px !important;
+        border: 1px solid #e2e8f0 !important;
+        box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04) !important;
     }
     .neuro-banner {
         background: linear-gradient(135deg, #090d16 0%, #1e1b4b 55%, #0369a1 100%);
