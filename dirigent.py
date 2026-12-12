@@ -1,6 +1,6 @@
 # ==========================================
-# dirigent.py - ETIEN AI DIRIGENT ENGINE (2026)
-# Samostatný riadiaci, analytický a dátový modul praxe
+# dirigent.py - ETIEN AI DIRIGENT SUPERSTAR ENGINE (2026)
+# Autonómny riadiaci, analytický, prediktívny a dátový mozog praxe
 # ==========================================
 
 from __future__ import annotations
@@ -8,7 +8,9 @@ from __future__ import annotations
 import importlib
 import inspect
 import json
+import math
 import os
+import re
 import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -16,13 +18,17 @@ from typing import Any
 
 import pandas as pd
 
-from databaze import get_connection, vloz_dopyt
+from databaze import get_connection, init_all_tables, vloz_dopyt
 from pravidla import (
     HODINOVE_SADZBY,
     KURZ_EUR_CZK,
     LEGISLATIVA,
     MAX_DENNY_LIMIT_HODIN,
+    MIN_HODINOVY_VYNOS_EUR,
+    SADZBA_CAS_CESTY_EUR,
+    ZONA_CERVENA,
     ZONA_ODZNAK,
+    ZONA_ORANZOVA,
     ZONA_POPIS,
     ZONA_PORADIE,
     ZONA_ZLTA,
@@ -31,7 +37,9 @@ from pravidla import (
     je_krizovy_text,
     kod_krajiny,
     navrhni_zretazenie_trasy,
+    peniaze,
     rozpoznej_kontext_lokality,
+    sadzba_za_hodinu,
     vyhodnot_harmonogram,
     vyhodnot_zonu_semafora,
     vypocitaj_naklady,
@@ -44,13 +52,28 @@ ARCHIVE_DIR = os.path.join(BASE_DIR, "Archív")
 PARTNER_MEMORY_FILE = os.path.join(ARCHIVE_DIR, "partner_memory.json")
 CONDUCTOR_LOG_FILE = os.path.join(ARCHIVE_DIR, "dirigent_rozhodnutia.json")
 
-STAVY_DOPYTU = [
+STAVY_DOPYTU: list[str] = [
+    "NOVÝ",
+    "ROZPRACOVANÉ",
     "VYJEDNÁVANIE",
     "SCHVÁLENÉ",
     "SCHVÁLENÉ (VÝNIMKA)",
     "FAKTUROVANÉ",
     "ZAMIETNUTÉ",
 ]
+
+
+def _bezpecne_cislo(val: Any, default: float = 0.0) -> float:
+    """Bezpečne pretypuje hodnotu na konečné float číslo bez NaN/inf."""
+    try:
+        if val is None or (isinstance(val, float) and (math.isnan(val) or math.isinf(val))):
+            return float(default)
+        num = _cislo(val, default)
+        if math.isnan(num) or math.isinf(num):
+            return float(default)
+        return float(num)
+    except Exception:
+        return float(default)
 
 
 def normalizuj_stav(stav: Any) -> str:
@@ -72,22 +95,90 @@ def je_schvaleny_stav(stav: Any) -> bool:
     return normalizuj_stav(stav) in {"SCHVÁLENÉ", "SCHVÁLENÉ (VÝNIMKA)"}
 
 
-def na_eur(suma: float, mena: str | None) -> float:
-    val = _cislo(suma, 0.0)
+def na_eur(suma: Any, mena: str | None) -> float:
+    val = _bezpecne_cislo(suma, 0.0)
     m = str(mena or "EUR").strip().upper()
     if m in {"CZK", "KČ", "KC"}:
-        kurz = max(_cislo(KURZ_EUR_CZK, 25.0), 1.0)
+        kurz = max(_bezpecne_cislo(KURZ_EUR_CZK, 25.0), 1.0)
         return round(val / kurz, 2)
     return round(val, 2)
 
 
-def z_eur(suma_eur: float, cielova_mena: str | None) -> float:
-    val = _cislo(suma_eur, 0.0)
+def z_eur(suma_eur: Any, cielova_mena: str | None) -> float:
+    val = _bezpecne_cislo(suma_eur, 0.0)
     m = str(cielova_mena or "EUR").strip().upper()
     if m in {"CZK", "KČ", "KC"}:
-        kurz = max(_cislo(KURZ_EUR_CZK, 25.0), 1.0)
+        kurz = max(_bezpecne_cislo(KURZ_EUR_CZK, 25.0), 1.0)
         return round(val * kurz, 2)
     return round(val, 2)
+
+
+def _normalizuj_jednu_sluzbu(cast: str, predvolena: str = "Individuálna supervízia (SI)") -> str:
+    raw = str(cast or "").strip()
+    if not raw:
+        return predvolena
+    low = raw.lower()
+    tokeny = set(re.findall(r"[a-z0-9áčďéíĺľňóôŕšťúýž]+", low))
+
+    if "ss" in tokeny or "skupinova" in low or "skupinová" in low:
+        return "Skupinová supervízia (SS)"
+    if "si" in tokeny or "individualna" in low or "individuálna" in low:
+        return "Individuálna supervízia (SI)"
+    if "ki" in tokeny or "kriz" in low or "kríz" in low or "interv" in low:
+        return "Krízová intervencia (KI)"
+    if "v" in tokeny or "vzdel" in low or "kurz" in low or "skol" in low or "škol" in low:
+        return "Vzdelávanie / Kurz (V)"
+    if "k" in tokeny or "konzult" in low or "kouc" in low or "kouč" in low or "porad" in low:
+        return "Konzultácia v teréne (K)"
+    if "superv" in low:
+        return "Supervízia"
+    if "ine" in tokeny or "iné" in tokeny:
+        return "Iné"
+    return raw
+
+
+def _rozloz_kombinaciu_sluzieb(sluzba_typ: str) -> list[str]:
+    text = str(sluzba_typ or "").strip()
+    if not text:
+        return ["Individuálna supervízia (SI)"]
+    if "+" in text:
+        casti = [_normalizuj_jednu_sluzbu(c, predvolena="") for c in text.split("+")]
+        ciste = [c for c in casti if c]
+        return ciste if ciste else [text]
+    return [_normalizuj_jednu_sluzbu(text)]
+
+
+def _hlavna_kategoria_cennika(sluzba_nazov: str) -> str:
+    low = str(sluzba_nazov or "").strip().lower()
+    tokeny = set(re.findall(r"[a-z0-9]+", low))
+    if "ki" in tokeny or "kríz" in low or "kriz" in low or "interv" in low:
+        return "Krízová intervencia"
+    if "v" in tokeny or "vzdel" in low or "kurz" in low or "škol" in low or "skol" in low:
+        return "Vzdelávanie / Kurz"
+    if "k" in tokeny or "konzult" in low or "kouč" in low or "kouc" in low or "porad" in low:
+        return "Konzultácia v teréne"
+    if "iné" in tokeny or "ine" in tokeny:
+        return "Iné"
+    return "Supervízia"
+
+
+def _vypocitaj_odporucany_doplatok(
+    suma_v_mene: float,
+    priame_naklady_v_mene: float,
+    hodiny_sluzba: float,
+    hodiny_cesta: float,
+    min_hod_vynos: float,
+    sadzba_cesta_v_mene: float,
+) -> float:
+    """Jednotný výpočet doplatku na dosiahnutie cieľového hodinového výnosu."""
+    celkove_hodiny = max(0.0, float(hodiny_sluzba)) + max(0.0, float(hodiny_cesta))
+    if celkove_hodiny <= 0.0:
+        return 0.0
+    hodnota_cesty = max(0.0, float(hodiny_cesta)) * max(0.0, float(sadzba_cesta_v_mene))
+    cisty_vynos = float(suma_v_mene) - float(priame_naklady_v_mene)
+    efektivny_vynos = cisty_vynos - hodnota_cesty
+    cielovy_vynos = celkove_hodiny * max(0.0, float(min_hod_vynos))
+    return round(max(0.0, cielovy_vynos - efektivny_vynos), 2)
 
 
 def _atomicky_zapis_json(cesta_suboru: str, data: Any) -> tuple[bool, str]:
@@ -143,12 +234,13 @@ def bezpecne_nacitaj_modul(cesta: str):
 
 class EtienNeurosytemConductor:
     """
-    Hlavný dirigent pre Etien AI:
+    Super-hviezda medzi dirigentmi pre Etien AI:
     - Riadi tok dát, odhaľuje anomálie a optimalizuje vyťaženie.
     - Rešpektuje PO/PIA Home Office, UT-ŠT hlavný pracovný čas (min 4h, max 10h, ideál 5-8h)
       a víkendy vyhradené len pre vzdelávanie alebo supervíziu.
-    - Oceňuje čas na ceste, započítava ubytovanie, navrhuje spájanie výjazdov/služieb
-      a učí sa návrh ciest a služieb podľa partnera (SR/ČR).
+    - Podporuje skratky (SS, SI, KI, V, K, Iné), kombinácie cez '+' a cenníky SR/ČR.
+    - Oceňuje čas na ceste, počíta dekompresný buffer, započítava ubytovanie,
+      navrhuje spájanie výjazdov a učí sa profil partnera.
     - Pri výnimkách necháva posledné slovo na používateľovi (Human-in-the-Loop).
     """
 
@@ -161,10 +253,15 @@ class EtienNeurosytemConductor:
     INTERVAL_KONTROLY_HODIN = 2.0
 
     def __init__(self) -> None:
+        self.last_io_error: str = ""
+        try:
+            init_all_tables()
+        except Exception as e:
+            self.last_io_error = f"DB init: {type(e).__name__}: {e}"
+
         self.validator = EtienAsistentValidator()
         self.vstup_brana, self.vstup_brana_err = bezpecne_nacitaj_modul("moduly.vstup_brana")
         self.gcal_modul, self.gcal_modul_err = bezpecne_nacitaj_modul("moduly.gcal_sync_modul")
-        self.last_io_error: str = ""
         self.partner_memory = self._nacitaj_partner_pamet()
 
     def _nacitaj_partner_pamet(self) -> dict:
@@ -195,13 +292,12 @@ class EtienNeurosytemConductor:
             except Exception as e:
                 self.last_io_error = f"Chyba čítania logu dirigenta: {type(e).__name__}: {e}"
 
-        zaznamy.append(
-            {
-                "cas": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "typ": typ_udalosti,
-                "detail": detail,
-            }
-        )
+        zaznam = {
+            "cas": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "typ": typ_udalosti,
+            "detail": detail,
+        }
+        zaznamy.append(zaznam)
         ok, err = _atomicky_zapis_json(CONDUCTOR_LOG_FILE, zaznamy[-200:])
         if not ok:
             self.last_io_error = f"Chyba zápisu logu dirigenta: {err}"
@@ -252,6 +348,7 @@ class EtienNeurosytemConductor:
             try:
                 res = self.validator.audit_systemovej_plynulosti()
                 if isinstance(res, dict):
+                    res.setdefault("system_healthy", True)
                     return res
             except Exception as e:
                 return {"system_healthy": False, "system_warnings": [f"Chyba auditu validátora: {e}"]}
@@ -261,30 +358,31 @@ class EtienNeurosytemConductor:
         self,
         partner: str,
         krajina: str = "SR",
-        sluzba: str = "Supervízia",
+        sluzba: str = "Individuálna supervízia (SI)",
         hodiny: float = 6.0,
         km: float = 0.0,
         cas_cesta_h: float = 0.0,
         ubytovanie_eur: float = 0.0,
-        odmena: float = 400.0,
+        odmena: float = 330.0,
     ) -> None:
         """Učí sa preferovaný profil partnera (trasa, služba, hodiny, ubytovanie, odmena)."""
-        kluc = (partner or "").strip()
+        kluc = str(partner or "").strip()
         if not kluc:
             return
         kraj_kod = kod_krajiny(krajina or kluc)
-        hod_val = max(0.0, _cislo(hodiny, 6.0))
-        km_val = max(0.0, _cislo(km, 0.0))
-        cesta_val = max(0.0, _cislo(cas_cesta_h, 0.0))
-        ubyt_val = max(0.0, _cislo(ubytovanie_eur, 0.0))
-        odm_val = max(0.0, _cislo(odmena, 0.0))
+        sluzba_norm = " + ".join(_rozloz_kombinaciu_sluzieb(sluzba))
+        hod_val = max(0.0, _bezpecne_cislo(hodiny, 6.0))
+        km_val = max(0.0, _bezpecne_cislo(km, 0.0))
+        cesta_val = max(0.0, _bezpecne_cislo(cas_cesta_h, 0.0))
+        ubyt_val = max(0.0, _bezpecne_cislo(ubytovanie_eur, 0.0))
+        odm_val = max(0.0, _bezpecne_cislo(odmena, 0.0))
 
         profil = self.partner_memory.get(
             kluc,
             {
                 "pocet": 0,
                 "krajina": kraj_kod,
-                "sluzba": sluzba,
+                "sluzba": sluzba_norm,
                 "avg_hodiny": hod_val,
                 "avg_km": km_val,
                 "avg_cas_cesta_h": cesta_val,
@@ -293,26 +391,26 @@ class EtienNeurosytemConductor:
                 "historia": [],
             },
         )
-        n = int(_cislo(profil.get("pocet"), 0))
+        n = int(_bezpecne_cislo(profil.get("pocet"), 0))
         profil["pocet"] = n + 1
         profil["krajina"] = kraj_kod
-        profil["sluzba"] = sluzba
-        profil["avg_hodiny"] = round(((_cislo(profil.get("avg_hodiny"), hod_val) * n) + hod_val) / (n + 1), 1)
-        profil["avg_km"] = round(((_cislo(profil.get("avg_km"), km_val) * n) + km_val) / (n + 1), 1)
+        profil["sluzba"] = sluzba_norm
+        profil["avg_hodiny"] = round(((_bezpecne_cislo(profil.get("avg_hodiny"), hod_val) * n) + hod_val) / (n + 1), 1)
+        profil["avg_km"] = round(((_bezpecne_cislo(profil.get("avg_km"), km_val) * n) + km_val) / (n + 1), 1)
         profil["avg_cas_cesta_h"] = round(
-            ((_cislo(profil.get("avg_cas_cesta_h"), cesta_val) * n) + cesta_val) / (n + 1), 1
+            ((_bezpecne_cislo(profil.get("avg_cas_cesta_h"), cesta_val) * n) + cesta_val) / (n + 1), 1
         )
         profil["avg_ubytovanie_eur"] = round(
-            ((_cislo(profil.get("avg_ubytovanie_eur"), ubyt_val) * n) + ubyt_val) / (n + 1), 2
+            ((_bezpecne_cislo(profil.get("avg_ubytovanie_eur"), ubyt_val) * n) + ubyt_val) / (n + 1), 2
         )
-        profil["avg_odmena"] = round(((_cislo(profil.get("avg_odmena"), odm_val) * n) + odm_val) / (n + 1), 2)
+        profil["avg_odmena"] = round(((_bezpecne_cislo(profil.get("avg_odmena"), odm_val) * n) + odm_val) / (n + 1), 2)
 
         hist = list(profil.get("historia") or [])
         hist.append(
             {
                 "datum": datetime.now().strftime("%Y-%m-%d"),
                 "krajina": kraj_kod,
-                "sluzba": sluzba,
+                "sluzba": sluzba_norm,
                 "hodiny": hod_val,
                 "km": km_val,
                 "cesta_h": cesta_val,
@@ -327,76 +425,99 @@ class EtienNeurosytemConductor:
 
         if hasattr(self.validator, "ucis_sa_z_interakcie"):
             try:
-                self.validator.ucis_sa_z_interakcie(kluc, kluc, sluzba, hod_val, kraj_kod)
+                sig = inspect.signature(self.validator.ucis_sa_z_interakcie)
+                if len(sig.parameters) >= 5:
+                    self.validator.ucis_sa_z_interakcie(kluc, kluc, sluzba_norm, hod_val, kraj_kod)
             except Exception as e:
                 self.last_io_error = f"Chyba zápisu učenia do validátora: {type(e).__name__}: {e}"
 
     def recommend_for_partner(self, partner_text: str) -> dict | None:
         """Navrhne službu, trasu, hodiny a náklady na základe pravidiel, pamäte partnera alebo histórie."""
-        q = (partner_text or "").strip().lower()
+        q = str(partner_text or "").strip().lower()
         if not q:
             return None
 
         kontext_lok = rozpoznej_kontext_lokality(partner_text)
+        rozpoznana_sluzba_z_dotazu = " + ".join(_rozloz_kombinaciu_sluzieb(partner_text)) if any(
+            k in q for k in ("ss", "si", "ki", "superv", "kríz", "kriz", "kurz", "vzdel", "konzult", "+")
+        ) else ""
 
         for nazov, profil in self.partner_memory.items():
-            if q in nazov.lower() or nazov.lower() in q:
+            if not isinstance(profil, dict):
+                continue
+            low_n = str(nazov or "").lower()
+            if low_n and (q in low_n or low_n in q):
                 kraj = kod_krajiny(profil.get("krajina") or kontext_lok.get("krajina") or "SR")
-                hod_v = _cislo(profil.get("avg_hodiny"), 6.0)
-                km_v = _cislo(profil.get("avg_km"), kontext_lok.get("km_tam", 0.0))
-                nakl = vypocitaj_naklady(kraj, profil.get("sluzba") or "Supervízia", hod_v, km_v, spatocna=False)
-                odm_v = _cislo(profil.get("avg_odmena"), nakl["celkom"])
+                sluzba_v = rozpoznana_sluzba_z_dotazu or str(profil.get("sluzba") or "Individuálna supervízia (SI)")
+                hod_v = _bezpecne_cislo(profil.get("avg_hodiny"), 6.0)
+                km_v = _bezpecne_cislo(profil.get("avg_km"), kontext_lok.get("km_tam", 0.0))
+                kat_cennik = _hlavna_kategoria_cennika(sluzba_v)
+                nakl = vypocitaj_naklady(kraj, kat_cennik, hod_v, km_v, spatocna=False)
+                cennikova_odmena = round(hod_v * sadzba_za_hodinu(kat_cennik, kraj), 2)
+                odm_v = _bezpecne_cislo(profil.get("avg_odmena"), cennikova_odmena)
                 return {
                     "partner": nazov,
-                    "zdroj": f"Naučený profil partnera ({int(_cislo(profil.get('pocet'), 1))}×)",
+                    "zdroj": f"Naučený profil partnera ({int(_bezpecne_cislo(profil.get('pocet'), 1))}×)",
                     "krajina": kraj,
-                    "sluzba": profil.get("sluzba") or "Supervízia",
+                    "mena": LEGISLATIVA[kraj]["mena"],
+                    "sluzba": sluzba_v,
                     "hodiny": hod_v,
                     "km": km_v,
-                    "cas_cesta_h": _cislo(profil.get("avg_cas_cesta_h"), round(nakl["hodiny_cesty"], 1)),
-                    "ubytovanie_eur": _cislo(profil.get("avg_ubytovanie_eur"), 0.0),
-                    "odmena": odm_v if odm_v > 0 else nakl["celkom"],
+                    "cas_cesta_h": _bezpecne_cislo(profil.get("avg_cas_cesta_h"), round(nakl.get("hodiny_cesty", 1.5), 1)),
+                    "ubytovanie_eur": _bezpecne_cislo(profil.get("avg_ubytovanie_eur"), 0.0),
+                    "odmena": odm_v if odm_v > 0 else cennikova_odmena,
                 }
 
-        with db_spojenie() as conn:
-            df = pd.read_sql(
-                "SELECT miesto, krajina, sluzby, hodiny, celkova_suma, km FROM dopyty WHERE LOWER(COALESCE(miesto, '')) LIKE ? ORDER BY id DESC LIMIT 5",
-                conn,
-                params=(f"%{q}%",),
-            )
+        try:
+            with db_spojenie() as conn:
+                df = pd.read_sql(
+                    "SELECT miesto, krajina, sluzby, hodiny, celkova_suma, km FROM dopyty WHERE LOWER(COALESCE(miesto, '')) LIKE ? ORDER BY id DESC LIMIT 5",
+                    conn,
+                    params=(f"%{q}%",),
+                )
             if not df.empty:
                 r0 = df.iloc[0]
                 kraj = kod_krajiny(r0.get("krajina") or kontext_lok.get("krajina") or "SR")
-                hod_v = _cislo(r0.get("hodiny"), 6.0)
-                km_v = _cislo(r0.get("km"), kontext_lok.get("km_tam", 0.0))
-                nakl = vypocitaj_naklady(kraj, r0.get("sluzby") or "Supervízia", hod_v, km_v, spatocna=False)
-                odm_v = _cislo(r0.get("celkova_suma"), nakl["celkom"])
+                sluzba_v = rozpoznana_sluzba_z_dotazu or str(r0.get("sluzby") or "Individuálna supervízia (SI)")
+                hod_v = _bezpecne_cislo(r0.get("hodiny"), 6.0)
+                km_v = _bezpecne_cislo(r0.get("km"), kontext_lok.get("km_tam", 0.0))
+                kat_cennik = _hlavna_kategoria_cennika(sluzba_v)
+                nakl = vypocitaj_naklady(kraj, kat_cennik, hod_v, km_v, spatocna=False)
+                cennikova_odmena = round(hod_v * sadzba_za_hodinu(kat_cennik, kraj), 2)
+                odm_v = _bezpecne_cislo(r0.get("celkova_suma"), cennikova_odmena)
                 return {
-                    "partner": r0.get("miesto") or partner_text,
+                    "partner": str(r0.get("miesto") or partner_text).strip(),
                     "zdroj": "Historický záznam z databázy",
                     "krajina": kraj,
-                    "sluzba": r0.get("sluzby") or "Supervízia",
+                    "mena": LEGISLATIVA[kraj]["mena"],
+                    "sluzba": sluzba_v,
                     "hodiny": hod_v,
                     "km": km_v,
-                    "cas_cesta_h": round(nakl["hodiny_cesty"], 1),
+                    "cas_cesta_h": round(_bezpecne_cislo(nakl.get("hodiny_cesty"), 1.5), 1),
                     "ubytovanie_eur": 0.0,
-                    "odmena": odm_v if odm_v > 0 else nakl["celkom"],
+                    "odmena": odm_v if odm_v > 0 else cennikova_odmena,
                 }
+        except Exception:
+            pass
 
-        if kontext_lok.get("km_tam", 0) > 0 or kontext_lok.get("ico"):
-            kraj = kontext_lok["krajina"]
-            km_v = float(kontext_lok["km_tam"])
-            nakl = vypocitaj_naklady(kraj, "Supervízia", 6.0, km_v, spatocna=False)
+        if _bezpecne_cislo(kontext_lok.get("km_tam"), 0.0) > 0 or kontext_lok.get("ico"):
+            kraj = kod_krajiny(kontext_lok.get("krajina") or "SR")
+            sluzba_v = rozpoznana_sluzba_z_dotazu or "Individuálna supervízia (SI)"
+            km_v = float(kontext_lok.get("km_tam") or 0.0)
+            kat_cennik = _hlavna_kategoria_cennika(sluzba_v)
+            nakl = vypocitaj_naklady(kraj, kat_cennik, 6.0, km_v, spatocna=False)
+            cennikova_odmena = round(6.0 * sadzba_za_hodinu(kat_cennik, kraj), 2)
             return {
-                "partner": kontext_lok.get("lokalita") or partner_text,
+                "partner": str(kontext_lok.get("lokalita") or partner_text).strip(),
                 "zdroj": "Centrálny register lokalít / partnerov (pravidla.py)",
                 "krajina": kraj,
-                "sluzba": "Supervízia",
+                "mena": LEGISLATIVA[kraj]["mena"],
+                "sluzba": sluzba_v,
                 "hodiny": 6.0,
                 "km": km_v,
-                "cas_cesta_h": round(nakl["hodiny_cesty"], 1),
+                "cas_cesta_h": round(_bezpecne_cislo(nakl.get("hodiny_cesty"), 1.5), 1),
                 "ubytovanie_eur": 0.0,
-                "odmena": nakl["celkom"],
+                "odmena": cennikova_odmena,
             }
 
         return None
@@ -407,15 +528,16 @@ class EtienNeurosytemConductor:
         dalsie_miesta: list[str] = [str(nove_miesto or "").strip()] if str(nove_miesto or "").strip() else []
         dt_target = ako_datum(datum_str) or datetime.now().date()
 
-        with db_spojenie() as conn:
-            w_start = (dt_target - timedelta(days=dt_target.weekday())).strftime("%Y-%m-%d")
-            w_end = (dt_target + timedelta(days=6 - dt_target.weekday())).strftime("%Y-%m-%d")
+        try:
+            with db_spojenie() as conn:
+                w_start = (dt_target - timedelta(days=dt_target.weekday())).strftime("%Y-%m-%d")
+                w_end = (dt_target + timedelta(days=6 - dt_target.weekday())).strftime("%Y-%m-%d")
 
-            df = pd.read_sql(
-                "SELECT datum_akcie, miesto, sluzby, hodiny FROM dopyty WHERE datum_akcie BETWEEN ? AND ?",
-                conn,
-                params=(w_start, w_end),
-            )
+                df = pd.read_sql(
+                    "SELECT datum_akcie, miesto, sluzby, hodiny FROM dopyty WHERE datum_akcie BETWEEN ? AND ? AND UPPER(COALESCE(stav, '')) NOT LIKE '%ZAMIETN%'",
+                    conn,
+                    params=(w_start, w_end),
+                )
 
             if not df.empty:
                 same_day = df[df["datum_akcie"] == dt_target.strftime("%Y-%m-%d")]
@@ -426,15 +548,17 @@ class EtienNeurosytemConductor:
                         navrhy.append(
                             f"V rovnaký deň ({dt_target}) už máte položku ({', '.join(sorted(set(miesta_den)))}) – zvážte spojenie ciest a prepojenie služieb v jednej trase."
                         )
+                n_low = (nove_miesto or "").strip().lower()
                 for _, r in df.iterrows():
                     m_hist = str(r.get("miesto") or "").strip()
                     m_low = m_hist.lower()
-                    n_low = (nove_miesto or "").strip().lower()
-                    if m_low and n_low and (m_low[:5] in n_low or n_low[:5] in m_low):
+                    if m_low and n_low and len(m_low) >= 4 and len(n_low) >= 4 and (m_low[:5] in n_low or n_low[:5] in m_low):
                         dalsie_miesta.append(m_hist)
                         navrhy.append(
                             f"V rovnakom týždni je už naplánovaný smer `{m_hist}` ({r.get('datum_akcie')}) – oplatí sa spojiť výjazdy a znížiť prejazdy/ubytovanie."
                         )
+        except Exception:
+            pass
 
         zretaz = navrhni_zretazenie_trasy(dalsie_miesta)
         if zretaz.get("da_sa_zretazit") and zretaz.get("poznamka"):
@@ -443,11 +567,13 @@ class EtienNeurosytemConductor:
         return list(dict.fromkeys(navrhy))
 
     def self_heal_and_optimize(self) -> dict:
-        """Synchronizuje schválené dopyty bez fakturačného podkladu (spúšťa sa na požiadavku)."""
+        """Synchronizuje schválené dopyty bez fakturačného podkladu a čistí prázdne stavy."""
         fixes_report: dict[str, Any] = {"invoices_fixed": 0, "status": "OPTIMAL"}
-        with db_spojenie() as conn:
-            try:
+        try:
+            init_all_tables()
+            with db_spojenie() as conn:
                 cursor = conn.cursor()
+                cursor.execute("UPDATE dopyty SET stav = 'NOVÝ' WHERE stav IS NULL OR TRIM(stav) = ''")
                 missing = pd.read_sql(
                     """
                     SELECT d.* FROM dopyty d
@@ -464,13 +590,13 @@ class EtienNeurosytemConductor:
                     mena = r.get("mena") if r.get("mena") else hlav["mena"]
                     entita = hlav["entita"]
                     odberatel = r.get("miesto") if r.get("miesto") else "Klient"
-                    suma = _cislo(r.get("celkova_suma"), 0.0)
-                    hodiny_v = _cislo(r.get("hodiny"), 6.0)
+                    suma = _bezpecne_cislo(r.get("celkova_suma"), 0.0)
+                    hodiny_v = _bezpecne_cislo(r.get("hodiny"), 6.0)
                     sluzba_t = r.get("sluzby") if r.get("sluzby") else "Supervízia"
                     datum_akcie_v = (
                         str(r.get("datum_akcie"))[:10] if r.get("datum_akcie") else datetime.now().strftime("%Y-%m-%d")
                     )
-                    km_v = _cislo(r.get("km"), 0.0)
+                    km_v = _bezpecne_cislo(r.get("km"), 0.0)
                     poznamka_v = str(r.get("poznamka") or "").strip() or "Zosynchronizované Etien AI."
 
                     popis = f"• {sluzba_t} ({datum_akcie_v}): {hodiny_v:g} hod."
@@ -510,40 +636,44 @@ class EtienNeurosytemConductor:
                     fixes_report["invoices_fixed"] += 1
 
                 conn.commit()
-            except Exception as e:
-                fixes_report["status"] = f"CHYBA: {type(e).__name__}: {e}"
+        except Exception as e:
+            fixes_report["status"] = f"CHYBA: {type(e).__name__}: {e}"
 
         return fixes_report
 
     def get_period_stats(self, start_date_str: str, end_date_str: str) -> dict:
         stats = {"hodiny": 0.0, "sluzby": 0, "eur": 0.0, "czk": 0.0, "km": 0.0, "spolu_eur": 0.0}
-        with db_spojenie() as conn:
-            df = pd.read_sql(
-                """
-                SELECT hodiny, celkova_suma, mena, km
-                FROM dopyty
-                WHERE datum_akcie BETWEEN ? AND ?
-                """,
-                conn,
-                params=(start_date_str, end_date_str),
-            )
+        try:
+            with db_spojenie() as conn:
+                df = pd.read_sql(
+                    """
+                    SELECT hodiny, celkova_suma, mena, km
+                    FROM dopyty
+                    WHERE datum_akcie BETWEEN ? AND ?
+                      AND UPPER(COALESCE(stav, '')) NOT LIKE '%ZAMIETN%'
+                    """,
+                    conn,
+                    params=(start_date_str, end_date_str),
+                )
             if not df.empty:
-                stats["hodiny"] = float(df["hodiny"].fillna(0).sum())
+                stats["hodiny"] = round(float(pd.to_numeric(df["hodiny"], errors="coerce").fillna(0.0).sum()), 1)
                 stats["sluzby"] = int(df.shape[0])
-                stats["km"] = float(df["km"].fillna(0).sum())
-                eur_df = df[df["mena"].astype(str).str.upper() == "EUR"]
-                czk_df = df[df["mena"].astype(str).str.upper().isin(["CZK", "KČ", "KC"])]
-                stats["eur"] = float(eur_df["celkova_suma"].fillna(0).sum())
-                stats["czk"] = float(czk_df["celkova_suma"].fillna(0).sum())
+                stats["km"] = round(float(pd.to_numeric(df["km"], errors="coerce").fillna(0.0).sum()), 1)
+                s_num = pd.to_numeric(df["celkova_suma"], errors="coerce").fillna(0.0)
+                m_up = df["mena"].astype(str).str.upper()
+                stats["eur"] = round(float(s_num[m_up == "EUR"].sum()), 2)
+                stats["czk"] = round(float(s_num[m_up.isin(["CZK", "KČ", "KC"])].sum()), 2)
                 stats["spolu_eur"] = round(stats["eur"] + na_eur(stats["czk"], "CZK"), 2)
+        except Exception:
+            pass
         return stats
 
     def comprehensive_psychohygiene_audit(self) -> dict:
         report: dict[str, Any] = {}
         try:
             today = datetime.now().date()
-            w_start = today.strftime("%Y-%m-%d")
-            w_end = (today + timedelta(days=7)).strftime("%Y-%m-%d")
+            w_start = (today - timedelta(days=today.weekday())).strftime("%Y-%m-%d")
+            w_end = (today + timedelta(days=6 - today.weekday())).strftime("%Y-%m-%d")
             w_stats = self.get_period_stats(w_start, w_end)
             report["weekly"] = {
                 **w_stats,
@@ -590,17 +720,18 @@ class EtienNeurosytemConductor:
 
     def scan_anomalies(self) -> list:
         anomalies = []
-        with db_spojenie() as conn:
-            missing = pd.read_sql(
-                """
-                SELECT d.id, d.miesto, d.datum_akcie, d.celkova_suma, d.mena
-                FROM dopyty d
-                LEFT JOIN vnutorne_faktury f ON d.id = f.dopyt_id
-                WHERE (UPPER(COALESCE(d.stav, '')) LIKE '%SCHVÁLENÉ%' OR UPPER(COALESCE(d.stav, '')) LIKE '%SCHVALENE%')
-                  AND f.id IS NULL
-                """,
-                conn,
-            )
+        try:
+            with db_spojenie() as conn:
+                missing = pd.read_sql(
+                    """
+                    SELECT d.id, d.miesto, d.datum_akcie, d.celkova_suma, d.mena
+                    FROM dopyty d
+                    LEFT JOIN vnutorne_faktury f ON d.id = f.dopyt_id
+                    WHERE (UPPER(COALESCE(d.stav, '')) LIKE '%SCHVÁLENÉ%' OR UPPER(COALESCE(d.stav, '')) LIKE '%SCHVALENE%')
+                      AND f.id IS NULL
+                    """,
+                    conn,
+                )
             for _, r in missing.iterrows():
                 anomalies.append(
                     {
@@ -608,33 +739,58 @@ class EtienNeurosytemConductor:
                         "popis": f"Výjazd #{r.get('id')} ({r.get('miesto') or 'Klient'}) zo dňa {r.get('datum_akcie')} je schválený, ale chýba fakturačný podklad!",
                     }
                 )
+        except Exception:
+            pass
         return anomalies
 
     def predict_needs(self) -> list:
-        predictions = []
-        with db_spojenie() as conn:
-            df_hist = pd.read_sql(
-                """
-                SELECT miesto, MAX(datum_akcie) as pos, AVG(hodiny) as h, AVG(celkova_suma) as s, mena
-                FROM dopyty WHERE miesto IS NOT NULL AND miesto != '' GROUP BY miesto
-                """,
-                conn,
-            )
+        predictions: list[dict[str, Any]] = []
+        seen_partners: set[str] = set()
+        try:
+            with db_spojenie() as conn:
+                df_hist = pd.read_sql(
+                    """
+                    SELECT miesto, MAX(datum_akcie) as pos, AVG(hodiny) as h, AVG(celkova_suma) as s, mena
+                    FROM dopyty WHERE miesto IS NOT NULL AND miesto != '' GROUP BY miesto
+                    """,
+                    conn,
+                )
             today = datetime.now().date()
             for _, row in df_hist.iterrows():
                 d_pos = ako_datum(row.get("pos"))
                 if d_pos is not None:
                     d_diff = (today - d_pos).days
                     if d_diff >= 25:
+                        partner_n = str(row.get("miesto") or "").strip()
+                        seen_partners.add(partner_n.lower())
                         predictions.append(
                             {
-                                "partner": row.get("miesto"),
+                                "partner": partner_n,
                                 "dni": d_diff,
-                                "hodiny": round(_cislo(row.get("h"), 6.0), 1),
-                                "vynos": round(_cislo(row.get("s"), 300.0), 2),
+                                "hodiny": round(_bezpecne_cislo(row.get("h"), 6.0), 1),
+                                "vynos": round(_bezpecne_cislo(row.get("s"), 300.0), 2),
                                 "mena": row.get("mena") or "EUR",
                             }
                         )
+        except Exception:
+            pass
+
+        for nazov, profil in self.partner_memory.items():
+            if not isinstance(profil, dict):
+                continue
+            p_clean = str(nazov or "").strip()
+            if p_clean and p_clean.lower() not in seen_partners:
+                kraj = kod_krajiny(profil.get("krajina") or p_clean)
+                predictions.append(
+                    {
+                        "partner": p_clean,
+                        "pocet": int(_bezpecne_cislo(profil.get("pocet"), 1)),
+                        "krajina": kraj,
+                        "hodiny": round(_bezpecne_cislo(profil.get("avg_hodiny"), 6.0), 1),
+                        "vynos": round(_bezpecne_cislo(profil.get("avg_odmena"), 330.0), 2),
+                        "mena": LEGISLATIVA[kraj]["mena"],
+                    }
+                )
         return predictions
 
     def _volaj_validator_audit(
@@ -700,8 +856,8 @@ class EtienNeurosytemConductor:
         hodiny_cesta: float,
         km: float,
         ubytovanie_eur: float = 0.0,
-        min_hod_vynos: float = 50.0,
-        sadzba_cesta_eur: float = 25.0,
+        min_hod_vynos: float = MIN_HODINOVY_VYNOS_EUR,
+        sadzba_cesta_eur: float = SADZBA_CAS_CESTY_EUR,
         krajina: str = "SR",
         vynimka_potvrdena: bool = False,
         partner_nazov: str = "",
@@ -709,7 +865,7 @@ class EtienNeurosytemConductor:
     ) -> dict:
         """
         Vyhodnotí režim dňa, pravidlá z pravidla.py, ocenenie času na ceste,
-        priame náklady (km + ubytovanie), semafor cez validator.py a výnimky.
+        priame náklady (km + ubytovanie), kombinácie služieb (+), buffer, semafor a výnimky.
         """
         dt_val = ako_datum(datum_str) or datetime.now().date()
         den_tyzdna = dt_val.weekday()
@@ -721,40 +877,55 @@ class EtienNeurosytemConductor:
         je_hlavny_den = den_tyzdna in self.HLAVNE_DNI
         je_vikend = den_tyzdna in self.VIKEND_DNI
 
-        km_val = max(0.0, _cislo(km, 0.0))
-        hod_sl = max(0.0, _cislo(hodiny_sluzba, 0.0))
-        hod_cs = max(0.0, _cislo(hodiny_cesta, 0.0))
+        km_val = max(0.0, _bezpecne_cislo(km, 0.0))
+        hod_sl = max(0.0, _bezpecne_cislo(hodiny_sluzba, 0.0))
+        hod_cs = max(0.0, _bezpecne_cislo(hodiny_cesta, 0.0))
+
+        sluzby_zoznam = _rozloz_kombinaciu_sluzieb(sluzba_typ)
+        je_kombinacia = len(sluzby_zoznam) > 1
+        kategorie_cennika = [_hlavna_kategoria_cennika(s) for s in sluzby_zoznam]
+        hlavna_sluzba = max(
+            kategorie_cennika,
+            key=lambda kat: sadzba_za_hodinu(kat, kraj_kod),
+        )
 
         vstup_mena = mena_vstupu or mena_vystupu
-        suma_v_mene = z_eur(na_eur(max(0.0, _cislo(suma_eur, 0.0)), vstup_mena), mena_vystupu)
-        ubyt_v_mene = z_eur(na_eur(max(0.0, _cislo(ubytovanie_eur, 0.0)), vstup_mena), mena_vystupu)
+        suma_v_mene = z_eur(na_eur(max(0.0, _bezpecne_cislo(suma_eur, 0.0)), vstup_mena), mena_vystupu)
+        ubyt_v_mene = z_eur(na_eur(max(0.0, _bezpecne_cislo(ubytovanie_eur, 0.0)), vstup_mena), mena_vystupu)
 
         naklady_pravidla = vypocitaj_naklady(
             krajina=kraj_kod,
-            sluzba=sluzba_typ or "Supervízia",
+            sluzba=hlavna_sluzba,
             hodiny_sluzby=hod_sl,
             km_tam=km_val,
             spatocna=False,
         )
-        nahrada_km = _cislo(info_kraj.get("nahrada_za_km"), 0.313)
+        nahrada_km = _bezpecne_cislo(info_kraj.get("nahrada_za_km"), 0.313)
         sadzba_cesta_eur_norm = na_eur(
-            _cislo(sadzba_cesta_eur, _cislo(info_kraj.get("sadzba_cesta_hod"), 25.0)),
+            _bezpecne_cislo(sadzba_cesta_eur, _bezpecne_cislo(info_kraj.get("sadzba_cesta_hod"), SADZBA_CAS_CESTY_EUR)),
             "EUR",
         )
         sadzba_cesta_v_mene = z_eur(sadzba_cesta_eur_norm, mena_vystupu)
 
         min_vynos_v_mene = z_eur(
-            na_eur(_cislo(min_hod_vynos, 50.0), "EUR"),
+            na_eur(_bezpecne_cislo(min_hod_vynos, MIN_HODINOVY_VYNOS_EUR), "EUR"),
             mena_vystupu,
         )
 
         naklady_km = round(km_val * nahrada_km, 2)
         hodnota_casu_cesta = round(hod_cs * sadzba_cesta_v_mene, 2)
         priame_naklady_spolu = round(naklady_km + ubyt_v_mene, 2)
-        spolu_hodiny = max(hod_sl + hod_cs, 0.5)
         cisty_vynos = round(suma_v_mene - priame_naklady_spolu, 2)
-        realny_hod_vynos = round(cisty_vynos / spolu_hodiny, 2)
-        odporucany_doplatok = round(max(0.0, (min_vynos_v_mene * spolu_hodiny) - cisty_vynos), 2)
+        celkove_hodiny = hod_sl + hod_cs
+        realny_hod_vynos = round((cisty_vynos - hodnota_casu_cesta) / celkove_hodiny, 2) if celkove_hodiny > 0 else 0.0
+        odporucany_doplatok = _vypocitaj_odporucany_doplatok(
+            suma_v_mene=suma_v_mene,
+            priame_naklady_v_mene=priame_naklady_spolu,
+            hodiny_sluzba=hod_sl,
+            hodiny_cesta=hod_cs,
+            min_hod_vynos=min_vynos_v_mene,
+            sadzba_cesta_v_mene=sadzba_cesta_v_mene,
+        )
 
         val_audit = self._volaj_validator_audit(
             surovy_text=f"{partner_nazov} {sluzba_typ}".strip(),
@@ -806,10 +977,10 @@ class EtienNeurosytemConductor:
                 msg_min = f"Rozsah {hod_sl:.1f} h je pod denným minimom 4 hodiny pre UT–ŠT (ideál 5–8 h)."
                 if msg_min not in vynimky:
                     vynimky.append(msg_min)
-            if suma_v_mene > 0 and realny_hod_vynos < min_vynos_v_mene:
+            if suma_v_mene > 0 and celkove_hodiny > 0 and realny_hod_vynos < min_vynos_v_mene:
                 msg_vyn = (
-                    f"Čistý hodinový výnos (po km a ubytovaní, vrátane cesty) je {realny_hod_vynos:.2f} {info_kraj['symbol']}/h "
-                    f"(pod cieľom {min_vynos_v_mene:.0f} {info_kraj['symbol']}/h)."
+                    f"Reálny hodinový výnos ({peniaze(realny_hod_vynos, mena_vystupu)}/h) je pod cieľovou hranicou "
+                    f"{peniaze(min_vynos_v_mene, mena_vystupu)}/h – odporúčaná úprava/doplatok: +{peniaze(odporucany_doplatok, mena_vystupu)}."
                 )
                 if msg_vyn not in vynimky:
                     vynimky.append(msg_vyn)
@@ -824,6 +995,32 @@ class EtienNeurosytemConductor:
                 vynimka_potvrdena=bool(vynimka_potvrdena),
                 komplet_spracovane=not chybajuce and not vyzaduje_schvalenie,
             )
+
+        je_kriza_stav = bool(je_krizovy_text(f"{partner_nazov} {sluzba_typ}"))
+        ma_partnera = bool(str(partner_nazov or "").strip())
+        if not ma_partnera and not je_kriza_stav:
+            semafor = {
+                **semafor,
+                "zona": ZONA_ORANZOVA,
+                "odznak": ZONA_ODZNAK.get(ZONA_ORANZOVA, "🟠"),
+            }
+        elif semafor.get("zona") == ZONA_CERVENA and not vynimky and not je_kriza_stav:
+            semafor = {
+                **semafor,
+                "zona": ZONA_ZLTA,
+                "odznak": ZONA_ODZNAK.get(ZONA_ZLTA, "🟡"),
+            }
+
+        celkove_okno_h = round(hod_sl + hod_cs, 1)
+        buffer_min = (
+            45
+            if (
+                celkove_okno_h >= 6.0
+                or je_kombinacia
+                or any(k in str(sluzba_typ).lower() for k in ("ki", "kríz", "kriz", "interv"))
+            )
+            else 30
+        )
 
         return {
             "je_home_office": je_home_office,
@@ -840,6 +1037,10 @@ class EtienNeurosytemConductor:
             "realny_hod_vynos": realny_hod_vynos,
             "odporucany_doplatok": odporucany_doplatok,
             "orientacna_odmena_pravidla": naklady_pravidla.get("cena_sluzby", 0.0),
+            "je_kombinacia": je_kombinacia,
+            "sluzby_zoznam": sluzby_zoznam,
+            "buffer_min": buffer_min,
+            "celkove_okno_h": celkove_okno_h,
             "semafor": semafor,
             "vynimky": vynimky,
             "vyzaduje_schvalenie": vyzaduje_schvalenie,
@@ -847,23 +1048,26 @@ class EtienNeurosytemConductor:
         }
 
     def _je_sprava_uz_v_dopytoch(self, msg_id: str, obsah: str) -> bool:
-        with db_spojenie() as conn:
-            cursor = conn.cursor()
-            if msg_id:
-                row = cursor.execute(
-                    "SELECT 1 FROM dopyty WHERE poznamka LIKE ? LIMIT 1",
-                    (f"%ID: {msg_id}%",),
-                ).fetchone()
-                if row:
-                    return True
-            if obsah:
-                row = cursor.execute(
-                    "SELECT 1 FROM dopyty WHERE sluzby = ? ORDER BY id DESC LIMIT 1",
-                    (obsah,),
-                ).fetchone()
-                if row:
-                    return True
-            return False
+        try:
+            with db_spojenie() as conn:
+                cursor = conn.cursor()
+                if msg_id:
+                    row = cursor.execute(
+                        "SELECT 1 FROM dopyty WHERE poznamka LIKE ? LIMIT 1",
+                        (f"%ID: {msg_id}%",),
+                    ).fetchone()
+                    if row:
+                        return True
+                if obsah:
+                    row = cursor.execute(
+                        "SELECT 1 FROM dopyty WHERE sluzby = ? ORDER BY id DESC LIMIT 1",
+                        (obsah,),
+                    ).fetchone()
+                    if row:
+                        return True
+        except Exception:
+            pass
+        return False
 
     def uloz_nove_spravy_do_dopytov(
         self,
@@ -970,14 +1174,15 @@ class EtienNeurosytemConductor:
         odosielatel = str(sprava.get("odosielatel") or "Klient / Inštitúcia")[:120]
         text_spravy = str(sprava.get("text") or "")
         kontext = rozpoznej_kontext_lokality(f"{odosielatel} | {text_spravy}")
-        krajina = kontext["krajina"]
-        mena = kontext["mena"]
-        km_tam = float(kontext["km_tam"] or 0.0)
-        hod_val = max(0.0, _cislo(hodiny, 6.0))
-        nakl = vypocitaj_naklady(krajina, sluzby, hod_val, km_tam, spatocna=False)
+        krajina = kod_krajiny(kontext.get("krajina") or "SR")
+        mena = LEGISLATIVA[krajina]["mena"]
+        km_tam = float(kontext.get("km_tam") or 0.0)
+        hod_val = max(0.0, _bezpecne_cislo(hodiny, 6.0))
+        kat_cennik = _hlavna_kategoria_cennika(sluzby)
+        nakl = vypocitaj_naklady(krajina, kat_cennik, hod_val, km_tam, spatocna=False)
         celkova_suma = (
-            nakl["celkom"]
-            if nakl["celkom"] > 0
+            _bezpecne_cislo(nakl.get("celkom"), 0.0)
+            if _bezpecne_cislo(nakl.get("celkom"), 0.0) > 0
             else round(hod_val * HODINOVE_SADZBY[krajina]["Supervízia"], 2)
         )
 
@@ -998,30 +1203,36 @@ class EtienNeurosytemConductor:
         )
 
     def query_dopyty_db(self, filter_stav: str | None = None, limit: int = 20) -> pd.DataFrame:
-        with db_spojenie() as conn:
-            if filter_stav and filter_stav != "VŠETKY":
+        try:
+            with db_spojenie() as conn:
+                if filter_stav and filter_stav != "VŠETKY":
+                    return pd.read_sql(
+                        "SELECT id, datum_vytvorenia, sluzby, hodiny, miesto, krajina, datum_akcie, stav, mena, celkova_suma, km FROM dopyty WHERE stav = ? ORDER BY id DESC LIMIT ?",
+                        conn,
+                        params=(filter_stav, int(limit)),
+                    )
                 return pd.read_sql(
-                    "SELECT id, datum_vytvorenia, sluzby, hodiny, miesto, krajina, datum_akcie, stav, mena, celkova_suma, km FROM dopyty WHERE stav = ? ORDER BY id DESC LIMIT ?",
+                    "SELECT id, datum_vytvorenia, sluzby, hodiny, miesto, krajina, datum_akcie, stav, mena, celkova_suma, km FROM dopyty ORDER BY id DESC LIMIT ?",
                     conn,
-                    params=(filter_stav, int(limit)),
+                    params=(int(limit),),
                 )
-            return pd.read_sql(
-                "SELECT id, datum_vytvorenia, sluzby, hodiny, miesto, krajina, datum_akcie, stav, mena, celkova_suma, km FROM dopyty ORDER BY id DESC LIMIT ?",
-                conn,
-                params=(int(limit),),
-            )
+        except Exception:
+            return pd.DataFrame()
 
     def nacitaj_dopyt_podla_id(self, dopyt_id: int) -> dict[str, Any]:
         if dopyt_id is None or int(dopyt_id) <= 0:
             return {}
-        with db_spojenie() as conn:
-            df = pd.read_sql(
-                "SELECT id, datum_vytvorenia, sluzby, hodiny, miesto, krajina, datum_akcie, stav, mena, celkova_suma, km, poznamka FROM dopyty WHERE id = ? LIMIT 1",
-                conn,
-                params=(int(dopyt_id),),
-            )
-            if not df.empty:
-                return df.iloc[0].to_dict()
+        try:
+            with db_spojenie() as conn:
+                df = pd.read_sql(
+                    "SELECT id, datum_vytvorenia, sluzby, hodiny, miesto, krajina, datum_akcie, stav, mena, celkova_suma, km, poznamka FROM dopyty WHERE id = ? LIMIT 1",
+                    conn,
+                    params=(int(dopyt_id),),
+                )
+                if not df.empty:
+                    return df.iloc[0].to_dict()
+        except Exception:
+            pass
         return {}
 
     def nacitaj_prehladove_metriky(self) -> dict[str, Any]:
@@ -1029,15 +1240,18 @@ class EtienNeurosytemConductor:
         pocet_schvalene = 0
         obrat_sr = 0.0
         obrat_cr = 0.0
-        with db_spojenie() as conn:
-            df_m = pd.read_sql("SELECT stav, mena, celkova_suma FROM dopyty", conn)
+        try:
+            with db_spojenie() as conn:
+                df_m = pd.read_sql("SELECT stav, mena, celkova_suma FROM dopyty", conn)
             if not df_m.empty:
                 pocet_vsetky = int(df_m.shape[0])
                 pocet_schvalene = int(df_m["stav"].apply(je_schvaleny_stav).sum())
-                obrat_sr = float(df_m.loc[df_m["mena"].astype(str).str.upper() == "EUR", "celkova_suma"].fillna(0).sum())
-                obrat_cr = float(
-                    df_m.loc[df_m["mena"].astype(str).str.upper().isin(["CZK", "KČ", "KC"]), "celkova_suma"].fillna(0).sum()
-                )
+                s_num = pd.to_numeric(df_m["celkova_suma"], errors="coerce").fillna(0.0)
+                m_up = df_m["mena"].astype(str).str.upper()
+                obrat_sr = round(float(s_num[m_up == "EUR"].sum()), 2)
+                obrat_cr = round(float(s_num[m_up.isin(["CZK", "KČ", "KC"])].sum()), 2)
+        except Exception:
+            pass
         return {
             "pocet_vsetky": pocet_vsetky,
             "pocet_schvalene": pocet_schvalene,
@@ -1048,20 +1262,26 @@ class EtienNeurosytemConductor:
     def update_dopyt_stav_db(self, dopyt_id: int, novy_stav: str) -> bool:
         if dopyt_id is None or int(dopyt_id) <= 0:
             return False
-        with db_spojenie() as conn:
-            cursor = conn.cursor()
-            cursor.execute("UPDATE dopyty SET stav = ? WHERE id = ?", (str(novy_stav), int(dopyt_id)))
-            conn.commit()
-            return cursor.rowcount > 0
+        try:
+            with db_spojenie() as conn:
+                cursor = conn.cursor()
+                cursor.execute("UPDATE dopyty SET stav = ? WHERE id = ?", (str(novy_stav), int(dopyt_id)))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception:
+            return False
 
     def delete_dopyt_db(self, dopyt_id: int) -> bool:
         if dopyt_id is None or int(dopyt_id) <= 0:
             return False
-        with db_spojenie() as conn:
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM dopyty WHERE id = ?", (int(dopyt_id),))
-            conn.commit()
-            return cursor.rowcount > 0
+        try:
+            with db_spojenie() as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM dopyty WHERE id = ?", (int(dopyt_id),))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception:
+            return False
 
     def _build_null_id_where(self, datum_vytvorenia: str, miesto: str, datum_akcie: str) -> tuple[str, list]:
         clauses = ["id IS NULL"]
@@ -1079,36 +1299,45 @@ class EtienNeurosytemConductor:
 
     def update_dopyt_stav_null_id(self, datum_vytvorenia: str, miesto: str, datum_akcie: str, novy_stav: str) -> int:
         where_sql, params = self._build_null_id_where(datum_vytvorenia, miesto, datum_akcie)
-        with db_spojenie() as conn:
-            cursor = conn.cursor()
-            cursor.execute(f"UPDATE dopyty SET stav = ? WHERE {where_sql}", [str(novy_stav)] + params)
-            conn.commit()
-            return int(cursor.rowcount or 0)
+        try:
+            with db_spojenie() as conn:
+                cursor = conn.cursor()
+                cursor.execute(f"UPDATE dopyty SET stav = ? WHERE {where_sql}", [str(novy_stav)] + params)
+                conn.commit()
+                return int(cursor.rowcount or 0)
+        except Exception:
+            return 0
 
     def delete_dopyt_null_id(self, datum_vytvorenia: str, miesto: str, datum_akcie: str) -> int:
         where_sql, params = self._build_null_id_where(datum_vytvorenia, miesto, datum_akcie)
-        with db_spojenie() as conn:
-            cursor = conn.cursor()
-            cursor.execute(f"DELETE FROM dopyty WHERE {where_sql}", params)
-            conn.commit()
-            return int(cursor.rowcount or 0)
+        try:
+            with db_spojenie() as conn:
+                cursor = conn.cursor()
+                cursor.execute(f"DELETE FROM dopyty WHERE {where_sql}", params)
+                conn.commit()
+                return int(cursor.rowcount or 0)
+        except Exception:
+            return 0
 
     def repair_null_ids_db(self) -> int:
-        with db_spojenie() as conn:
-            cursor = conn.cursor()
-            max_id_row = cursor.execute(
-                "SELECT COALESCE(MAX(id), 0) FROM dopyty WHERE id IS NOT NULL AND id > 0"
-            ).fetchone()
-            next_id = int(max_id_row[0] or 0) + 1
-            null_rows = cursor.execute("SELECT rowid FROM dopyty WHERE id IS NULL ORDER BY rowid ASC").fetchall()
-            repaired = 0
-            for (rid,) in null_rows:
-                cursor.execute("UPDATE dopyty SET id = ? WHERE rowid = ? AND id IS NULL", (next_id, rid))
-                if cursor.rowcount > 0:
-                    next_id += 1
-                    repaired += 1
-            conn.commit()
-            return repaired
+        try:
+            with db_spojenie() as conn:
+                cursor = conn.cursor()
+                max_id_row = cursor.execute(
+                    "SELECT COALESCE(MAX(id), 0) FROM dopyty WHERE id IS NOT NULL AND id > 0"
+                ).fetchone()
+                next_id = int(max_id_row[0] or 0) + 1
+                null_rows = cursor.execute("SELECT rowid FROM dopyty WHERE id IS NULL ORDER BY rowid ASC").fetchall()
+                repaired = 0
+                for (rid,) in null_rows:
+                    cursor.execute("UPDATE dopyty SET id = ? WHERE rowid = ? AND id IS NULL", (next_id, rid))
+                    if cursor.rowcount > 0:
+                        next_id += 1
+                        repaired += 1
+                conn.commit()
+                return repaired
+        except Exception:
+            return 0
 
 
 EtienNeurosystemConductor = EtienNeurosytemConductor
