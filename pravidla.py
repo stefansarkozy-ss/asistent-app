@@ -767,11 +767,19 @@ def je_krizovy_text(text: str | None) -> bool:
         return False
     return any(bez_diakritiky(slovo) in norm for slovo in KRIZOVE_VYRAZY)
 
-
-def vyhodnot_harmonogram(datum_obj: date, hodiny: Any, sluzba: str | None) -> dict[str, Any]:
-    """Vyhodnotí pracovný deň, víkend, limity hodín a potrebu výnimky podľa PRAVIDLA_KONFIG."""
+def vyhodnot_harmonogram(
+    datum_obj: date,
+    hodiny: Any,
+    sluzba: str | None,
+    km_tam: Any = 0.0,
+    krajina: Any = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Vyhodnotí pracovný deň, víkend, limity hodín, presuny a potrebu výnimky podľa PRAVIDLA_KONFIG."""
+    _ = (krajina, kwargs)
     weekday = datum_obj.weekday()
     hod = max(0.0, _cislo(hodiny, 0.0))
+    km_val = max(0.0, _cislo(km_tam, 0.0))
     varovania: list[str] = []
     vyzaduje_vynimku = False
 
@@ -785,7 +793,9 @@ def vyhodnot_harmonogram(datum_obj: date, hodiny: Any, sluzba: str | None) -> di
     upozornit_rozsah = bool(ziskaj_pravidlo("harmonogram.upozornovat_na_rozsah_hodin", False))
     piatok_vynimka = bool(ziskaj_pravidlo("harmonogram.piatok_vyjazd_vyzaduje_vynimku", True))
     pondelok_var = bool(ziskaj_pravidlo("harmonogram.pondelok_vyjazd_upozornenie", True))
-    vikend_povolene = tuple(ziskaj_pravidlo("harmonogram.vikend_povolene_sluzby", ("superviz", "vzdel", "kurz", "kriz")) or ())
+    vikend_povolene = tuple(
+        ziskaj_pravidlo("harmonogram.vikend_povolene_sluzby", ("superviz", "vzdel", "kurz", "kriz")) or ()
+    )
 
     if weekday in vikend_dni:
         text = bez_diakritiky(sluzba)
@@ -808,11 +818,13 @@ def vyhodnot_harmonogram(datum_obj: date, hodiny: Any, sluzba: str | None) -> di
         varovania.append(f"Denný limit služby je {max_h:g} h, zadaných je {hod:g} h.")
         vyzaduje_vynimku = True
 
+    if km_val >= 500:
+        varovania.append(f"Dlhý presun ({km_val:g} km) – odporúča sa zvážiť nocľah alebo zreťazenie trasy.")
+
     return {
         "vyzaduje_vynimku": vyzaduje_vynimku,
         "varovania": varovania,
     }
-
 
 def vyhodnot_semafor(
     *,
