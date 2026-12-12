@@ -39,6 +39,14 @@ NAV_MENU_KEY = "etien_nav_menu"
 LAST_AUTO_PARTNER_SIG_KEY = "etien_last_auto_partner_sig"
 LAST_AUTO_PARTNER_INFO_KEY = "etien_last_auto_partner_info"
 
+SLUZBY_MOZNOSTI = [
+    "Supervízia",
+    "Krízová intervencia",
+    "Konzultácia v teréne",
+    "Vzdelávanie / Kurz",
+    "Iné",
+]
+
 st.set_page_config(
     page_title="Etien AI Dirigent | Autonómny Sprievodca Praxe",
     page_icon="🧠",
@@ -267,14 +275,16 @@ def _aplikuj_navrh_do_policok_karty(
     navrh: dict[str, Any],
     sluzby_moznosti: list[str],
     aktualizuj_miesto: bool = True,
+    aktualizuj_cmd_sluzbu: bool = False,
 ) -> None:
-    """Zapíše prediktívny návrh priamo do widgetov karty dopytu."""
+    """Zapíše prediktívny návrh do session_state bezpečne (pred vykreslením widgetov)."""
     sluzba_v = str(navrh.get("sluzba") or "Supervízia").strip()
     if sluzba_v not in sluzby_moznosti:
         sluzba_v = "Supervízia"
 
     st.session_state["cmd_odporucanie"] = navrh
-    st.session_state["cmd_sluzba_in"] = sluzba_v
+    if aktualizuj_cmd_sluzbu:
+        st.session_state["cmd_sluzba_in"] = sluzba_v
     st.session_state["form_sluzba"] = sluzba_v
     if aktualizuj_miesto and navrh.get("partner"):
         st.session_state["form_miesto"] = str(navrh["partner"]).strip()
@@ -285,7 +295,7 @@ def _aplikuj_navrh_do_policok_karty(
     st.session_state["form_ubyt"] = max(0.0, _cislo(navrh.get("ubytovanie_eur"), 0.0))
     st.session_state[LAST_AUTO_PARTNER_INFO_KEY] = (
         f"🧠 Prediktívna pamäť ({navrh.get('zdroj', 'história')}): "
-        f"**{navrh.get('partner')}** • {navrh.get('sluzba')} • "
+        f"<strong>{navrh.get('partner')}</strong> • {navrh.get('sluzba')} • "
         f"{_cislo(navrh.get('hodiny'), 6.0):g} h • {_cislo(navrh.get('km'), 0.0):g} km • "
         f"{peniaze(_cislo(navrh.get('odmena'), 0.0), str(navrh.get('mena') or 'EUR'))}"
     )
@@ -421,6 +431,48 @@ watchdog = _snimka["watchdog"]
 metriky = _snimka["metrics"]
 rozhodnutia_log = _snimka.get("rozhodnutia") or []
 
+
+def _on_cmd_partner_change() -> None:
+    """Callback pred vykreslením widgetov: predvyplní kartu po zadaní partnera v Etien-Command."""
+    cisty = str(st.session_state.get("cmd_dotaz_in") or "").strip()
+    sluzba_akt = str(st.session_state.get("cmd_sluzba_in") or "Supervízia")
+    if not cisty:
+        st.session_state.pop(LAST_AUTO_PARTNER_INFO_KEY, None)
+        return
+    sig = f"cmd:{cisty.lower()}|{sluzba_akt}"
+    if st.session_state.get(LAST_AUTO_PARTNER_SIG_KEY) == sig:
+        return
+    st.session_state[LAST_AUTO_PARTNER_SIG_KEY] = sig
+    navrh = _zostav_prediktivny_navrh(neuro, cisty, sluzba_akt, SLUZBY_MOZNOSTI)
+    if navrh:
+        _aplikuj_navrh_do_policok_karty(
+            navrh,
+            SLUZBY_MOZNOSTI,
+            aktualizuj_miesto=True,
+            aktualizuj_cmd_sluzbu=True,
+        )
+
+
+def _on_form_miesto_change() -> None:
+    """Callback pred vykreslením widgetov: predvyplní zvyšné polia karty pri priamej zmene miesta/partnera."""
+    cisty = str(st.session_state.get("form_miesto") or "").strip()
+    sluzba_akt = str(st.session_state.get("form_sluzba") or "Supervízia")
+    if not cisty:
+        return
+    sig = f"miesto:{cisty.lower()}|{sluzba_akt}"
+    if st.session_state.get(LAST_AUTO_PARTNER_SIG_KEY) == sig:
+        return
+    st.session_state[LAST_AUTO_PARTNER_SIG_KEY] = sig
+    navrh = _zostav_prediktivny_navrh(neuro, cisty, sluzba_akt, SLUZBY_MOZNOSTI)
+    if navrh:
+        _aplikuj_navrh_do_policok_karty(
+            navrh,
+            SLUZBY_MOZNOSTI,
+            aktualizuj_miesto=False,
+            aktualizuj_cmd_sluzbu=False,
+        )
+
+
 if neuro.last_io_error:
     st.warning(f"⚠️ Diagnostika úložiska: {neuro.last_io_error}")
 
@@ -493,8 +545,7 @@ if not MODULY_OK:
     st.error(f"Kritická chyba modulov: {IMPORT_ERROR_MSG}")
     st.stop()
 
-sluzby_moznosti = ["Supervízia", "Krízová intervencia", "Konzultácia v teréne", "Vzdelávanie / Kurz", "Iné"]
-_aplikuj_predvyplnenie_etien_command(sluzby_moznosti)
+_aplikuj_predvyplnenie_etien_command(SLUZBY_MOZNOSTI)
 
 # ==========================================
 # HLAVNÝ OBSAH PODĽA VÝBERU
@@ -723,27 +774,29 @@ if "Veliteľský mostík" in menu:
             value="",
             placeholder="napr. Charita Piešťany, Supervízia Trnava, DSS Partizánske...",
             key="cmd_dotaz_in",
+            on_change=_on_cmd_partner_change,
         )
         cmd_sluzba = ec2.selectbox(
             "Typ služby",
-            sluzby_moznosti,
+            SLUZBY_MOZNOSTI,
             key="cmd_sluzba_in",
         )
         cmd_datum = ec3.date_input("Dátum (RRRR-MM-DD)", value=datetime.now().date(), key="cmd_datum_in")
 
-        cmd_clean = str(cmd_dotaz or "").strip()
-        cmd_sig = f"cmd:{cmd_clean.lower()}|{cmd_sluzba}"
-        if cmd_clean and st.session_state.get(LAST_AUTO_PARTNER_SIG_KEY) != cmd_sig:
-            st.session_state[LAST_AUTO_PARTNER_SIG_KEY] = cmd_sig
-            navrh_auto = _zostav_prediktivny_navrh(neuro, cmd_clean, cmd_sluzba, sluzby_moznosti)
-            if navrh_auto:
-                _aplikuj_navrh_do_policok_karty(navrh_auto, sluzby_moznosti, aktualizuj_miesto=True)
-
         if st.button("🔄 Obnoviť návrh z pamäte", key="btn_spravovat_etienom"):
-            navrh_manual = _zostav_prediktivny_navrh(neuro, cmd_clean, cmd_sluzba, sluzby_moznosti)
+            c_txt = str(cmd_dotaz or st.session_state.get("form_miesto") or "").strip()
+            navrh_manual = _zostav_prediktivny_navrh(neuro, c_txt, cmd_sluzba, SLUZBY_MOZNOSTI)
             if navrh_manual:
-                st.session_state[LAST_AUTO_PARTNER_SIG_KEY] = cmd_sig
-                _aplikuj_navrh_do_policok_karty(navrh_manual, sluzby_moznosti, aktualizuj_miesto=True)
+                st.session_state[LAST_AUTO_PARTNER_SIG_KEY] = (
+                    f"manual:{c_txt.lower()}|{cmd_sluzba}|{datetime.now().timestamp()}"
+                )
+                _aplikuj_navrh_do_policok_karty(
+                    navrh_manual,
+                    SLUZBY_MOZNOSTI,
+                    aktualizuj_miesto=True,
+                    aktualizuj_cmd_sluzbu=False,
+                )
+                st.rerun()
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Všetky dopyty", metriky.get("pocet_vsetky", 0))
@@ -763,12 +816,13 @@ if "Veliteľský mostík" in menu:
         f1, f2, f3, f4 = st.columns(4)
         form_datum = f1.date_input("Dátum akcie (RRRR-MM-DD)", value=cmd_datum, key="form_datum_akcie")
         predvol_sluzba = str(odp.get("sluzba") or cmd_sluzba)
-        idx_sluzba = sluzby_moznosti.index(predvol_sluzba) if predvol_sluzba in sluzby_moznosti else 0
-        form_sluzba = f2.selectbox("Služba / úkon", sluzby_moznosti, index=idx_sluzba, key="form_sluzba")
+        idx_sluzba = SLUZBY_MOZNOSTI.index(predvol_sluzba) if predvol_sluzba in SLUZBY_MOZNOSTI else 0
+        form_sluzba = f2.selectbox("Služba / úkon", SLUZBY_MOZNOSTI, index=idx_sluzba, key="form_sluzba")
         form_miesto = f3.text_input(
             "Cieľ / partner / región",
             value=str(odp.get("partner") or cmd_dotaz),
             key="form_miesto",
+            on_change=_on_form_miesto_change,
         )
         form_odmena = f4.number_input(
             "Plánovaná odmena",
@@ -777,20 +831,6 @@ if "Veliteľský mostík" in menu:
             value=max(0.0, _cislo(odp.get("odmena"), 300.0)),
             key="form_odmena",
         )
-
-        # Predvyplnenie aj pri priamom vpísaní partnera do karty dopytu (bez prepisovania ručných úprav)
-        miesto_clean = str(form_miesto or "").strip()
-        miesto_sig = f"miesto:{miesto_clean.lower()}"
-        if (
-            miesto_clean
-            and not cmd_clean
-            and st.session_state.get(LAST_AUTO_PARTNER_SIG_KEY) != miesto_sig
-        ):
-            st.session_state[LAST_AUTO_PARTNER_SIG_KEY] = miesto_sig
-            navrh_miesto = _zostav_prediktivny_navrh(neuro, miesto_clean, form_sluzba, sluzby_moznosti)
-            if navrh_miesto:
-                _aplikuj_navrh_do_policok_karty(navrh_miesto, sluzby_moznosti, aktualizuj_miesto=False)
-                st.rerun()
 
         n1, n2, n3, n4 = st.columns(4)
         form_hodiny = n1.number_input(
