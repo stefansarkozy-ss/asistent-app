@@ -846,3 +846,43 @@ def vyhodnot_semafor(
         "odznak": ZONA_ODZNAK[zona],
         "popis": ZONA_POPIS[zona],
     }
+def vyhodnot_zonu_semafora(
+    chybajuce_udaje: list[str] | tuple[str, ...] | bool = False,
+    je_kriza: bool = False,
+    vyzaduje_vynimku: bool = False,
+    vynimka_potvrdena: bool = False,
+    komplet_spracovane: bool = False,
+    *,
+    chyba_datum: bool = False,
+    chyba_miesto: bool = False,
+    chyba_sluzba: bool = False,
+    ma_nadvaznost_alebo_navrh: bool = False,
+    je_komplet_spracovane: bool = False,
+) -> dict[str, Any]:
+    """Kompatibilný vstupný bod pre app.py aj dirigent.py na vyhodnotenie 4-zónového semafora."""
+    ma_chybajuce = (
+        bool(chybajuce_udaje)
+        if isinstance(chybajuce_udaje, (list, tuple, set, bool))
+        else bool(chyba_datum or chyba_miesto or chyba_sluzba)
+    )
+    komplet = bool(komplet_spracovane or je_komplet_spracovane) and not ma_chybajuce
+    vyzaduje_potvrdenie = bool(vyzaduje_vynimku and not vynimka_potvrdena)
+
+    vysledok = vyhodnot_semafor(
+        je_kriza=je_kriza,
+        vyzaduje_potvrdenie=vyzaduje_potvrdenie,
+        chyba_datum=ma_chybajuce or chyba_datum,
+        chyba_miesto=chyba_miesto,
+        chyba_sluzba=chyba_sluzba,
+        ma_nadvaznost_alebo_navrh=ma_nadvaznost_alebo_navrh,
+        je_komplet_spracovane=komplet,
+    )
+    zona = vysledok["zona"]
+    return {
+        "zona": zona,
+        "odznak": vysledok["odznak"],
+        "popis": vysledok["popis"],
+        "poradie": ZONA_PORADIE.get(zona, 2),
+        "mozny_posun_do_zelenej": (not ma_chybajuce) and (not vyzaduje_potvrdenie),
+        "potrebuje_super_bossa": bool(je_kriza or vyzaduje_potvrdenie),
+    }
