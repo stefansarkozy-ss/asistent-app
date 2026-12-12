@@ -221,6 +221,7 @@ def nacitaj_dirigent_snimku(_conductor: EtienNeurosytemConductor, cache_token: i
         "predictions": _conductor.predict_needs(),
         "watchdog": _conductor.bezpecny_audit_plynulosti(),
         "metrics": _conductor.nacitaj_prehladove_metriky(),
+        "rozhodnutia": _conductor.nacitaj_rozhodnutia_dirigenta(limit=30),
     }
 
 
@@ -236,6 +237,7 @@ anomalies = _snimka["anomalies"]
 predictions = _snimka["predictions"]
 watchdog = _snimka["watchdog"]
 metriky = _snimka["metrics"]
+rozhodnutia_log = _snimka.get("rozhodnutia") or []
 
 if neuro.last_io_error:
     st.warning(f"⚠️ Diagnostika úložiska: {neuro.last_io_error}")
@@ -754,6 +756,24 @@ elif "Štatistický & Psychohygienický Radar" in menu:
         with st.container(border=True):
             st.subheader(label)
             st.write(data_sec)
+
+    with st.container(border=True):
+        st.subheader("📜 Posledné rozhodnutia a výnimky dirigenta")
+        st.caption("Zdroj: `Archív/dirigent_rozhodnutia.json`")
+        pocet_zobrazit = st.selectbox(
+            "Počet zobrazených záznamov",
+            [5, 10, 15, 30],
+            index=1,
+            key="radar_log_limit",
+        )
+        vybrane_rozhodnutia = rozhodnutia_log[: int(pocet_zobrazit)]
+        if vybrane_rozhodnutia:
+            df_log = pd.DataFrame(vybrane_rozhodnutia).rename(
+                columns={"cas": "Čas", "typ": "Typ udalosti", "detail": "Detail"}
+            )
+            st.dataframe(df_log, use_container_width=True, hide_index=True)
+        else:
+            st.info("Zatiaľ nie sú zapísané žiadne rozhodnutia ani potvrdené výnimky dirigenta.")
 
 elif "Sondár" in menu:
     dopyty_modul.render()

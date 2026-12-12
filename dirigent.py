@@ -206,6 +206,47 @@ class EtienNeurosytemConductor:
         if not ok:
             self.last_io_error = f"Chyba zápisu logu dirigenta: {err}"
 
+    def nacitaj_rozhodnutia_dirigenta(self, limit: int = 15) -> list[dict[str, Any]]:
+        """Načíta posledné rozhodnutia a výnimky dirigenta z archívu (od najnovších)."""
+        max_poloziek = max(1, min(int(limit or 15), 200))
+        if not os.path.exists(CONDUCTOR_LOG_FILE):
+            return []
+        try:
+            with open(CONDUCTOR_LOG_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if not isinstance(loaded, list):
+                return []
+
+            vystup: list[dict[str, Any]] = []
+            for polozka in reversed(loaded):
+                if isinstance(polozka, dict):
+                    detail_raw = polozka.get("detail")
+                    if isinstance(detail_raw, dict):
+                        detail_text = ", ".join(f"{k}: {v}" for k, v in detail_raw.items() if v not in (None, ""))
+                    else:
+                        detail_text = str(detail_raw or "")
+                    vystup.append(
+                        {
+                            "cas": str(polozka.get("cas") or ""),
+                            "typ": str(polozka.get("typ") or "ROZHODNUTIE"),
+                            "detail": detail_text,
+                        }
+                    )
+                else:
+                    vystup.append(
+                        {
+                            "cas": "",
+                            "typ": "ZÁZNAM",
+                            "detail": str(polozka),
+                        }
+                    )
+                if len(vystup) >= max_poloziek:
+                    break
+            return vystup
+        except Exception as e:
+            self.last_io_error = f"Chyba čítania logu dirigenta: {type(e).__name__}: {e}"
+            return []
+
     def bezpecny_audit_plynulosti(self) -> dict:
         if hasattr(self.validator, "audit_systemovej_plynulosti"):
             try:
