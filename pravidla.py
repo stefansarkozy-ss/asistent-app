@@ -211,6 +211,7 @@ _PREDVOLENA_KONFIGURACIA: dict[str, Any] = {
         "samostatna_nasobok_km": 1.0,
         "min_hodinovy_vynos_eur": 50.0,
         "sadzba_cesta_hod_eur": 25.0,
+        "kombinacia_plus_rezim": "max",  # "max" (najvyššia sadzba), "first" (prvá), "avg" (priemer)
     },
     "ciele": {
         "mesacny_eur": 5000.0,
@@ -414,7 +415,7 @@ def odchod_a_koniec(
 
 
 # ---------------------------------------------------------------------------
-# Partneri, lokality, trasy a služby
+# Partneri, lokality, trasy a cenník služieb (SS, SI, KI, V, K, Iné, '+')
 # ---------------------------------------------------------------------------
 def nacitaj_csv_partnerov(chyby: list[str] | None = None) -> list[dict[str, str]]:
     """Načíta zoznam známych partnerov z partneri_sr.csv a partneri_cz.csv."""
@@ -476,7 +477,10 @@ def minuty_jazdy(km: Any) -> int:
     km_val = max(0.0, _cislo(km, 0.0))
     if km_val <= 0:
         return 0
-    rychlost = max(1.0, _cislo(ziskaj_pravidlo("ekonomika.priemerna_rychlost_kmh", PRIEMERNA_RYCHLOST_KMH), PRIEMERNA_RYCHLOST_KMH))
+    rychlost = max(
+        1.0,
+        _cislo(ziskaj_pravidlo("ekonomika.priemerna_rychlost_kmh", PRIEMERNA_RYCHLOST_KMH), PRIEMERNA_RYCHLOST_KMH),
+    )
     return int(round((km_val / rychlost) * 60.0))
 
 
@@ -608,21 +612,70 @@ def navrhni_zretazenie_trasy(miesta: list[str]) -> dict[str, Any]:
 
 
 def kategoria_sluzby(nazov: str | None) -> str:
-    text = bez_diakritiky(nazov)
-    if any(k in text for k in ("kriz", "debrief", "intervenci")):
+    """Namapuje názov služby alebo skratku (SS, SI, KI, V, K, Iné) na kategóriu v HODINOVE_SADZBY."""
+    prv = str(nazov or "").split("+")[0].strip()
+    text = bez_diakritiky(prv)
+    if not text:
+        return "Supervízia"
+
+    tokeny = set(re.findall(r"[a-z0-9]+", text))
+
+    if "ki" in tokeny or any(k in text for k in ("kriz", "debrief", "intervenci")):
         return "Krízová intervencia"
-    if any(k in text for k in ("vzdel", "kurz")):
+    if "v" in tokeny or any(k in text for k in ("vzdel", "kurz", "skol", "semin", "workshop")):
         return "Vzdelávanie / Kurz"
-    if any(k in text for k in ("konzult", "metod")):
+    if "k" in tokeny or any(k in text for k in ("konzult", "metod", "kouc", "porad")):
         return "Konzultácia v teréne"
-    if text == "ine" or text.startswith("ine"):
+    if "ine" in tokeny or text.startswith("ine"):
         return "Iné"
+    if "ss" in tokeny or "si" in tokeny or any(k in text for k in ("superviz", "metasuperviz")):
+        return "Supervízia"
     return "Supervízia"
 
 
-def sadzba_za_hodinu(sluzba: str | None, krajina: Any) -> float:
+def rozloz_kombinaciu_sluzieb(sluzba: str | None, krajina: Any = "SR") -> dict[str, Any]:
+    """
+    Rozloží jednu službu alebo kombináciu cez '+' (napr. 'SI + KI') na zoznam položiek
+    a vráti sadzby vrátane najvyššej sadzby z kombinácie.
+    """
     kod = kod_krajiny(krajina)
-    return float(HODINOVE_SADZBY[kod][kategoria_sluzby(sluzba)])
+    cennik = HODINOVE_SADZBY.get(kod, HODINOVE_SADZBY["SR"])
+    raw = str(sluzba or "").strip()
+    casti = [c.strip() for c in raw.split("+") if c.strip()] if "+" in raw else ([raw] if raw else ["Supervízia"])
+
+    polozky: list[dict[str, Any]] = []
+    for c in casti:
+        kat = kategoria_sluzby(c)
+        sadzba = float(cennik.get(kat, cennik.get("Supervízia", 55.0)))
+        polozky.append({"vstup": c, "kategoria": kat, "sadzba": sadzba})
+
+    sadzby = [p["sadzba"] for p in polozky] if polozky else [float(cennik["Supervízia"])]
+    rezim = str(ziskaj_pravidlo("ekonomika.kombinacia_plus_rezim", "max") or "max").lower()
+
+    if len(sadzby) == 1:
+        efektivna = sadzby[0]
+    elif rezim == "first":
+        efektivna = sadzby[0]
+    elif rezim == "avg":
+        efektivna = round(sum(sadzby) / len(sadzby), 2)
+    else:
+        efektivna = max(sadzby)
+
+    return {
+        "krajina": kod,
+        "mena": LEGISLATIVA[kod]["mena"],
+        "polozky": polozky,
+        "sadzba_max": max(sadzby),
+        "sadzba_prva": sadzby[0],
+        "sadzba_priemer": round(sum(sadzby) / len(sadzby), 2),
+        "efektivna_sadzba": float(efektivna),
+    }
+
+
+def sadzba_za_hodinu(sluzba: str | None, krajina: Any) -> float:
+    """Vráti hodinovú sadzbu podľa cenníka SR/ČR (pri '+' kombinácii zohľadní pravidlo kombinácie)."""
+    rozklad = rozloz_kombinaciu_sluzieb(sluzba, krajina)
+    return float(rozklad["efektivna_sadzba"])
 
 
 def stravne_za_cas(krajina: Any, hodiny_mimo: Any) -> float:
@@ -635,6 +688,79 @@ def stravne_za_cas(krajina: Any, hodiny_mimo: Any) -> float:
     return 0.0
 
 
+def vypocitaj_naklady(
+    krajina: Any,
+    sluzba: str | None,
+    hodiny_sluzby: Any,
+    km_tam: Any,
+    spatocna: bool = False,
+    zretazene_km: Any = None,
+    hodiny_mimo: Any = None,
+    spotreba_l_100km: Any = None,
+    palivo: str | None = None,
+    ubytovanie: Any = 0.0,
+) -> dict[str, Any]:
+    """Komplexný prepočet odmeny, kilometrov, náhrady za km, PHM, stravného a času na ceste."""
+    kod = kod_krajiny(krajina)
+    info = LEGISLATIVA[kod]
+    hod_s = max(0.0, _cislo(hodiny_sluzby, 0.0))
+    km_base = max(0.0, _cislo(km_tam, 0.0))
+    ubyt = max(0.0, _cislo(ubytovanie, 0.0))
+
+    if zretazene_km is not None and _cislo(zretazene_km, -1.0) >= 0:
+        nasobok = _cislo(ziskaj_pravidlo("ekonomika.zretazenie_nasobok_km", 1.0), 1.0)
+        uctovane_km = round(_cislo(zretazene_km, 0.0) * nasobok, 1)
+    elif spatocna:
+        nasobok = _cislo(ziskaj_pravidlo("ekonomika.spatocna_nasobok_km", 2.0), 2.0)
+        uctovane_km = round(km_base * nasobok, 1)
+    else:
+        nasobok = _cislo(ziskaj_pravidlo("ekonomika.samostatna_nasobok_km", 1.0), 1.0)
+        uctovane_km = round(km_base * nasobok, 1)
+
+    hod_cesty = round(minuty_jazdy(uctovane_km) / 60.0, 2)
+    mimo_hod = max(hod_s + hod_cesty, _cislo(hodiny_mimo, 0.0)) if hodiny_mimo is not None else round(hod_s + hod_cesty, 2)
+
+    sadzba_h = sadzba_za_hodinu(sluzba, kod)
+    odmena_orientacna = round(hod_s * sadzba_h, 2)
+
+    nahrada_km_sadzba = _cislo(info.get("nahrada_za_km"), 0.0)
+    nahrada_za_km = round(uctovane_km * nahrada_km_sadzba, 2)
+
+    spotreba = max(
+        0.0,
+        _cislo(
+            spotreba_l_100km if spotreba_l_100km is not None else ziskaj_pravidlo("ekonomika.predvolena_spotreba", PREDVOLENA_SPOTREBA),
+            PREDVOLENA_SPOTREBA,
+        ),
+    )
+    typ_paliva = str(palivo or ziskaj_pravidlo("ekonomika.predvolene_palivo", PREDVOLENE_PALIVO) or "benzin").strip().lower()
+    cena_phm = _cislo(info.get("phm_nafta" if "naft" in typ_paliva or "dies" in typ_paliva else "phm_benzin"), 0.0)
+    naklad_phm = round((uctovane_km / 100.0) * spotreba * cena_phm, 2)
+
+    stravne = stravne_za_cas(kod, mimo_hod)
+    priame_naklady = round(nahrada_za_km + naklad_phm + stravne + ubyt, 2)
+
+    return {
+        "krajina": kod,
+        "mena": info["mena"],
+        "symbol": info["symbol"],
+        "kategoria_sluzby": kategoria_sluzby(sluzba),
+        "hodinova_sadzba": sadzba_h,
+        "odmena_orientacna": odmena_orientacna,
+        "uctovane_km": uctovane_km,
+        "hodiny_cesty": hod_cesty,
+        "hodiny_mimo": mimo_hod,
+        "nahrada_za_km": nahrada_za_km,
+        "naklad_phm": naklad_phm,
+        "stravne": stravne,
+        "ubytovanie": ubyt,
+        "priame_naklady": priame_naklady,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Harmonogram, detekcia krízy a 4-zónový semafor
+# ---------------------------------------------------------------------------
 def je_krizovy_text(text: str | None) -> bool:
     norm = bez_diakritiky(text)
     if not norm:
@@ -642,271 +768,81 @@ def je_krizovy_text(text: str | None) -> bool:
     return any(bez_diakritiky(slovo) in norm for slovo in KRIZOVE_VYRAZY)
 
 
-# ---------------------------------------------------------------------------
-# Harmonogram, 4-zónový semafor, ekonomika a iDoklady
-# ---------------------------------------------------------------------------
-def vyhodnot_harmonogram(
-    datum_obj: date,
-    hodiny: Any,
-    sluzba: str | None,
-    km_tam: Any = 0.0,
-) -> dict[str, Any]:
-    """
-    Vyhodnotí pravidlá harmonogramu podľa variabilnej konfigurácie.
-    Výnimku vyžaduje iba reálne porušenie režimu (piatok terén, víkend mimo supervízie/vzdelávania, >10 h).
-    """
-    den = ako_datum(datum_obj) or date.today()
-    weekday = den.weekday()
+def vyhodnot_harmonogram(datum_obj: date, hodiny: Any, sluzba: str | None) -> dict[str, Any]:
+    """Vyhodnotí pracovný deň, víkend, limity hodín a potrebu výnimky podľa PRAVIDLA_KONFIG."""
+    weekday = datum_obj.weekday()
     hod = max(0.0, _cislo(hodiny, 0.0))
-    km_val = max(0.0, _cislo(km_tam, 0.0))
     varovania: list[str] = []
     vyzaduje_vynimku = False
 
-    harm_cfg = ziskaj_pravidlo("harmonogram", {}) or {}
-    ho_dni = set(harm_cfg.get("home_office_dni") or [0, 4])
-    hlavne_dni = set(harm_cfg.get("hlavne_dni") or [1, 2, 3])
-    vikend_dni = set(harm_cfg.get("vikend_dni") or [5, 6])
-    min_h = max(0.0, _cislo(harm_cfg.get("min_hodin_hlavny_den"), 4.0))
-    ideal_od = max(0.0, _cislo(harm_cfg.get("ideal_hodin_od"), 5.0))
-    ideal_do = max(ideal_od, _cislo(harm_cfg.get("ideal_hodin_do"), 8.0))
-    max_h = max(0.5, _cislo(harm_cfg.get("max_hodin_den"), MAX_DENNY_LIMIT_HODIN))
-    upozornovat_rozsah = bool(harm_cfg.get("upozornovat_na_rozsah_hodin", False))
-    piatok_vyzaduje = bool(harm_cfg.get("piatok_vyjazd_vyzaduje_vynimku", True))
-    pondelok_upozornenie = bool(harm_cfg.get("pondelok_vyjazd_upozornenie", True))
-    vikend_povolene = tuple(
-        bez_diakritiky(x)
-        for x in (harm_cfg.get("vikend_povolene_sluzby") or ("superviz", "vzdel", "kurz", "kriz"))
-    )
+    ho_dni = list(ziskaj_pravidlo("harmonogram.home_office_dni", [0, 4]) or [0, 4])
+    hlavne_dni = list(ziskaj_pravidlo("harmonogram.hlavne_dni", [1, 2, 3]) or [1, 2, 3])
+    vikend_dni = list(ziskaj_pravidlo("harmonogram.vikend_dni", [5, 6]) or [5, 6])
+    min_h = _cislo(ziskaj_pravidlo("harmonogram.min_hodin_hlavny_den", 4.0), 4.0)
+    ideal_od = _cislo(ziskaj_pravidlo("harmonogram.ideal_hodin_od", 5.0), 5.0)
+    ideal_do = _cislo(ziskaj_pravidlo("harmonogram.ideal_hodin_do", 8.0), 8.0)
+    max_h = _cislo(ziskaj_pravidlo("harmonogram.max_hodin_den", MAX_DENNY_LIMIT_HODIN), MAX_DENNY_LIMIT_HODIN)
+    upozornit_rozsah = bool(ziskaj_pravidlo("harmonogram.upozornovat_na_rozsah_hodin", False))
+    piatok_vynimka = bool(ziskaj_pravidlo("harmonogram.piatok_vyjazd_vyzaduje_vynimku", True))
+    pondelok_var = bool(ziskaj_pravidlo("harmonogram.pondelok_vyjazd_upozornenie", True))
+    vikend_povolene = tuple(ziskaj_pravidlo("harmonogram.vikend_povolene_sluzby", ("superviz", "vzdel", "kurz", "kriz")) or ())
 
-    if weekday == 4 and weekday in ho_dni and km_val > 0.0:
-        varovania.append("Piatok je štandardne vyhradený pre Home Office – výjazd v teréne vyžaduje výnimku.")
-        if piatok_vyzaduje:
-            vyzaduje_vynimku = True
-    elif weekday == 0 and weekday in ho_dni and km_val > 0.0:
-        if pondelok_upozornenie:
-            varovania.append("Pondelok je štandardne v režime Home Office – terénny presun je odchýlka od bežného režimu.")
-    elif weekday in vikend_dni:
+    if weekday in vikend_dni:
         text = bez_diakritiky(sluzba)
-        povolene = any(k in text for k in vikend_povolene if k)
+        povolene = any(bez_diakritiky(str(k)) in text for k in vikend_povolene)
         if not povolene:
-            varovania.append("Víkend je určený pre supervíziu a vzdelávanie – iný typ aktivity vyžaduje výnimku.")
+            varovania.append("Víkend je otvorený len pre vzdelávanie, supervíziu alebo krízu.")
             vyzaduje_vynimku = True
+    elif weekday == 4 and 4 in ho_dni and piatok_vynimka:
+        varovania.append("Piatok je vyhradený na prácu z domu. Výjazd vyžaduje výnimku.")
+        vyzaduje_vynimku = True
+    elif weekday == 0 and 0 in ho_dni and pondelok_var:
+        varovania.append("Pondelok je obmedzený deň (prevažne práca z domu).")
+
+    if weekday in hlavne_dni and 0 < hod < min_h:
+        varovania.append(f"Plánovaných je len {hod:g} h, obvyklé minimum pre hlavný deň je {min_h:g} h.")
+    elif upozornit_rozsah and hod > 0 and not (ideal_od <= hod <= ideal_do):
+        varovania.append(f"Hodiny ({hod:g} h) sú mimo ideálneho rozsahu {ideal_od:g}–{ideal_do:g} h.")
 
     if hod > max_h:
         varovania.append(f"Denný limit služby je {max_h:g} h, zadaných je {hod:g} h.")
         vyzaduje_vynimku = True
-    elif upozornovat_rozsah and weekday in hlavne_dni and hod > 0.0:
-        if hod < min_h:
-            varovania.append(f"Rozsah {hod:g} h je pod denným minimom {min_h:g} h pre UT–ŠT (ideál {ideal_od:g}–{ideal_do:g} h).")
-        elif not (ideal_od <= hod <= ideal_do):
-            varovania.append(f"Rozsah {hod:g} h je mimo ideálneho pásma {ideal_od:g}–{ideal_do:g} h.")
 
-    return {"vyzaduje_vynimku": vyzaduje_vynimku, "varovania": varovania}
+    return {
+        "vyzaduje_vynimku": vyzaduje_vynimku,
+        "varovania": varovania,
+    }
 
 
-def vyhodnot_zonu_semafora(
-    chybajuce_udaje: list[str] | None = None,
+def vyhodnot_semafor(
+    *,
     je_kriza: bool = False,
-    vyzaduje_vynimku: bool = False,
-    vynimka_potvrdena: bool = False,
-    komplet_spracovane: bool = False,
-) -> dict[str, Any]:
-    """
-    Jednotný vyhodnocovač 4 zón semafora pre validator.py a všetky moduly:
-- ČERVENÁ: reálna kríza alebo nepotvrdené porušenie kľúčového pravidla
-- ORANŽOVÁ: chýba niektorý údaj (po doplnení automaticky prejde do ŽLTEJ)
-- ŽLTÁ: všetky povinné údaje sú zadané, prebieha doladenie / návrh
-- ZELENÁ: komplet spracované a potvrdené (uložené / Google Kalendár / iDoklady)
-    """
-    chyba = [str(x).strip() for x in (chybajuce_udaje or []) if str(x or "").strip()]
-    kriza_alebo_vynimka = bool(je_kriza or (vyzaduje_vynimku and not vynimka_potvrdena))
-    kriza_ma_prednost = bool(ziskaj_pravidlo("semafor.kriza_pred_chybajucimi_udajmi", True))
+    vyzaduje_potvrdenie: bool = False,
+    chyba_datum: bool = False,
+    chyba_miesto: bool = False,
+    chyba_sluzba: bool = False,
+    ma_nadvaznost_alebo_navrh: bool = False,
+    je_komplet_spracovane: bool = False,
+) -> dict[str, str]:
+    """Vráti jednotný 4-zónový semafor (ČERVENÁ / ORANŽOVÁ / ŽLTÁ / ZELENÁ)."""
+    kriza_prioritne = bool(ziskaj_pravidlo("semafor.kriza_pred_chybajucimi_udajmi", True))
+    chybaju_udaje = bool(chyba_datum or chyba_miesto or chyba_sluzba)
 
-    if kriza_ma_prednost:
-        if kriza_alebo_vynimka:
-            zona = ZONA_CERVENA
-        elif chyba:
-            zona = ZONA_ORANZOVA
-        elif komplet_spracovane:
-            zona = ZONA_ZELENA
-        else:
-            zona = ZONA_ZLTA
+    if je_kriza and (kriza_prioritne or not chybaju_udaje):
+        zona = ZONA_CERVENA
+    elif chybaju_udaje:
+        zona = ZONA_ORANZOVA
+    elif vyzaduje_potvrdenie:
+        zona = ZONA_CERVENA
+    elif je_komplet_spracovane and not ma_nadvaznost_alebo_navrh:
+        zona = ZONA_ZELENA
+    elif ma_nadvaznost_alebo_navrh:
+        zona = ZONA_ZLTA
     else:
-        if chyba:
-            zona = ZONA_ORANZOVA
-        elif kriza_alebo_vynimka:
-            zona = ZONA_CERVENA
-        elif komplet_spracovane:
-            zona = ZONA_ZELENA
-        else:
-            zona = ZONA_ZLTA
+        zona = ZONA_ZELENA if je_komplet_spracovane else ZONA_ZLTA
 
     return {
         "zona": zona,
         "odznak": ZONA_ODZNAK[zona],
         "popis": ZONA_POPIS[zona],
-        "poradie": ZONA_PORADIE[zona],
-        "chybajuce_udaje": chyba,
     }
-
-
-def zostav_hlavicku_idoklady(krajina: Any) -> dict[str, str]:
-    """Vráti entitu, menu a účtovný okruh pre iDoklady (SR aj ČR)."""
-    kod = kod_krajiny(krajina)
-    info = LEGISLATIVA[kod]
-    return {
-        "system": "iDoklady",
-        "krajina": kod,
-        "mena": str(info["mena"]),
-        "symbol": str(info["symbol"]),
-        "entita": str(info["entita"]),
-        "idoklady_okruh": str(info["idoklady_okruh"]),
-    }
-
-
-def vypocitaj_naklady(
-    krajina: Any,
-    sluzba: str | None,
-    hodiny_sluzby: Any,
-    km_tam: Any,
-    spatocna: bool,
-    spotreba_l_100km: Any = PREDVOLENA_SPOTREBA,
-    palivo: str | None = PREDVOLENE_PALIVO,
-    zretazena_trasa: bool = False,
-) -> dict[str, Any]:
-    kod = kod_krajiny(krajina)
-    info = LEGISLATIVA[kod]
-    ekon_cfg = ziskaj_pravidlo("ekonomika", {}) or {}
-
-    hod_sluzby = max(0.0, _cislo(hodiny_sluzby, 0.0))
-    km_tam_val = max(0.0, _cislo(km_tam, 0.0))
-    spotreba_val = max(
-        0.0,
-        _cislo(
-            spotreba_l_100km if spotreba_l_100km is not None else ekon_cfg.get("predvolena_spotreba"),
-            PREDVOLENA_SPOTREBA,
-        ),
-    )
-    palivo_raw = palivo if palivo is not None else ekon_cfg.get("predvolene_palivo", PREDVOLENE_PALIVO)
-    palivo_kod = "nafta" if str(palivo_raw or "").strip().lower() == "nafta" else "benzin"
-
-    je_spatocna = bool(spatocna) and km_tam_val > 0.0
-    if zretazena_trasa and km_tam_val > 0.0:
-        nasobok = max(0.1, _cislo(ekon_cfg.get("zretazenie_nasobok_km"), 1.0))
-    elif je_spatocna:
-        nasobok = max(0.1, _cislo(ekon_cfg.get("spatocna_nasobok_km"), 2.0))
-    else:
-        nasobok = max(0.1, _cislo(ekon_cfg.get("samostatna_nasobok_km"), 1.0)) if km_tam_val > 0.0 else 0.0
-
-    km_uctovane = round(km_tam_val * nasobok, 2)
-    min_tam = minuty_jazdy(km_tam_val)
-    min_spolu = int(round(min_tam * nasobok)) if km_tam_val > 0.0 else 0
-    hodiny_cesty = min_spolu / 60.0
-    hodiny_mimo = hod_sluzby + hodiny_cesty
-
-    nahrada_km = float(info["nahrada_za_km"])
-    amortizacia = round(km_uctovane * nahrada_km, 2)
-    cena_litra = float(info["phm_nafta"] if palivo_kod == "nafta" else info["phm_benzin"])
-    litre = round((km_uctovane / 100.0) * spotreba_val, 2)
-    phm = round(litre * cena_litra, 2)
-    stravne = round(stravne_za_cas(kod, hodiny_mimo), 2)
-    sadzba = sadzba_za_hodinu(sluzba, kod)
-    cena_sluzby = round(hod_sluzby * sadzba, 2)
-    cestovne = round(amortizacia + phm + stravne, 2)
-    celkom = round(cena_sluzby + cestovne, 2)
-
-    rychlost = max(
-        1.0,
-        _cislo(ekon_cfg.get("priemerna_rychlost_kmh"), PRIEMERNA_RYCHLOST_KMH),
-    )
-
-    return {
-        "krajina": kod,
-        "mena": info["mena"],
-        "symbol": info["symbol"],
-        "entita": info["entita"],
-        "idoklady_okruh": info["idoklady_okruh"],
-        "timezone": info["timezone"],
-        "kategoria": kategoria_sluzby(sluzba),
-        "sadzba": sadzba,
-        "hodiny_sluzby": hod_sluzby,
-        "cena_sluzby": cena_sluzby,
-        "km_tam": km_tam_val,
-        "km_uctovane": km_uctovane,
-        "spatocna": je_spatocna,
-        "zretazena_trasa": bool(zretazena_trasa),
-        "minuty_tam": min_tam,
-        "minuty_spolu": min_spolu,
-        "hodiny_cesty": round(hodiny_cesty, 2),
-        "hodiny_mimo": round(hodiny_mimo, 2),
-        "amortizacia": amortizacia,
-        "nahrada_za_km": nahrada_km,
-        "litre": litre,
-        "cena_litra": cena_litra,
-        "palivo": palivo_kod,
-        "spotreba": spotreba_val,
-        "phm": phm,
-        "stravne": stravne,
-        "cena_cestovne": cestovne,
-        "celkom": celkom,
-        "rychlost_kmh": rychlost,
-    }
-
-
-__all__ = [
-    "BASE_DIR",
-    "HODINOVE_SADZBY",
-    "KM_TAM",
-    "KRIZOVE_VYRAZY",
-    "KURZ_EUR_CZK",
-    "LEGISLATIVA",
-    "MAX_DENNY_LIMIT_HODIN",
-    "MEDZI_UZLY_KM",
-    "MESTA_CR",
-    "PRAVIDLA_KONFIG",
-    "PREDVOLENA_SPOTREBA",
-    "PREDVOLENE_PALIVO",
-    "PRIEMERNA_RYCHLOST_KMH",
-    "SMEROVE_SKUPINY",
-    "STAV_ARCHIV",
-    "STAV_DOLADENIE",
-    "STAV_FAKTUROVANE",
-    "STAV_KONTROLA",
-    "STAV_VYUCTOVANY",
-    "STAVY_DOPYTU",
-    "VYCHODISKO",
-    "ZONA_CERVENA",
-    "ZONA_ODZNAK",
-    "ZONA_ORANZOVA",
-    "ZONA_POPIS",
-    "ZONA_PORADIE",
-    "ZONA_ZELENA",
-    "ZONA_ZLTA",
-    "_cislo",
-    "ako_cas",
-    "ako_datum",
-    "bez_diakritiky",
-    "je_krizovy_text",
-    "kategoria_sluzby",
-    "kod_krajiny",
-    "minuty_jazdy",
-    "nacitaj_csv_partnerov",
-    "najdi_trasu",
-    "nastav_pravidlo",
-    "navrhni_zretazenie_trasy",
-    "nazov_krajiny",
-    "normalizuj_stav_dopytu",
-    "odchod_a_koniec",
-    "peniaze",
-    "prevod_meny",
-    "resetuj_pravidla",
-    "rozpoznej_kontext_lokality",
-    "sadzba_za_hodinu",
-    "stravne_za_cas",
-    "vyhodnot_harmonogram",
-    "vyhodnot_zonu_semafora",
-    "vypocitaj_naklady",
-    "vypocitaj_zretazenu_trasu",
-    "ziskaj_pravidlo",
-    "zostav_hlavicku_idoklady",
-]
