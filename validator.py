@@ -85,15 +85,23 @@ class _SpojenieContext:
 
     def __init__(self) -> None:
         self._raw = get_connection()
-        self._cm = self._raw.__enter__() if hasattr(self._raw, "__enter__") else None
-        self.conn = self._cm if self._cm is not None else self._raw
+        self._entered = False
+        self.conn = None
 
     def __enter__(self) -> Any:
+        if hasattr(self._raw, "__enter__") and hasattr(self._raw, "__exit__"):
+            self.conn = self._raw.__enter__()
+            self._entered = True
+            return self.conn
+        self.conn = self._raw
         return self.conn
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        if self._cm is not None and hasattr(self._raw, "__exit__"):
-            self._raw.__exit__(exc_type, exc_val, exc_tb)
+        if self._entered:
+            try:
+                self._raw.__exit__(exc_type, exc_val, exc_tb)
+            except Exception:
+                pass
         elif self.conn is not None and hasattr(self.conn, "close"):
             try:
                 self.conn.close()
@@ -655,7 +663,9 @@ class EtienAsistentValidator:
             chybajuce_udaje.append("partner / organizácia alebo text podnetu")
         if not ma_datum:
             chybajuce_udaje.append("dátum akcie")
-        if hod <= 0.0 and odmena_val <= 0.0:
+        if hod <= 0.0:
+            chybajuce_udaje.append("rozsah hodín")
+        elif hod <= 0.0 and odmena_val <= 0.0:
             chybajuce_udaje.append("rozsah hodín alebo suma")
 
         modalita = self.rozpoznaj_modalitu_supervizie(kombinovany_text)
@@ -716,11 +726,12 @@ class EtienAsistentValidator:
 
         kluc_kontextu = f"{den.isoformat()}|{partner_cisty or surovy_text}|{service_type}|{kod_kraj}"
         efektivne_potvrdenie = self.je_vynimka_potvrdena(kluc_kontextu, bool(vynimka_potvrdena))
+        efektivna_vynimka = bool(requires_override and not efektivne_potvrdenie)
 
         semafor = self.posud_prechod_zony(
             chybajuce_udaje=chybajuce_udaje,
-            je_kriza=je_kriza,
-            vyzaduje_vynimku=requires_override,
+            je_kriza=je_kriza and not efektivne_potvrdenie,
+            vyzaduje_vynimku=efektivna_vynimka,
             vynimka_potvrdena=efektivne_potvrdenie,
             komplet_spracovane=bool(komplet_spracovane),
         )
@@ -745,11 +756,11 @@ class EtienAsistentValidator:
                 eticky_status=semafor["zona"],
                 pravny_status=hlavicka_idok["idoklady_okruh"],
                 ekonomicky_status=f"Čistý: {peniaze(cisty_vynos, mena)} | Doplatok: +{peniaze(odporucany_doplatok, mena)}",
-                psychologicky_status="KRÍZA / VÝNIMKA" if requires_override else semafor["zona"],
+                psychologicky_status="KRÍZA / VÝNIMKA" if efektivna_vynimka else semafor["zona"],
                 detaily=f"Zóna: {semafor['zona']} | Dátum: {den} | Služba: {service_type} | Hod: {hod}h | Km: {km_val}",
             )
 
-        if semafor["zona"] == ZONA_CERVENA or je_kriza:
+        if semafor["zona"] == ZONA_CERVENA or (je_kriza and not efektivne_potvrdenie):
             self._zapis_notifikaciu(
                 zona=semafor["zona"],
                 typ_udalosti="VALIDÁTOR – VÝNIMKA / KRÍZA",
