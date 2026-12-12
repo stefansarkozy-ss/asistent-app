@@ -999,7 +999,7 @@ def spracuj_spatnu_vazbu_z_kalendara(udalosti_z_kalendara: list[dict[str, Any]])
             spracovane["dopyt_id"] = dopyt_id
 
         zname_id.add(raw_ev_id)
-        if raw_ev_id not in poradie_id:
+        if raw_id not in poradie_id:
             poradie_id.append(raw_ev_id)
         hashe[raw_ev_id] = str(spracovane.get("obsah_hash") or _obsahovy_hash(spracovane))
         vysledky.append(spracovane)

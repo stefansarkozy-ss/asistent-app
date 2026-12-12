@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import datetime as dt
+from difflib import SequenceMatcher
 import email
 from email.header import decode_header
-from email.utils import parsedate_to_datetime
 import hashlib
 import imaplib
 import json
@@ -35,9 +35,36 @@ _ZAZNAMNIK_DIAGNOSTIKY: list[dict[str, str]] = []
 
 # Voliteľné externé moduly
 try:
-    from validator import EtienAsistentValidator  # type: ignore
+    from pravidla import (  # type: ignore
+        ZONA_CERVENA,
+        ZONA_ODZNAK,
+        ZONA_ORANZOVA,
+        ZONA_ZELENA,
+        ZONA_ZLTA,
+        ako_datum,
+        vypocitaj_naklady,
+        ziskaj_pravidlo,
+    )
+except Exception:
+    ZONA_CERVENA = "ČERVENÁ"
+    ZONA_ORANZOVA = "ORANŽOVÁ"
+    ZONA_ZLTA = "ŽLTÁ"
+    ZONA_ZELENA = "ZELENÁ"
+    ZONA_ODZNAK = {
+        ZONA_CERVENA: "🔴",
+        ZONA_ORANZOVA: "🟠",
+        ZONA_ZLTA: "🟡",
+        ZONA_ZELENA: "🟢",
+    }
+    ako_datum = None  # type: ignore
+    vypocitaj_naklady = None  # type: ignore
+    ziskaj_pravidlo = None  # type: ignore
+
+try:
+    from validator import EtienAsistentValidator, PRAHY_VALIDATORA  # type: ignore
 except Exception:
     EtienAsistentValidator = None  # type: ignore
+    PRAHY_VALIDATORA = {"max_hodin_den": 10.0, "max_hodin_tyzden": 32.0}
 
 try:
     from moduly import vstup_brana as _vstup_brana  # type: ignore
@@ -62,6 +89,23 @@ except Exception:
         import fakturacia_modul as _fakturacia_modul  # type: ignore
     except Exception:
         _fakturacia_modul = None  # type: ignore
+
+_VALIDATOR_INSTANCE: Any = None
+
+
+def _get_validator() -> Any:
+    """Vráti zdieľanú inštanciu EtienAsistentValidator, ak je dostupná."""
+    global _VALIDATOR_INSTANCE
+    if _VALIDATOR_INSTANCE is not None:
+        return _VALIDATOR_INSTANCE
+    if callable(EtienAsistentValidator):
+        try:
+            _VALIDATOR_INSTANCE = EtienAsistentValidator()
+            return _VALIDATOR_INSTANCE
+        except Exception as exc:
+            _zaznamenaj_diagnostiku("validator_init", "CHYBA", str(exc))
+    return None
+
 
 PARTNERI_SR = [
     "partizanske",
@@ -149,6 +193,32 @@ ZONY_SEMAFORA = ["ORANZOVA", "ZLTA", "ZELENA", "CERVENA"]
 ZOZNAMY_DOPYTOV = ["dop", "Fa", "nedokončene", "Archív"]
 
 
+def _normalizuj_kod_zony(zona_raw: Any) -> str:
+    """Normalizuje zónu semafora na kanonický kód ZONY_SEMAFORA."""
+    txt = str(zona_raw or "").strip().upper()
+    if txt in {"CERVENA", "ČERVENÁ", "RED"}:
+        return "CERVENA"
+    if txt in {"ORANZOVA", "ORANŽOVÁ", "ORANGE"}:
+        return "ORANZOVA"
+    if txt in {"ZELENA", "ZELENÁ", "GREEN"}:
+        return "ZELENA"
+    if txt in {"ZLTA", "ŽLTÁ", "YELLOW"}:
+        return "ZLTA"
+    return "ORANZOVA"
+
+
+def _odznak_pre_zonu(zona_kod: str) -> str:
+    kod = _normalizuj_kod_zony(zona_kod)
+    mapa_nazvov = {
+        "CERVENA": ZONA_CERVENA,
+        "ORANZOVA": ZONA_ORANZOVA,
+        "ZLTA": ZONA_ZLTA,
+        "ZELENA": ZONA_ZELENA,
+    }
+    nazov = mapa_nazvov.get(kod, ZONA_ORANZOVA)
+    return str(ZONA_ODZNAK.get(nazov) or {"CERVENA": "🔴", "ORANZOVA": "🟠", "ZLTA": "🟡", "ZELENA": "🟢"}.get(kod, "🟠"))
+
+
 def _zaznamenaj_diagnostiku(zdroj: str, uroven: str, sprava: str) -> None:
     """Uloží diagnostickú udalosť bez tichého prepisovania predchádzajúcich chýb."""
     cas = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -213,8 +283,6 @@ def _ma_podobne_klucove_slovo(token: str, cielove_slova: set[str], min_pomer: fl
     """Bezpečná kontrola preklepu len pre slová aspoň 6 znakov dlhé."""
     if len(token) < 6:
         return False
-    from difflib import SequenceMatcher
-
     for ciel in cielove_slova:
         if len(ciel) < 6:
             continue
@@ -331,8 +399,53 @@ def _urci_zonu_dopytu(
     datum_akcie: str,
     krizove_slova: list[str] | None = None,
     vynimka_potvrdena: bool = False,
+    hodiny: float = DENNY_LIMIT_HODIN,
+    km: float = 0.0,
+    krajina: str = "SR",
+    text_spravy: str = "",
 ) -> str:
-    """Určí zónu semafora: CERVENA, ORANZOVA, ZLTA alebo ZELENA."""
+    """
+    Určí zónu semafora cez EtienAsistentValidator (s posunom ORANZOVA -> ZLTA
+    po doplnení údajov) alebo cez bezpečný lokálny fallback.
+    """
+    val = _get_validator()
+    if val is not None and hasattr(val, "audit_request"):
+        try:
+            datum_obj = dt.date.today()
+            ma_datum = False
+            if datum_akcie:
+                if callable(ako_datum):
+                    parsed_d = ako_datum(datum_akcie)
+                else:
+                    try:
+                        parsed_d = dt.date.fromisoformat(str(datum_akcie).strip()[:10])
+                    except Exception:
+                        parsed_d = None
+                if parsed_d is not None:
+                    datum_obj = parsed_d
+                    ma_datum = True
+
+            kriz_text = " ".join(krizove_slova or [])
+            audit_res = val.audit_request(
+                surovy_text=f"{text_spravy} {kriz_text}".strip() or (sluzby or partner or miesto),
+                hodiny=float(hodiny or 0.0),
+                datum_obj=datum_obj,
+                service_type=sluzby or "Supervízia",
+                krajina=krajina or partner or miesto or "SR",
+                km=float(km or 0.0),
+                ulozit_log=False,
+                vynimka_potvrdena=bool(vynimka_potvrdena),
+                komplet_spracovane=bool((partner or miesto) and (sluzby or "").strip() and ma_datum),
+                partner_nazov=(partner or miesto).strip(),
+                ma_datum=ma_datum,
+            )
+            zona_kod = _normalizuj_kod_zony(audit_res.get("zona"))
+            if zona_kod == "ZELENA":
+                return "ZLTA"
+            return zona_kod
+        except Exception as exc:
+            _zaznamenaj_diagnostiku("validator_zona", "CHYBA", str(exc))
+
     if krizove_slova and not vynimka_potvrdena:
         return "CERVENA"
     ma_identitu = bool((partner or "").strip() or (miesto or "").strip())
@@ -364,13 +477,40 @@ def vyhodnot_text_sondara(subject: str, body: str) -> dict[str, Any]:
     datum_akcie = _extrakt_datum_akcie(f"{subject} {cisty_body}")
     hodiny, km = _extrakt_hodiny_a_km(f"{subject} {cisty_body}")
 
-    sluzby_casti = [k.title() for k in najdene_klucove if k in {
-        "supervizia", "vzdelavanie", "konzultacia", "intervencia",
-        "kazuistika", "koucing", "ubytovanie", "vyjazd", "kurz",
-    }]
+    sluzby_casti = [
+        k.title()
+        for k in najdene_klucove
+        if k
+        in {
+            "supervizia",
+            "vzdelavanie",
+            "konzultacia",
+            "intervencia",
+            "kazuistika",
+            "koucing",
+            "ubytovanie",
+            "vyjazd",
+            "kurz",
+        }
+    ]
     sluzby = ", ".join(dict.fromkeys(sluzby_casti)) or (subject or "").strip()
 
-    je_relevantny = len(najdene_klucove) > 0 or len(najdene_krizove) > 0 or bool(partner)
+    val = _get_validator()
+    relevantny_val = False
+    if val is not None and hasattr(val, "je_relevantny_podnet"):
+        try:
+            relevantny_val = bool(
+                val.je_relevantny_podnet(f"{subject or ''} {cisty_body}", ma_partnera=bool(partner))
+            )
+        except Exception:
+            relevantny_val = False
+
+    je_relevantny = (
+        len(najdene_klucove) > 0
+        or len(najdene_krizove) > 0
+        or bool(partner)
+        or relevantny_val
+    )
     navrh_zony = _urci_zonu_dopytu(
         partner=partner,
         miesto=miesto,
@@ -378,6 +518,10 @@ def vyhodnot_text_sondara(subject: str, body: str) -> dict[str, Any]:
         datum_akcie=datum_akcie,
         krizove_slova=najdene_krizove,
         vynimka_potvrdena=False,
+        hodiny=hodiny,
+        km=km,
+        krajina=krajina,
+        text_spravy=cisty_body,
     )
 
     return {
@@ -437,14 +581,23 @@ def _normalizuj_polozku_dopytu(raw: dict[str, Any]) -> dict[str, Any]:
         mena = mena_raw
 
     kanal = str(raw.get("kanal") or raw.get("zdroj_kanal") or "email").strip().lower()
-    zona = str(raw.get("zona") or "").strip().upper()
-    if zona not in ZONY_SEMAFORA:
+    vynimka_potvrdena = bool(raw.get("vynimka_potvrdena", False))
+    text_spravy = str(raw.get("text_spravy") or raw.get("body") or "").strip()
+
+    zona_raw = raw.get("zona")
+    if zona_raw is not None and str(zona_raw).strip() != "":
+        zona = _normalizuj_kod_zony(zona_raw)
+    else:
         zona = _urci_zonu_dopytu(
             partner=partner,
             miesto=miesto,
             sluzby=sluzby,
             datum_akcie=datum_akcie,
-            vynimka_potvrdena=bool(raw.get("vynimka_potvrdena", False)),
+            vynimka_potvrdena=vynimka_potvrdena,
+            hodiny=hodiny,
+            km=km,
+            krajina=krajina,
+            text_spravy=text_spravy,
         )
 
     return {
@@ -462,8 +615,8 @@ def _normalizuj_polozku_dopytu(raw: dict[str, Any]) -> dict[str, Any]:
         "zona": zona,
         "stav": str(raw.get("stav") or "NOVÝ").strip(),
         "zoznam": str(raw.get("zoznam") or "dop").strip(),
-        "vynimka_potvrdena": bool(raw.get("vynimka_potvrdena", False)),
-        "text_spravy": str(raw.get("text_spravy") or raw.get("body") or "").strip(),
+        "vynimka_potvrdena": vynimka_potvrdena,
+        "text_spravy": text_spravy,
         "thread_key": str(raw.get("thread_key") or "").strip(),
     }
 
@@ -574,10 +727,26 @@ def _zapis_notifikaciu(dopyt_id: int | None, titulok: str, sprava: str, uroven: 
         _zaznamenaj_diagnostiku("notifikacie", "CHYBA", str(exc))
 
 
-def _vypocitaj_odhad_sumy(hodiny: float, km: float, mena: str) -> float:
-    sadzba_hod = 950.0 if mena == "CZK" else 45.0
-    sadzba_km = 12.0 if mena == "CZK" else 0.45
-    return round(max(0.0, hodiny) * sadzba_hod + max(0.0, km) * sadzba_km, 2)
+def _vypocitaj_odhad_sumy(hodiny: float, km: float, mena: str, krajina: str = "SR", sluzba: str = "Supervízia") -> float:
+    """Vypočíta odhad sumy cez pravidla.py (ak je dostupný) alebo cez fallback sadzby."""
+    if callable(vypocitaj_naklady):
+        try:
+            kraj_kod = "ČR" if str(mena or "").upper() == "CZK" or "ČR" in str(krajina or "").upper() else "SR"
+            res = vypocitaj_naklady(
+                krajina=kraj_kod,
+                sluzba=sluzba or "Supervízia",
+                hodiny_sluzby=max(0.0, float(hodiny or 0.0)),
+                km_tam=max(0.0, float(km or 0.0)),
+                spatocna=False,
+            )
+            if isinstance(res, dict) and res.get("odhad_spolu") is not None:
+                return round(float(res["odhad_spolu"]), 2)
+        except Exception:
+            pass
+
+    sadzba_hod = 950.0 if str(mena or "").upper() == "CZK" else 45.0
+    sadzba_km = 12.0 if str(mena or "").upper() == "CZK" else 0.45
+    return round(max(0.0, float(hodiny or 0.0)) * sadzba_hod + max(0.0, float(km or 0.0)) * sadzba_km, 2)
 
 
 def _spust_zapis_do_gcal_po_zelenej(polozka: dict[str, Any]) -> tuple[bool, str]:
@@ -624,12 +793,41 @@ def _spust_zapis_do_gcal_po_zelenej(polozka: dict[str, Any]) -> tuple[bool, str]
 
 
 def _prenes_do_fakturacie(polozka: dict[str, Any]) -> tuple[bool, str]:
-    """Zapíše alebo aktualizuje podklad vo vnutorne_faktury a prepojí na fakturacia_modul."""
+    """Overí pripravenosť pre Fa cez validátor a uloží podklad do vnutorne_faktury + fakturacia_modul."""
     norm = _normalizuj_polozku_dopytu(polozka)
-    suma = norm["celkova_suma"] if norm["celkova_suma"] > 0 else _vypocitaj_odhad_sumy(
-        norm["hodiny"], norm["km"], norm["mena"]
+    suma = (
+        norm["celkova_suma"]
+        if norm["celkova_suma"] > 0
+        else _vypocitaj_odhad_sumy(
+            norm["hodiny"],
+            norm["km"],
+            norm["mena"],
+            krajina=norm["krajina"],
+            sluzba=norm["sluzby"],
+        )
     )
     norm["celkova_suma"] = suma
+
+    val = _get_validator()
+    if val is not None and hasattr(val, "over_pripravenost_fakturacie"):
+        try:
+            fa_check = val.over_pripravenost_fakturacie(
+                {
+                    "partner": norm["partner"] or norm["miesto"],
+                    "celkova_suma": suma,
+                    "hodiny": norm["hodiny"],
+                    "km": norm["km"],
+                    "krajina": norm["krajina"],
+                    "mena": norm["mena"],
+                }
+            )
+            if isinstance(fa_check, dict) and not fa_check.get("pripravene_pre_fa", True):
+                dovody = ", ".join(
+                    list(fa_check.get("chybajuce") or []) + list(fa_check.get("financne_chyby") or [])
+                )
+                return False, f"Podklad pre Fa nie je kompletný ({dovody or 'skontrolujte údaje'})."
+        except Exception as exc:
+            _zaznamenaj_diagnostiku("validator_fa", "CHYBA", str(exc))
 
     try:
         with get_connection() as conn:
@@ -730,7 +928,13 @@ def uloz_alebo_zluc_dopyt(polozka: dict[str, Any]) -> tuple[int | None, str]:
     init_db()
     norm = _normalizuj_polozku_dopytu(polozka)
     if norm["celkova_suma"] <= 0:
-        norm["celkova_suma"] = _vypocitaj_odhad_sumy(norm["hodiny"], norm["km"], norm["mena"])
+        norm["celkova_suma"] = _vypocitaj_odhad_sumy(
+            norm["hodiny"],
+            norm["km"],
+            norm["mena"],
+            krajina=norm["krajina"],
+            sluzba=norm["sluzby"],
+        )
 
     teraz = dt.datetime.now().isoformat(timespec="seconds")
     thread_key = norm["thread_key"] or ocisti_a_normalizuj_text(
@@ -774,7 +978,6 @@ def uloz_alebo_zluc_dopyt(polozka: dict[str, Any]) -> tuple[int | None, str]:
                 conn.commit()
                 return int(norm["dopyt_id"]), "Aktualizované"
 
-            # Skús zlúčiť do otvoreného vlákna, ak existuje
             if thread_key:
                 cur.execute(
                     """
@@ -790,7 +993,13 @@ def uloz_alebo_zluc_dopyt(polozka: dict[str, Any]) -> tuple[int | None, str]:
                     exist_id = int(row[0])
                     nove_hod = round(max(float(row[1] or 0.0), norm["hodiny"]), 2)
                     nove_km = round(max(float(row[2] or 0.0), norm["km"]), 1)
-                    nova_suma = _vypocitaj_odhad_sumy(nove_hod, nove_km, norm["mena"])
+                    nova_suma = _vypocitaj_odhad_sumy(
+                        nove_hod,
+                        nove_km,
+                        norm["mena"],
+                        krajina=norm["krajina"],
+                        sluzba=norm["sluzby"],
+                    )
                     spojeny_text = "\n---\n".join(
                         [t for t in [str(row[4] or "").strip(), norm["text_spravy"]] if t]
                     )
@@ -800,8 +1009,12 @@ def uloz_alebo_zluc_dopyt(polozka: dict[str, Any]) -> tuple[int | None, str]:
                         sluzby=norm["sluzby"],
                         datum_akcie=norm["datum_akcie"],
                         vynimka_potvrdena=norm["vynimka_potvrdena"],
+                        hodiny=nove_hod,
+                        km=nove_km,
+                        krajina=norm["krajina"],
+                        text_spravy=spojeny_text,
                     )
-                    if str(row[5] or "") == "CERVENA" and not norm["vynimka_potvrdena"]:
+                    if _normalizuj_kod_zony(row[5]) == "CERVENA" and not norm["vynimka_potvrdena"]:
                         nova_zona = "CERVENA"
 
                     cur.execute(
@@ -1107,10 +1320,54 @@ def _spusti_24_7_pozadie() -> None:
         _BG_THREAD_STARTED = True
 
 
-def _celodenny_kontext_dna(datum_akcie: str, aktualny_dopyt_id: int | None = None) -> dict[str, Any]:
-    """Skontroluje ostatné dopyty v rovnaký deň kvôli hodinám a nadväznosti trás."""
+def _celodenny_kontext_dna(
+    datum_akcie: str,
+    aktualny_dopyt_id: int | None = None,
+    lokalita: str = "",
+    sluzby: str = "",
+    hodiny: float = 0.0,
+) -> dict[str, Any]:
+    """Skontroluje ostatné dopyty v rovnaký deň, duplicitu vs. paralelnú službu a zreťazenie trasy."""
     if not datum_akcie:
-        return {"pocet": 0, "hodiny_spolu": 0.0, "miesta": [], "upozornenie": ""}
+        return {
+            "pocet": 0,
+            "hodiny_spolu": 0.0,
+            "miesta": [],
+            "upozornenia": [],
+            "upozornenie": "",
+        }
+
+    upozornenia: list[str] = []
+    val = _get_validator()
+    if val is not None:
+        try:
+            if hasattr(val, "skontroluj_tyzden_a_duplicity"):
+                dup_info = val.skontroluj_tyzden_a_duplicity(
+                    datum_obj=datum_akcie,
+                    lokalita=lokalita,
+                    service_type=sluzby,
+                    nove_hodiny=hodiny,
+                )
+                if isinstance(dup_info, dict):
+                    if dup_info.get("mozna_duplicita"):
+                        upozornenia.append(
+                            f"Možná duplicita: pre `{lokalita or sluzby}` už existuje zhodný záznam v časovom okne."
+                        )
+                    elif dup_info.get("paralelna_sluzba"):
+                        upozornenia.append(
+                            f"Paralelná služba: v danom časovom okne už beží iná služba pre `{lokalita or sluzby}`."
+                        )
+                    max_tyz = float(PRAHY_VALIDATORA.get("max_hodin_tyzden", 32.0))
+                    if float(dup_info.get("tyzden_hodiny") or 0.0) > max_tyz:
+                        upozornenia.append(
+                            f"Týždenný súčet {float(dup_info['tyzden_hodiny']):.1f} h prekračuje hranicu {max_tyz:.0f} h."
+                        )
+            if hasattr(val, "navrhni_spajanie_vyjazdov"):
+                for navrh in val.navrhni_spajanie_vyjazdov(datum_akcie, lokalita, hodiny=hodiny):
+                    if navrh and navrh not in upozornenia:
+                        upozornenia.append(str(navrh))
+        except Exception as exc:
+            _zaznamenaj_diagnostiku("validator_kontext", "CHYBA", str(exc))
 
     try:
         with get_connection() as conn:
@@ -1136,21 +1393,32 @@ def _celodenny_kontext_dna(datum_akcie: str, aktualny_dopyt_id: int | None = Non
             rows = cur.fetchall()
     except Exception as exc:
         _zaznamenaj_diagnostiku("celodenny_kontext", "CHYBA", str(exc))
-        return {"pocet": 0, "hodiny_spolu": 0.0, "miesta": [], "upozornenie": ""}
+        return {
+            "pocet": 0,
+            "hodiny_spolu": 0.0,
+            "miesta": [],
+            "upozornenia": upozornenia,
+            "upozornenie": " ; ".join(upozornenia),
+        }
 
     hodiny_spolu = sum(float(r[3] or 0.0) for r in rows)
     miesta = [str(r[2] or r[1] or "").strip() for r in rows if (r[2] or r[1])]
-    upozornenie = ""
     if hodiny_spolu > DENNY_LIMIT_HODIN:
-        upozornenie = f"Súčet ostatných položiek v deň {datum_akcie} je {hodiny_spolu:.1f} h (nad limit {DENNY_LIMIT_HODIN:.1f} h)."
+        upozornenia.append(
+            f"Súčet ostatných položiek v deň {datum_akcie} je {hodiny_spolu:.1f} h (nad limit {DENNY_LIMIT_HODIN:.1f} h)."
+        )
     elif len(miesta) >= 1:
-        upozornenie = f"V deň {datum_akcie} už existuje záznam ({', '.join(miesta)}) – zvážte reťazenie trasy."
+        den_msg = f"V deň {datum_akcie} už existuje záznam ({', '.join(miesta)}) – zvážte reťazenie trasy."
+        if den_msg not in upozornenia:
+            upozornenia.append(den_msg)
 
+    unikatne = list(dict.fromkeys(upozornenia))
     return {
         "pocet": len(rows),
         "hodiny_spolu": round(hodiny_spolu, 2),
         "miesta": miesta,
-        "upozornenie": upozornenie,
+        "upozornenia": unikatne,
+        "upozornenie": " | ".join(unikatne),
     }
 
 
@@ -1160,7 +1428,7 @@ def _nacitaj_dopyty(filter_zona: str = "Všetky", filter_zoznam: str = "Všetky"
     params: list[Any] = []
     if filter_zona and filter_zona != "Všetky":
         query += " AND zona = ?"
-        params.append(filter_zona)
+        params.append(_normalizuj_kod_zony(filter_zona))
     if filter_zoznam and filter_zoznam != "Všetky":
         query += " AND zoznam = ?"
         params.append(filter_zoznam)
@@ -1178,6 +1446,16 @@ def render() -> None:
     """Hlavné Streamlit rozhranie pre Sondára, čakáreň dopytov, 4 zóny semafora a diagnostiku."""
     init_db()
     _spusti_24_7_pozadie()
+
+    val = _get_validator()
+    if val is not None and hasattr(val, "audit_systemovej_plynulosti"):
+        try:
+            sys_audit = val.audit_systemovej_plynulosti()
+            if isinstance(sys_audit, dict) and not sys_audit.get("system_healthy", True):
+                for w in sys_audit.get("system_warnings") or []:
+                    st.warning(str(w))
+        except Exception as exc:
+            _zaznamenaj_diagnostiku("validator_watchdog", "CHYBA", str(exc))
 
     st.subheader("📡 Sondár a čakáreň dopytov (4 zóny semafora)")
 
@@ -1245,9 +1523,15 @@ def render() -> None:
                 miesto_val = (f_miesto or eval_res["miesto"] or partner_val).strip()
                 sluzby_val = (f_sluzby or eval_res["sluzby"]).strip()
                 datum_val = (f_datum or eval_res["datum_akcie"]).strip()
-                hod_val = float(f_hodiny or eval_res["hodiny"])
-                km_val = float(f_km or eval_res["km"])
-                suma_val = _vypocitaj_odhad_sumy(hod_val, km_val, mena_val)
+                hod_val = float(f_hodiny if f_hodiny is not None else eval_res["hodiny"])
+                km_val = float(f_km if f_km is not None else eval_res["km"])
+                suma_val = _vypocitaj_odhad_sumy(
+                    hod_val,
+                    km_val,
+                    mena_val,
+                    krajina=krajina_val,
+                    sluzba=sluzby_val,
+                )
                 zona_val = _urci_zonu_dopytu(
                     partner=partner_val,
                     miesto=miesto_val,
@@ -1255,6 +1539,10 @@ def render() -> None:
                     datum_akcie=datum_val,
                     krizove_slova=eval_res["krizove_slova"],
                     vynimka_potvrdena=f_vynimka,
+                    hodiny=hod_val,
+                    km=km_val,
+                    krajina=krajina_val,
+                    text_spravy=f_text,
                 )
                 d_id, status_msg = uloz_alebo_zluc_dopyt(
                     {
@@ -1275,7 +1563,7 @@ def render() -> None:
                         "text_spravy": f_text,
                     }
                 )
-                st.success(f"{status_msg} (ID: {d_id}, zóna: {zona_val})")
+                st.success(f"{status_msg} (ID: {d_id}, zóna: {_odznak_pre_zonu(zona_val)} {zona_val})")
                 st.rerun()
 
     # Zoznam a spracovanie dopytov
@@ -1308,7 +1596,13 @@ def render() -> None:
         vybrane_id = st.selectbox("Vybrať dopyt na úpravu / schválenie (ID)", options=df["id"].tolist())
         row = df[df["id"] == vybrane_id].iloc[0]
 
-        kontext = _celodenny_kontext_dna(str(row.get("datum_akcie") or ""), aktualny_dopyt_id=int(vybrane_id))
+        kontext = _celodenny_kontext_dna(
+            str(row.get("datum_akcie") or ""),
+            aktualny_dopyt_id=int(vybrane_id),
+            lokalita=str(row.get("miesto") or row.get("partner") or ""),
+            sluzby=str(row.get("sluzby") or ""),
+            hodiny=float(row.get("hodiny") or 0.0),
+        )
         if kontext["upozornenie"]:
             st.warning(f"📅 Celodenný kontext: {kontext['upozornenie']}")
 
@@ -1329,7 +1623,7 @@ def render() -> None:
 
             uc5, uc6, uc7, uc8 = st.columns(4)
             with uc5:
-                akt_zona = str(row.get("zona") or "ORANZOVA")
+                akt_zona = _normalizuj_kod_zony(row.get("zona") or "ORANZOVA")
                 u_zona = st.selectbox("Zóna", ZONY_SEMAFORA, index=ZONY_SEMAFORA.index(akt_zona) if akt_zona in ZONY_SEMAFORA else 0)
             with uc6:
                 akt_zoz = str(row.get("zoznam") or "dop")
@@ -1348,14 +1642,25 @@ def render() -> None:
             btn_del = b_del.form_submit_button("🗑️ Zmazať dopyt")
 
             if btn_save or btn_green:
-                nova_zona = "ZELENA" if btn_green else u_zona
-                if not btn_green and u_zona == "ORANZOVA":
+                if val is not None and hasattr(val, "zaznamenaj_rozhodnutie_super_bossa"):
+                    try:
+                        kluc = f"{u_datum}|{(u_partner or u_miesto).strip()}|{u_sluzby.strip()}|{u_krajina}"
+                        val.zaznamenaj_rozhodnutie_super_bossa(kluc, schvalene=bool(u_vynimka or btn_green))
+                    except Exception:
+                        pass
+
+                nova_zona = "ZELENA" if btn_green else _normalizuj_kod_zony(u_zona)
+                if not btn_green and nova_zona == "ORANZOVA":
                     nova_zona = _urci_zonu_dopytu(
                         partner=u_partner,
                         miesto=u_miesto,
                         sluzby=u_sluzby,
                         datum_akcie=u_datum,
                         vynimka_potvrdena=u_vynimka,
+                        hodiny=float(u_hodiny or 0.0),
+                        km=float(u_km or 0.0),
+                        krajina=u_krajina,
+                        text_spravy=u_text,
                     )
 
                 aktualny_payload = _normalizuj_polozku_dopytu(
@@ -1367,7 +1672,17 @@ def render() -> None:
                         "datum_akcie": u_datum,
                         "hodiny": u_hodiny,
                         "km": u_km,
-                        "celkova_suma": u_suma if u_suma > 0 else _vypocitaj_odhad_sumy(u_hodiny, u_km, u_mena),
+                        "celkova_suma": (
+                            u_suma
+                            if u_suma > 0
+                            else _vypocitaj_odhad_sumy(
+                                u_hodiny,
+                                u_km,
+                                u_mena,
+                                krajina=u_krajina,
+                                sluzba=u_sluzby,
+                            )
+                        ),
                         "mena": u_mena,
                         "krajina": u_krajina,
                         "kanal": str(row.get("kanal") or "email"),
@@ -1380,7 +1695,7 @@ def render() -> None:
                     }
                 )
                 _, msg_u = uloz_alebo_zluc_dopyt(aktualny_payload)
-                st.success(f"{msg_u} (zóna: {nova_zona}).")
+                st.success(f"{msg_u} (zóna: {_odznak_pre_zonu(nova_zona)} {nova_zona}).")
 
                 if nova_zona == "ZELENA":
                     ok_gcal, msg_gcal = _spust_zapis_do_gcal_po_zelenej(aktualny_payload)
@@ -1410,5 +1725,4 @@ def render() -> None:
     if diag:
         with st.expander(f"🛠️ Diagnostika modulu ({len(diag)})", expanded=False):
             for item in diag:
-
                 st.text(f"[{item['cas']}] [{item['uroven']}] ({item['zdroj']}) {item['sprava']}")

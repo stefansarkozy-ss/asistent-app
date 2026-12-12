@@ -400,7 +400,9 @@ def skontroluj_kolizie_v_kalendari(
 
     try:
         with get_connection() as conn:
-            rows = conn.execute(
+            cur = conn.cursor()
+            cur.row_factory = None
+            rows = cur.execute(
                 """
                 SELECT organizacia, sluzba, odchod_cas, zaciatok_cas, koniec_cas
                 FROM gcal_vazby
@@ -409,9 +411,9 @@ def skontroluj_kolizie_v_kalendari(
                 """,
                 (str(datum_str or "")[:10],),
             ).fetchall()
-            for r in rows:
-                od_c = str(r["odchod_cas"] or r["zaciatok_cas"] or "09:00")[:5]
-                do_c = str(r["koniec_cas"] or "11:00")[:5]
+            for org_v, sluz_v, odch_v, zac_v, kon_v in rows:
+                od_c = str(odch_v or zac_v or "09:00")[:5]
+                do_c = str(kon_v or "11:00")[:5]
                 try:
                     v_s = dt.datetime.fromisoformat(
                         _zostav_iso_cas(datum_str, od_c, krajina=krajina_kod)
@@ -423,7 +425,7 @@ def skontroluj_kolizie_v_kalendari(
                         kolizie.append(
                             {
                                 "zdroj": "gcal_vazby",
-                                "nazov": f"{r['sluzba'] or 'Výjazd'} – {r['organizacia'] or ''}".strip(" –"),
+                                "nazov": f"{sluz_v or 'Výjazd'} – {org_v or ''}".strip(" –"),
                                 "od": v_s.strftime("%H:%M"),
                                 "do": v_e.strftime("%H:%M"),
                             }
@@ -587,12 +589,14 @@ def _odosli_udalost_do_google_kalendara(
     existujuce_id = ""
     try:
         with get_connection() as conn:
-            row = conn.execute(
+            cur = conn.cursor()
+            cur.row_factory = None
+            row = cur.execute(
                 "SELECT gcal_event_id FROM gcal_vazby WHERE dedup_key = ? LIMIT 1",
                 (dedup_key,),
             ).fetchone()
-            if row and row["gcal_event_id"]:
-                existujuce_id = str(row["gcal_event_id"]).strip()
+            if row and row[0]:
+                existujuce_id = str(row[0]).strip()
     except Exception:
         existujuce_id = ""
 
@@ -917,16 +921,34 @@ def zosynchronizuj_cakajuce_vazby(limit: int = 25) -> dict[str, Any]:
 
     try:
         with get_connection() as conn:
-            rows = conn.execute(
+            conn.row_factory = None
+            cur = conn.cursor()
+            rows = cur.execute(
                 """
-                SELECT * FROM gcal_vazby
+                SELECT zdroj_modul, zdroj_id, sluzba, organizacia, miesto, datum_akcie,
+                       zaciatok_cas, koniec_cas, odchod_cas, krajina
+                FROM gcal_vazby
                 WHERE sync_stav IN ('CAKA_NA_PRIHLASENIE', 'CHYBA_SYNCHRONIZACIE', 'PRIPRAVENE')
                 ORDER BY id ASC
                 LIMIT ?
                 """,
                 (max(1, int(limit)),),
             ).fetchall()
-            cakajuce = [dict(r) for r in rows]
+            cakajuce = [
+                {
+                    "zdroj_modul": r[0],
+                    "zdroj_id": r[1],
+                    "sluzba": r[2],
+                    "organizacia": r[3],
+                    "miesto": r[4],
+                    "datum_akcie": r[5],
+                    "zaciatok_cas": r[6],
+                    "koniec_cas": r[7],
+                    "odchod_cas": r[8],
+                    "krajina": r[9],
+                }
+                for r in rows
+            ]
     except Exception as exc:
         return {"ok": False, "odoslane": 0, "message": f"Chyba pri čítaní čakajúcich väzieb: {exc}"}
 
@@ -1037,6 +1059,8 @@ def nacitaj_a_spracuj_spatnu_vazbu(dni_dozadu: int = 7, dni_dopredu: int = 30) -
                 vysledok_brany = (
                     _vstup_brana.spracuj_vstup(
                         {
+                            "id": ev_id,
+                            "event_id": ev_id,
                             "zdroj_kanal": "gcal",
                             "odosielatel": "Google Kalendár",
                             "predmet": summary or "Udalosť z Google Kalendára",

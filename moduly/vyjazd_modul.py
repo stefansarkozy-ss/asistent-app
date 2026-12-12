@@ -316,6 +316,40 @@ def _ensure_column(cur: Any, table: str, column: str, col_def: str) -> None:
         cur.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
 
 
+def _zapis_notifikaciu_vyjazdu(titulok: str, sprava: str, uroven: str = "INFO") -> None:
+    try:
+        with get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS notifikacie (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dopyt_id INTEGER,
+                    titulok TEXT,
+                    sprava TEXT,
+                    uroven TEXT DEFAULT 'INFO',
+                    precitane INTEGER DEFAULT 0,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            cur.execute(
+                """
+                INSERT INTO notifikacie (dopyt_id, titulok, sprava, uroven, precitane, created_at)
+                VALUES (NULL, ?, ?, ?, 0, ?)
+                """,
+                (
+                    str(titulok or "Dispečer výjazdov").strip(),
+                    str(sprava or "").strip(),
+                    str(uroven or "INFO").upper(),
+                    dt.datetime.now().isoformat(timespec="seconds"),
+                ),
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+
 def _init_vyjazdy_tabulku() -> None:
     try:
         init_all_tables()
@@ -484,27 +518,6 @@ class DispecerEngine:
                 f"Celkový čas dňa ({round(hod_v + cas_cesta_hod, 1):g} h vrátane cesty) presahuje limit {MAX_DENNY_LIMIT_HODIN:g} h."
             )
 
-        audit_res: dict[str, Any] = {}
-        if self.validator is not None and hasattr(self.validator, "audit_request"):
-            try:
-                res = self.validator.audit_request(
-                    surovy_text=f"{partner} {lokalita} {typ_sluzby} {d_str}",
-                    hodiny=hod_v,
-                    datum_obj=d_obj,
-                    service_type=typ_sluzby,
-                    krajina=kraj,
-                    vynimka_potvrdena=vynimka_potvrdena,
-                )
-                if isinstance(res, dict):
-                    audit_res = res
-                    if res.get("requires_override") and not vynimka_potvrdena:
-                        vyzaduje_vynimku = True
-                    for note in res.get("warnings") or []:
-                        if str(note or "").strip() and str(note).strip() not in varovania:
-                            varovania.append(str(note).strip())
-            except Exception:
-                pass
-
         chybajuce: list[str] = []
         if not str(partner or "").strip() and not str(lokalita or "").strip():
             chybajuce.append("partner / lokalita")
@@ -513,14 +526,51 @@ class DispecerEngine:
         if km_tam <= 0 and not str(lokalita or "").strip():
             chybajuce.append("vzdialenosť / lokalita")
 
+        audit_res: dict[str, Any] = {}
+        if self.validator is not None:
+            try:
+                kluc_vynimky = f"{d_str}|{(partner or lokalita).strip()}|{typ_sluzby}|{kraj}"
+                if vynimka_potvrdena and hasattr(self.validator, "zaznamenaj_rozhodnutie_super_bossa"):
+                    self.validator.zaznamenaj_rozhodnutie_super_bossa(kluc_vynimky, schvalene=True)
+                if hasattr(self.validator, "audit_request"):
+                    res = self.validator.audit_request(
+                        surovy_text=f"{partner} {lokalita} {typ_sluzby} {d_str}",
+                        hodiny=hod_v,
+                        datum_obj=d_obj,
+                        service_type=typ_sluzby,
+                        krajina=kraj,
+                        hodiny_cesta=cas_cesta_hod,
+                        km=km_spolu,
+                        ubytovanie_eur=ubyt_suma,
+                        odmena_eur=celkova_suma,
+                        ulozit_log=False,
+                        vynimka_potvrdena=vynimka_potvrdena,
+                        komplet_spracovane=bool(komplet_odsúhlasene and not chybajuce),
+                        partner_nazov=str(partner or lokalita or "").strip(),
+                        ma_datum=True,
+                        cas_zaciatku=cas_t,
+                    )
+                    if isinstance(res, dict):
+                        audit_res = res
+                        if res.get("requires_override") and not vynimka_potvrdena:
+                            vyzaduje_vynimku = True
+                        for note in res.get("warnings") or []:
+                            if str(note or "").strip() and str(note).strip() not in varovania:
+                                varovania.append(str(note).strip())
+                        for sp in res.get("spojenia") or []:
+                            if str(sp or "").strip() and str(sp).strip() not in varovania:
+                                varovania.append(str(sp).strip())
+            except Exception:
+                pass
+
         kriza = je_krizovy_text(f"{partner} {lokalita} {typ_sluzby}")
         semafor = vyhodnot_zonu_semafora(
             chybajuce_udaje=chybajuce,
-            je_kriza=kriza,
+            je_kriza=kriza and not vynimka_potvrdena,
             vyzaduje_vynimku=vyzaduje_vynimku,
             vynimka_potvrdena=vynimka_potvrdena,
             komplet_spracovane=bool(
-                komplet_odsúhlasene and not chybajuce and not kriza and not (vyzaduje_vynimku and not vynimka_potvrdena)
+                komplet_odsúhlasene and not chybajuce and not (kriza and not vynimka_potvrdena) and not (vyzaduje_vynimku and not vynimka_potvrdena)
             ),
         )
 
@@ -704,6 +754,11 @@ class DispecerEngine:
                     except Exception as exc:
                         stav_zapisu = "ČAKÁ_NA_GCAL_SYNC"
                         sprava = f"Záznam uložený lokálne, sync do Google Kalendára čaká: {exc}"
+                        _zapis_notifikaciu_vyjazdu(
+                            titulok=f"GCAL sync čaká ({blok.get('miesto_vykonu') or 'Výjazd'})",
+                            sprava=sprava,
+                            uroven="VAROVANIE",
+                        )
 
         if not event_id:
             event_id = f"gcal-{dedup_key}"
@@ -727,6 +782,13 @@ class DispecerEngine:
                     )
                     """
                 )
+                _ensure_column(cur, "gcal_vazby", "vyjazd_id", "INTEGER")
+                _ensure_column(cur, "gcal_vazby", "datum_akcie", "TEXT")
+                _ensure_column(cur, "gcal_vazby", "navrhovany_odchod", "TEXT")
+                _ensure_column(cur, "gcal_vazby", "blok_od", "TEXT")
+                _ensure_column(cur, "gcal_vazby", "blok_do", "TEXT")
+                _ensure_column(cur, "gcal_vazby", "stav", "TEXT")
+                _ensure_column(cur, "gcal_vazby", "vytvorene", "TEXT")
                 cur.execute(
                     """
                     INSERT OR REPLACE INTO gcal_vazby (
@@ -761,6 +823,18 @@ class DispecerEngine:
 
 def _zapis_do_dopytov_a_faktur(vypocet: dict[str, Any], stav: str, poznamka: str) -> None:
     teraz = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+    partner_val = str(vypocet.get("partner") or vypocet.get("lokalita") or "").strip()
+    lokalita_val = str(vypocet.get("lokalita") or partner_val).strip()
+    sluzba_val = str(vypocet.get("typ_sluzby") or "Supervízia").strip()
+    datum_val = str(vypocet.get("datum_vyjazdu") or dt.date.today().isoformat()).strip()
+    kraj_val = str(vypocet.get("krajina") or "SR").strip()
+    mena_val = str(vypocet.get("mena") or "EUR").strip()
+    hod_val = _cislo(vypocet.get("hodiny_sluzby"), 0.0)
+    km_val = _cislo(vypocet.get("km_spolu"), 0.0)
+    suma_val = _cislo(vypocet.get("celkova_suma"), 0.0)
+    zona_val = str(vypocet.get("zona") or ZONA_ZLTA).strip()
+    text_val = poznamka or f"Výjazd {partner_val} ({datum_val})"
+
     try:
         with get_connection() as conn:
             cur = conn.cursor()
@@ -768,89 +842,127 @@ def _zapis_do_dopytov_a_faktur(vypocet: dict[str, Any], stav: str, poznamka: str
                 """
                 CREATE TABLE IF NOT EXISTS dopyty (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    datum_vytvorenia TEXT,
-                    odosielatel TEXT,
-                    predmet TEXT,
-                    text TEXT,
-                    stav TEXT DEFAULT 'ROZPRACOVANÉ',
-                    org TEXT,
+                    partner TEXT,
                     miesto TEXT,
-                    celkova_suma REAL DEFAULT 0.0,
+                    sluzby TEXT,
+                    datum_akcie TEXT,
                     hodiny REAL DEFAULT 0.0,
+                    km REAL DEFAULT 0.0,
+                    celkova_suma REAL DEFAULT 0.0,
                     mena TEXT DEFAULT 'EUR',
                     krajina TEXT DEFAULT 'SR',
-                    datum_akcie TEXT,
-                    sluzby TEXT,
-                    km REAL DEFAULT 0.0,
-                    poznamka TEXT
+                    kanal TEXT DEFAULT 'dispecer',
+                    zona TEXT DEFAULT 'ŽLTÁ',
+                    stav TEXT DEFAULT 'ROZPRACOVANÉ',
+                    zoznam TEXT DEFAULT 'Fa',
+                    vynimka_potvrdena INTEGER DEFAULT 0,
+                    text_spravy TEXT,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
                 )
                 """
             )
+            _ensure_column(cur, "dopyty", "partner", "TEXT")
+            _ensure_column(cur, "dopyty", "miesto", "TEXT")
+            _ensure_column(cur, "dopyty", "sluzby", "TEXT")
+            _ensure_column(cur, "dopyty", "datum_akcie", "TEXT")
+            _ensure_column(cur, "dopyty", "hodiny", "REAL DEFAULT 0.0")
+            _ensure_column(cur, "dopyty", "km", "REAL DEFAULT 0.0")
+            _ensure_column(cur, "dopyty", "celkova_suma", "REAL DEFAULT 0.0")
+            _ensure_column(cur, "dopyty", "mena", "TEXT DEFAULT 'EUR'")
+            _ensure_column(cur, "dopyty", "krajina", "TEXT DEFAULT 'SR'")
+            _ensure_column(cur, "dopyty", "kanal", "TEXT DEFAULT 'dispecer'")
+            _ensure_column(cur, "dopyty", "zona", "TEXT DEFAULT 'ŽLTÁ'")
+            _ensure_column(cur, "dopyty", "stav", "TEXT DEFAULT 'ROZPRACOVANÉ'")
+            _ensure_column(cur, "dopyty", "zoznam", "TEXT DEFAULT 'Fa'")
+            _ensure_column(cur, "dopyty", "text_spravy", "TEXT")
+
             cur.execute(
                 """
                 INSERT INTO dopyty (
-                    datum_vytvorenia, odosielatel, predmet, text, stav,
-                    org, miesto, celkova_suma, hodiny, mena, krajina,
-                    datum_akcie, sluzby, km, poznamka
+                    partner, miesto, sluzby, datum_akcie, hodiny, km, celkova_suma,
+                    mena, krajina, kanal, zona, stav, zoznam, text_spravy, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'dispecer', ?, ?, 'Fa', ?, ?, ?)
                 """,
                 (
-                    teraz,
-                    "Dispečer výjazdov",
-                    f"{vypocet.get('typ_sluzby')} – {vypocet.get('lokalita')}",
-                    poznamka or f"Výjazd {vypocet.get('partner')} ({vypocet.get('datum_vyjazdu')})",
+                    partner_val,
+                    lokalita_val,
+                    sluzba_val,
+                    datum_val,
+                    hod_val,
+                    km_val,
+                    suma_val,
+                    mena_val,
+                    kraj_val,
+                    zona_val,
                     stav,
-                    vypocet.get("partner"),
-                    vypocet.get("lokalita"),
-                    _cislo(vypocet.get("celkova_suma"), 0.0),
-                    _cislo(vypocet.get("hodiny_sluzby"), 0.0),
-                    vypocet.get("mena"),
-                    vypocet.get("krajina"),
-                    vypocet.get("datum_vyjazdu"),
-                    vypocet.get("typ_sluzby"),
-                    _cislo(vypocet.get("km_spolu"), 0.0),
-                    poznamka,
+                    text_val,
+                    teraz,
+                    teraz,
                 ),
             )
+
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS vnutorne_faktury (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    datum_generovania TEXT,
-                    entita TEXT,
-                    odberatel TEXT,
-                    popis_sluzieb TEXT,
-                    suma_celkom REAL DEFAULT 0.0,
+                    dopyt_id INTEGER,
+                    partner TEXT,
+                    sluzby TEXT,
+                    datum_akcie TEXT,
+                    hodiny REAL DEFAULT 0.0,
+                    km REAL DEFAULT 0.0,
+                    suma REAL DEFAULT 0.0,
                     mena TEXT DEFAULT 'EUR',
-                    stav_podkladu TEXT,
-                    zona TEXT DEFAULT 'ŽLTÁ'
+                    krajina TEXT DEFAULT 'SR',
+                    parovaci_kluc TEXT,
+                    stav TEXT DEFAULT 'PRIPRAVENE',
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
                 )
                 """
             )
+            _ensure_column(cur, "vnutorne_faktury", "partner", "TEXT")
+            _ensure_column(cur, "vnutorne_faktury", "sluzby", "TEXT")
+            _ensure_column(cur, "vnutorne_faktury", "datum_akcie", "TEXT")
+            _ensure_column(cur, "vnutorne_faktury", "hodiny", "REAL DEFAULT 0.0")
+            _ensure_column(cur, "vnutorne_faktury", "km", "REAL DEFAULT 0.0")
+            _ensure_column(cur, "vnutorne_faktury", "suma", "REAL DEFAULT 0.0")
+            _ensure_column(cur, "vnutorne_faktury", "mena", "TEXT DEFAULT 'EUR'")
+            _ensure_column(cur, "vnutorne_faktury", "krajina", "TEXT DEFAULT 'SR'")
+            _ensure_column(cur, "vnutorne_faktury", "parovaci_kluc", "TEXT")
+            _ensure_column(cur, "vnutorne_faktury", "stav", "TEXT DEFAULT 'PRIPRAVENE'")
+
             popis = (
-                f"{vypocet.get('typ_sluzby')} ({_cislo(vypocet.get('hodiny_sluzby'), 0.0):g} h) + "
-                f"cestovné ({_cislo(vypocet.get('km_spolu'), 0.0):g} km) + stravné + ubytovanie"
+                f"{sluzba_val} ({hod_val:g} h) + "
+                f"cestovné ({km_val:g} km) + stravné + ubytovanie"
             )
-            cur.execute(
-                """
-                INSERT INTO vnutorne_faktury (
-                    datum_generovania, entita, odberatel, popis_sluzieb,
-                    suma_celkom, mena, stav_podkladu, zona
+            par_kluc = hashlib.sha256(
+                f"vyjazd|{datum_val}|{partner_val}|{sluzba_val}|{suma_val}".encode("utf-8")
+            ).hexdigest()[:24]
+            cur.execute("SELECT id FROM vnutorne_faktury WHERE parovaci_kluc = ?", (par_kluc,))
+            exist = cur.fetchone()
+            if exist:
+                cur.execute(
+                    """
+                    UPDATE vnutorne_faktury
+                    SET partner = ?, sluzby = ?, datum_akcie = ?, hodiny = ?, km = ?,
+                        suma = ?, mena = ?, krajina = ?, stav = ?
+                    WHERE id = ?
+                    """,
+                    (partner_val, popis, datum_val, hod_val, km_val, suma_val, mena_val, kraj_val, stav, exist[0]),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    teraz,
-                    vypocet.get("entita"),
-                    vypocet.get("partner") or vypocet.get("lokalita"),
-                    popis,
-                    _cislo(vypocet.get("celkova_suma"), 0.0),
-                    vypocet.get("mena"),
-                    stav,
-                    vypocet.get("zona"),
-                ),
-            )
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO vnutorne_faktury (
+                        dopyt_id, partner, sluzby, datum_akcie, hodiny, km,
+                        suma, mena, krajina, parovaci_kluc, stav, created_at
+                    )
+                    VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (partner_val, popis, datum_val, hod_val, km_val, suma_val, mena_val, kraj_val, par_kluc, stav, teraz),
+                )
             conn.commit()
     except Exception:
         pass
@@ -1080,8 +1192,8 @@ def render() -> None:
         location=blok["miesto_vykonu"],
         details=blok["popis"],
         organization=blok["organizacia"],
-        travel_hours=round(vypocet["cas_cesta_hod"] / 2.0, 2) if spatocna_vyj else vypocet["cas_cesta_hod"],
-        return_hours=round(vypocet["cas_cesta_hod"] / 2.0, 2) if spatocna_vyj else 0.0,
+        travel_hours=round(vypocet["cas_cesta_hod"] / 2.0, 2) if spatocna_cesta else vypocet["cas_cesta_hod"],
+        return_hours=round(vypocet["cas_cesta_hod"] / 2.0, 2) if spatocna_cesta else 0.0,
         blokovat_cely_blok=True,
     )
     b2.link_button("📅 Otvoriť v Google Kalendári", gcal_url, use_container_width=True)
