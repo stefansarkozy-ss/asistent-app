@@ -24,6 +24,8 @@ from dirigent import (
 )
 from pravidla import (
     LEGISLATIVA,
+    ZONA_CERVENA,
+    ZONA_ORANZOVA,
     ZONA_ZLTA,
     _cislo,
     ako_datum,
@@ -75,7 +77,6 @@ st.markdown(
     [data-testid="stSidebar"] div[data-testid="stMarkdownContainer"] {
         color: #f8fafc !important;
     }
-    /* Tlačidlá v hlavnej časti (okrem primárnych) */
     [data-testid="stAppViewContainer"] .stButton > button,
     [data-testid="stAppViewContainer"] button[kind="secondary"] {
         background-color: #1e293b !important;
@@ -93,7 +94,6 @@ st.markdown(
         border-color: #38bdf8 !important;
         color: #ffffff !important;
     }
-    /* Primárne tlačidlá */
     [data-testid="stAppViewContainer"] .stButton > button[kind="primary"],
     [data-testid="stAppViewContainer"] button[kind="primary"] {
         background: linear-gradient(135deg, #0284c7 0%, #1d4ed8 100%) !important;
@@ -105,7 +105,6 @@ st.markdown(
     [data-testid="stAppViewContainer"] .stButton > button[kind="primary"] * {
         color: #ffffff !important;
     }
-    /* Tlačidlá v bočnom paneli */
     [data-testid="stSidebar"] .stButton > button {
         background-color: #1e293b !important;
         color: #f8fafc !important;
@@ -119,7 +118,6 @@ st.markdown(
         color: #ffffff !important;
         border: none !important;
     }
-    /* Karty a metriky */
     [data-testid="stVerticalBlockBorderWrapper"] {
         background-color: #ffffff !important;
         border-radius: 12px !important;
@@ -133,12 +131,10 @@ st.markdown(
         border: 1px solid #e2e8f0 !important;
         box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04) !important;
     }
-    /* Kontrast textu pri checkboxe (Human-in-the-Loop potvrdenie výnimky) */
     [data-testid="stAppViewContainer"] [data-testid="stCheckbox"] label p {
         color: #0f172a !important;
         font-weight: 600 !important;
     }
-    /* Kompaktnejší stavový blok v bočnom paneli */
     .etien-sidebar-status {
         background: rgba(15, 23, 42, 0.65);
         border: 1px solid rgba(56, 189, 248, 0.28);
@@ -205,7 +201,7 @@ def _ziskaj_sluzby_moznosti() -> list[str]:
 
 
 def _normalizuj_jednu_sluzbu(cast: str, predvolena: str = "Iné") -> str:
-    """Premapuje skratku (SS, SI, KI, V, K) alebo názov služby na prehľadný tvar."""
+    """Premapuje skratku (SS, SI, KI, V, K, Iné) alebo názov služby na prehľadný tvar."""
     raw = str(cast or "").strip()
     if not raw:
         return predvolena
@@ -230,7 +226,7 @@ def _normalizuj_jednu_sluzbu(cast: str, predvolena: str = "Iné") -> str:
     return raw
 
 
-def _rozpoznaj_sluzbu_zo_skratky_alebo_textu(text: str, predvolena: str = "Supervízia") -> str:
+def _rozpoznaj_sluzbu_zo_skratky_alebo_textu(text: str, predvolena: str = "Individuálna supervízia (SI)") -> str:
     """Rozpozná SS, SI, KI, V, K aj kombinácie cez '+' a zachová vlastný názov/kombináciu."""
     raw = str(text or "").strip()
     if not raw:
@@ -262,19 +258,26 @@ def _zakladna_sluzba_pre_cennik(sluzba_text: str) -> str:
     return "Supervízia"
 
 
-def _vypocitaj_cennikovu_odmenu(sluzba_text: str, hodiny: float, krajina_kod: str, km_vstup: float = 0.0) -> float:
-    """Vypočíta orientačnú odmenu podľa cenníka SR/ČR a počtu hodín."""
+def _vypocitaj_cennikovu_odmenu(sluzba_text: str, hodiny: float, krajina_kod: str) -> float:
+    """Vypočíta orientačnú odmenu podľa cenníka SR/ČR (pri '+' použije najvyššiu sadzbu)."""
     hod_c = max(0.0, _cislo(hodiny, 0.0))
     if hod_c <= 0.0:
         return 0.0
-    kat = _zakladna_sluzba_pre_cennik(sluzba_text)
-    sadzba = sadzba_za_hodinu(kat, krajina_kod)
     if "+" in str(sluzba_text or ""):
         casti = [c.strip() for c in str(sluzba_text).split("+") if c.strip()]
-        if len(casti) > 1:
-            sadzby = [sadzba_za_hodinu(_zakladna_sluzba_pre_cennik(c), krajina_kod) for c in casti]
-            sadzba = max(sadzby) if sadzby else sadzba
+        sadzby = [sadzba_za_hodinu(_zakladna_sluzba_pre_cennik(c), krajina_kod) for c in casti]
+        sadzba = max(sadzby) if sadzby else sadzba_za_hodinu(_zakladna_sluzba_pre_cennik(sluzba_text), krajina_kod)
+    else:
+        sadzba = sadzba_za_hodinu(_zakladna_sluzba_pre_cennik(sluzba_text), krajina_kod)
     return round(hod_c * sadzba, 2)
+
+
+def _aktualna_krajina_kod() -> str:
+    volba = str(st.session_state.get("form_krajina_sel") or "").strip()
+    if volba in {"SR", "ČR"}:
+        return volba
+    miesto = str(st.session_state.get("form_miesto") or st.session_state.get("cmd_dotaz_in") or "").strip()
+    return kod_krajiny(miesto) if miesto else "SR"
 
 
 def prehraj_zvuk_vynimky(zapnute: bool) -> None:
@@ -307,6 +310,7 @@ def _zostav_prediktivny_navrh(
     dotaz_text: str,
     vybrana_sluzba: str,
     sluzby_moznosti: list[str],
+    preferovana_krajina: str | None = None,
 ) -> dict[str, Any] | None:
     """Vyhľadá návrh z prediktívnej pamäte partnerov alebo kontextu lokality a cenníka."""
     cisty = str(dotaz_text or "").strip()
@@ -315,13 +319,13 @@ def _zostav_prediktivny_navrh(
 
     rozpoznana_sluzba = _rozpoznaj_sluzbu_zo_skratky_alebo_textu(
         cisty,
-        predvolena=vybrana_sluzba if vybrana_sluzba in sluzby_moznosti else "Supervízia",
+        predvolena=vybrana_sluzba if vybrana_sluzba in sluzby_moznosti else "Individuálna supervízia (SI)",
     )
     odporucanie = conductor.recommend_for_partner(cisty)
     if isinstance(odporucanie, dict) and odporucanie:
-        raw_sl = str(odporucanie.get("sluzba") or rozpoznana_sluzba or "Supervízia").strip()
+        raw_sl = str(odporucanie.get("sluzba") or rozpoznana_sluzba).strip()
         sluzba_out = _rozpoznaj_sluzbu_zo_skratky_alebo_textu(raw_sl, predvolena=rozpoznana_sluzba)
-        kraj_out = kod_krajiny(odporucanie.get("krajina") or cisty)
+        kraj_out = preferovana_krajina if preferovana_krajina in {"SR", "ČR"} else kod_krajiny(odporucanie.get("krajina") or cisty)
         hod_out = max(0.5, min(24.0, _cislo(odporucanie.get("hodiny"), 6.0)))
         km_out = max(0.0, _cislo(odporucanie.get("km"), 0.0))
         nakl_out = vypocitaj_naklady(kraj_out, _zakladna_sluzba_pre_cennik(sluzba_out), hod_out, km_out, spatocna=False)
@@ -332,7 +336,7 @@ def _zostav_prediktivny_navrh(
         ubyt_out = max(0.0, _cislo(odporucanie.get("ubytovanie_eur"), 0.0))
         odmena_out = _cislo(odporucanie.get("odmena"), 0.0)
         if odmena_out <= 0.0:
-            odmena_out = _vypocitaj_cennikovu_odmenu(sluzba_out, hod_out, kraj_out, km_out)
+            odmena_out = _vypocitaj_cennikovu_odmenu(sluzba_out, hod_out, kraj_out)
         return {
             "partner": str(odporucanie.get("partner") or cisty).strip(),
             "sluzba": sluzba_out,
@@ -342,16 +346,16 @@ def _zostav_prediktivny_navrh(
             "ubytovanie_eur": ubyt_out,
             "odmena": round(odmena_out, 2),
             "krajina": kraj_out,
-            "mena": str(odporucanie.get("mena") or LEGISLATIVA[kraj_out]["mena"]),
+            "mena": LEGISLATIVA[kraj_out]["mena"],
             "zdroj": str(odporucanie.get("zdroj") or "prediktívna pamäť"),
         }
 
     kontext_cmd = rozpoznej_kontext_lokality(cisty)
-    kraj_cmd = kod_krajiny(kontext_cmd.get("krajina") or cisty)
+    kraj_cmd = preferovana_krajina if preferovana_krajina in {"SR", "ČR"} else kod_krajiny(kontext_cmd.get("krajina") or cisty)
     km_cmd = float(kontext_cmd.get("km_tam") or 0.0)
     hod_cmd = 6.0
     nakl_cmd = vypocitaj_naklady(kraj_cmd, _zakladna_sluzba_pre_cennik(rozpoznana_sluzba), hod_cmd, km_cmd, spatocna=False)
-    odmena_cmd = _vypocitaj_cennikovu_odmenu(rozpoznana_sluzba, hod_cmd, kraj_cmd, km_cmd)
+    odmena_cmd = _vypocitaj_cennikovu_odmenu(rozpoznana_sluzba, hod_cmd, kraj_cmd)
     return {
         "partner": cisty,
         "sluzba": rozpoznana_sluzba,
@@ -372,20 +376,22 @@ def _aplikuj_navrh_do_policok_karty(
     aktualizuj_miesto: bool = True,
     aktualizuj_cmd_sluzbu: bool = False,
 ) -> None:
-    """Zapíše prediktívny návrh do session_state bezpečne (pred vykreslením widgetov)."""
-    sluzba_v = str(navrh.get("sluzba") or "Supervízia").strip()
+    """Zapíše prediktívny návrh do session_state bezpečne pred vykreslením widgetov."""
+    sluzba_v = str(navrh.get("sluzba") or "Individuálna supervízia (SI)").strip()
     if sluzba_v and sluzba_v not in sluzby_moznosti and "+" not in sluzba_v:
         extra = st.session_state.setdefault(CUSTOM_SERVICES_KEY, [])
         if sluzba_v not in extra:
             extra.append(sluzba_v)
 
+    kraj_v = kod_krajiny(navrh.get("krajina") or "SR")
     st.session_state["cmd_odporucanie"] = navrh
+    st.session_state["form_krajina_sel"] = kraj_v
     if aktualizuj_cmd_sluzbu and sluzba_v in _ziskaj_sluzby_moznosti():
         st.session_state["cmd_sluzba_in"] = sluzba_v
     st.session_state["form_sluzba"] = sluzba_v
     if aktualizuj_miesto and navrh.get("partner"):
         st.session_state["form_miesto"] = str(navrh["partner"]).strip()
-    st.session_state["form_odmena"] = max(0.0, _cislo(navrh.get("odmena"), 300.0))
+    st.session_state["form_odmena"] = max(0.0, _cislo(navrh.get("odmena"), 330.0))
     st.session_state["form_hodiny"] = max(0.0, min(24.0, _cislo(navrh.get("hodiny"), 6.0)))
     st.session_state["form_cesta"] = max(0.0, min(24.0, _cislo(navrh.get("cas_cesta_h"), 1.5)))
     st.session_state["form_km"] = max(0.0, _cislo(navrh.get("km"), 0.0))
@@ -394,7 +400,7 @@ def _aplikuj_navrh_do_policok_karty(
         f"🧠 Prediktívna pamäť ({navrh.get('zdroj', 'história')}): "
         f"<strong>{navrh.get('partner')}</strong> • {navrh.get('sluzba')} • "
         f"{_cislo(navrh.get('hodiny'), 6.0):g} h • {_cislo(navrh.get('km'), 0.0):g} km • "
-        f"{peniaze(_cislo(navrh.get('odmena'), 0.0), str(navrh.get('mena') or 'EUR'))}"
+        f"{peniaze(_cislo(navrh.get('odmena'), 0.0), str(navrh.get('mena') or LEGISLATIVA[kraj_v]['mena']))}"
     )
 
 
@@ -405,8 +411,8 @@ def prenes_dopyt_do_etien_command(polozka: dict[str, Any], prepni_na_mostik: boo
     info = LEGISLATIVA.get(kraj, LEGISLATIVA["SR"])
     hod = max(0.0, _cislo(d.get("hodiny"), 6.0))
     km_v = max(0.0, _cislo(d.get("km"), 0.0))
-    sluzba_raw = str(d.get("sluzby") or d.get("sluzba") or "Supervízia").strip()
-    sluzba_norm = _rozpoznaj_sluzbu_zo_skratky_alebo_textu(sluzba_raw, predvolena="Supervízia")
+    sluzba_raw = str(d.get("sluzby") or d.get("sluzba") or "Individuálna supervízia (SI)").strip()
+    sluzba_norm = _rozpoznaj_sluzbu_zo_skratky_alebo_textu(sluzba_raw, predvolena="Individuálna supervízia (SI)")
     nakl = vypocitaj_naklady(
         krajina=kraj,
         sluzba=_zakladna_sluzba_pre_cennik(sluzba_norm),
@@ -419,7 +425,7 @@ def prenes_dopyt_do_etien_command(polozka: dict[str, Any], prepni_na_mostik: boo
         0.0,
     )
     if suma_v <= 0.0:
-        suma_v = _vypocitaj_cennikovu_odmenu(sluzba_norm, hod, kraj, km_v)
+        suma_v = _vypocitaj_cennikovu_odmenu(sluzba_norm, hod, kraj)
 
     stav_txt = str(d.get("stav") or "").upper()
     vyn_potvrdena = bool(d.get("vynimka_potvrdena", False) or ("VÝNIMKA" in stav_txt) or ("VYNIMKA" in stav_txt))
@@ -459,7 +465,8 @@ def _aplikuj_predvyplnenie_etien_command(sluzby_moznosti: list[str]) -> None:
         return
 
     partner_val = str(prefill.get("miesto") or prefill.get("partner") or "").strip()
-    sluzba_val = _rozpoznaj_sluzbu_zo_skratky_alebo_textu(str(prefill.get("sluzba") or "Supervízia").strip())
+    kraj_val = kod_krajiny(prefill.get("krajina") or partner_val or "SR")
+    sluzba_val = _rozpoznaj_sluzbu_zo_skratky_alebo_textu(str(prefill.get("sluzba") or "Individuálna supervízia (SI)").strip())
     if sluzba_val and sluzba_val not in sluzby_moznosti and "+" not in sluzba_val:
         extra = st.session_state.setdefault(CUSTOM_SERVICES_KEY, [])
         if sluzba_val not in extra:
@@ -470,7 +477,7 @@ def _aplikuj_predvyplnenie_etien_command(sluzby_moznosti: list[str]) -> None:
     cesta_val = max(0.0, min(24.0, _cislo(prefill.get("cas_cesta_h"), 1.5)))
     km_val = max(0.0, _cislo(prefill.get("km"), 0.0))
     ubyt_val = max(0.0, _cislo(prefill.get("ubytovanie_eur"), 0.0))
-    odmena_val = max(0.0, _cislo(prefill.get("odmena"), 300.0))
+    odmena_val = max(0.0, _cislo(prefill.get("odmena"), _vypocitaj_cennikovu_odmenu(sluzba_val, hod_val, kraj_val)))
     vynimka_val = bool(prefill.get("vynimka_potvrdena", False))
 
     st.session_state["cmd_dotaz_in"] = partner_val
@@ -478,6 +485,7 @@ def _aplikuj_predvyplnenie_etien_command(sluzby_moznosti: list[str]) -> None:
         st.session_state["cmd_sluzba_in"] = sluzba_val
     st.session_state["cmd_datum_in"] = parsed_dt
     st.session_state["form_datum_akcie"] = parsed_dt
+    st.session_state["form_krajina_sel"] = kraj_val
     st.session_state["form_sluzba"] = sluzba_val
     st.session_state["form_miesto"] = partner_val
     st.session_state["form_odmena"] = odmena_val
@@ -486,7 +494,7 @@ def _aplikuj_predvyplnenie_etien_command(sluzby_moznosti: list[str]) -> None:
     st.session_state["form_km"] = km_val
     st.session_state["form_ubyt"] = ubyt_val
     st.session_state["chk_potvrd_vynimku"] = vynimka_val
-    st.session_state[LAST_AUTO_PARTNER_SIG_KEY] = f"cmd:{partner_val.lower()}|{sluzba_val}"
+    st.session_state[LAST_AUTO_PARTNER_SIG_KEY] = f"cmd:{partner_val.lower()}|{sluzba_val}|{kraj_val}"
     st.session_state["cmd_odporucanie"] = {
         "partner": partner_val,
         "sluzba": sluzba_val,
@@ -495,7 +503,7 @@ def _aplikuj_predvyplnenie_etien_command(sluzby_moznosti: list[str]) -> None:
         "cas_cesta_h": cesta_val,
         "ubytovanie_eur": ubyt_val,
         "odmena": odmena_val,
-        "krajina": str(prefill.get("krajina") or "SR"),
+        "krajina": kraj_val,
         "zdroj": "Prenos z dopytu",
     }
     st.session_state[ETIEN_COMMAND_PREFILL_APPLIED_KEY] = sig
@@ -538,15 +546,16 @@ def _on_cmd_partner_change() -> None:
     """Callback pred vykreslením widgetov: predvyplní kartu po zadaní partnera alebo skratky."""
     moznosti = _ziskaj_sluzby_moznosti()
     cisty = str(st.session_state.get("cmd_dotaz_in") or "").strip()
-    sluzba_akt = str(st.session_state.get("cmd_sluzba_in") or "Supervízia")
+    sluzba_akt = str(st.session_state.get("cmd_sluzba_in") or "Individuálna supervízia (SI)")
+    kraj_akt = str(st.session_state.get("form_krajina_sel") or "")
     if not cisty:
         st.session_state.pop(LAST_AUTO_PARTNER_INFO_KEY, None)
         return
-    sig = f"cmd:{cisty.lower()}|{sluzba_akt}"
+    sig = f"cmd:{cisty.lower()}|{sluzba_akt}|{kraj_akt}"
     if st.session_state.get(LAST_AUTO_PARTNER_SIG_KEY) == sig:
         return
     st.session_state[LAST_AUTO_PARTNER_SIG_KEY] = sig
-    navrh = _zostav_prediktivny_navrh(neuro, cisty, sluzba_akt, moznosti)
+    navrh = _zostav_prediktivny_navrh(neuro, cisty, sluzba_akt, moznosti, preferovana_krajina=None)
     if navrh:
         _aplikuj_navrh_do_policok_karty(
             navrh,
@@ -559,54 +568,57 @@ def _on_cmd_partner_change() -> None:
 def _on_cmd_sluzba_change() -> None:
     """Callback pri zmene služby v Etien-Command: zosúladí službu a cenníkovú odmenu."""
     sluzba_v = _rozpoznaj_sluzbu_zo_skratky_alebo_textu(
-        str(st.session_state.get("cmd_sluzba_in") or "Supervízia"),
-        predvolena="Supervízia",
+        str(st.session_state.get("cmd_sluzba_in") or "Individuálna supervízia (SI)"),
+        predvolena="Individuálna supervízia (SI)",
     )
     st.session_state["form_sluzba"] = sluzba_v
-    miesto_v = str(st.session_state.get("form_miesto") or st.session_state.get("cmd_dotaz_in") or "").strip()
     hod_v = max(0.0, _cislo(st.session_state.get("form_hodiny"), 6.0))
-    km_v = max(0.0, _cislo(st.session_state.get("form_km"), 0.0))
-    kraj_v = kod_krajiny(miesto_v)
+    kraj_v = _aktualna_krajina_kod()
     if hod_v > 0.0:
-        st.session_state["form_odmena"] = _vypocitaj_cennikovu_odmenu(sluzba_v, hod_v, kraj_v, km_v)
+        st.session_state["form_odmena"] = _vypocitaj_cennikovu_odmenu(sluzba_v, hod_v, kraj_v)
 
 
 def _on_form_sluzba_change() -> None:
     """Callback pri úprave služby alebo kombinácie '+' v karte dopytu: prepočíta cenníkovú odmenu."""
     sluzba_raw = str(st.session_state.get("form_sluzba") or "").strip()
-    sluzba_norm = _rozpoznaj_sluzbu_zo_skratky_alebo_textu(sluzba_raw, predvolena="Supervízia")
+    sluzba_norm = _rozpoznaj_sluzbu_zo_skratky_alebo_textu(sluzba_raw, predvolena="Individuálna supervízia (SI)")
     if sluzba_norm and sluzba_norm != sluzba_raw:
         st.session_state["form_sluzba"] = sluzba_norm
-    miesto_v = str(st.session_state.get("form_miesto") or "").strip()
     hod_v = max(0.0, _cislo(st.session_state.get("form_hodiny"), 6.0))
-    km_v = max(0.0, _cislo(st.session_state.get("form_km"), 0.0))
-    kraj_v = kod_krajiny(miesto_v)
+    kraj_v = _aktualna_krajina_kod()
     if hod_v > 0.0:
-        st.session_state["form_odmena"] = _vypocitaj_cennikovu_odmenu(sluzba_norm, hod_v, kraj_v, km_v)
+        st.session_state["form_odmena"] = _vypocitaj_cennikovu_odmenu(sluzba_norm, hod_v, kraj_v)
 
 
 def _on_form_hodiny_change() -> None:
     """Callback pri zmene hodín v karte dopytu: automaticky prepočíta odmenu podľa cenníka."""
-    sluzba_v = str(st.session_state.get("form_sluzba") or "Supervízia").strip()
-    miesto_v = str(st.session_state.get("form_miesto") or "").strip()
+    sluzba_v = str(st.session_state.get("form_sluzba") or "Individuálna supervízia (SI)").strip()
     hod_v = max(0.0, _cislo(st.session_state.get("form_hodiny"), 0.0))
-    km_v = max(0.0, _cislo(st.session_state.get("form_km"), 0.0))
-    kraj_v = kod_krajiny(miesto_v)
-    st.session_state["form_odmena"] = _vypocitaj_cennikovu_odmenu(sluzba_v, hod_v, kraj_v, km_v)
+    kraj_v = _aktualna_krajina_kod()
+    st.session_state["form_odmena"] = _vypocitaj_cennikovu_odmenu(sluzba_v, hod_v, kraj_v)
+
+
+def _on_form_krajina_change() -> None:
+    """Callback pri prepnutí SR / ČR: prepočíta odmenu podľa cenníka zvolenej krajiny."""
+    sluzba_v = str(st.session_state.get("form_sluzba") or "Individuálna supervízia (SI)").strip()
+    hod_v = max(0.0, _cislo(st.session_state.get("form_hodiny"), 6.0))
+    kraj_v = str(st.session_state.get("form_krajina_sel") or "SR")
+    if hod_v > 0.0:
+        st.session_state["form_odmena"] = _vypocitaj_cennikovu_odmenu(sluzba_v, hod_v, kraj_v)
 
 
 def _on_form_miesto_change() -> None:
     """Callback pred vykreslením widgetov: predvyplní polia karty pri priamej zmene miesta/partnera."""
     moznosti = _ziskaj_sluzby_moznosti()
     cisty = str(st.session_state.get("form_miesto") or "").strip()
-    sluzba_akt = str(st.session_state.get("form_sluzba") or "Supervízia")
+    sluzba_akt = str(st.session_state.get("form_sluzba") or "Individuálna supervízia (SI)")
     if not cisty:
         return
     sig = f"miesto:{cisty.lower()}|{sluzba_akt}"
     if st.session_state.get(LAST_AUTO_PARTNER_SIG_KEY) == sig:
         return
     st.session_state[LAST_AUTO_PARTNER_SIG_KEY] = sig
-    navrh = _zostav_prediktivny_navrh(neuro, cisty, sluzba_akt, moznosti)
+    navrh = _zostav_prediktivny_navrh(neuro, cisty, sluzba_akt, moznosti, preferovana_krajina=None)
     if navrh:
         _aplikuj_navrh_do_policok_karty(
             navrh,
@@ -912,7 +924,7 @@ if "Veliteľský mostík" in menu:
     # ==========================================
     with st.container(border=True):
         st.subheader("🎯 Etien-Command (Prediktívne vyplnenie karty dopytu)")
-        ec1, ec2, ec3 = st.columns([2, 1, 1])
+        ec1, ec2, ec3 = st.columns([2.2, 1.3, 1.0])
         cmd_dotaz = ec1.text_input(
             "Požiadavka / partner / skratka / trasa",
             value="",
@@ -931,7 +943,9 @@ if "Veliteľský mostík" in menu:
         b_cmd1, b_cmd2 = st.columns([1.2, 2.8])
         if b_cmd1.button("🔄 Obnoviť návrh z pamäte", key="btn_spravovat_etienom"):
             c_txt = str(cmd_dotaz or st.session_state.get("form_miesto") or "").strip()
-            navrh_manual = _zostav_prediktivny_navrh(neuro, c_txt, cmd_sluzba, sluzby_moznosti)
+            navrh_manual = _zostav_prediktivny_navrh(
+                neuro, c_txt, cmd_sluzba, sluzby_moznosti, preferovana_krajina=_aktualna_krajina_kod()
+            )
             if navrh_manual:
                 st.session_state[LAST_AUTO_PARTNER_SIG_KEY] = (
                     f"manual:{c_txt.lower()}|{cmd_sluzba}|{datetime.now().timestamp()}"
@@ -943,7 +957,7 @@ if "Veliteľský mostík" in menu:
                     aktualizuj_cmd_sluzbu=False,
                 )
                 st.rerun()
-        b_cmd2.caption("Skratky: SS = Skupinová supervízia, SI = Individuálna supervízia, KI = Krízová intervencia, V = Vzdelávanie, K = Konzultácia • Kombinácia cez '+' (napr. SI + KI)")
+        b_cmd2.caption("Skratky: SS = Skupinová supervízia, SI = Individuálna supervízia, KI = Krízová intervencia, V = Vzdelávanie, K = Konzultácia, Iné • Kombinácia cez '+' (napr. SI + KI)")
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Všetky dopyty", metriky.get("pocet_vsetky", 0))
@@ -954,14 +968,14 @@ if "Veliteľský mostík" in menu:
     odp = st.session_state.get("cmd_odporucanie") if isinstance(st.session_state.get("cmd_odporucanie"), dict) else {}
     with st.container(border=True):
         st.caption(
-            "PO & PIA Home Office • UT–ŠT 4–10h (ideál 5–8h) • Víkend: len vzdelávanie/supervízia • Čas na ceste, ubytovanie, cenník SR/ČR a spájanie výjazdov"
+            "PO & PIA Home Office • UT–ŠT 4–10h (ideál 5–8h) • Víkend: len vzdelávanie/supervízia • Čas na ceste, buffer, ubytovanie, cenník SR/ČR a spájanie výjazdov"
         )
         navrh_info_txt = str(st.session_state.get(LAST_AUTO_PARTNER_INFO_KEY) or "").strip()
         if navrh_info_txt:
             st.markdown(f'<div class="etien-memory-pill">{navrh_info_txt}</div>', unsafe_allow_html=True)
 
-        f1, f2, f3, f4 = st.columns(4)
-        form_datum = f1.date_input("Dátum akcie (RRRR-MM-DD)", value=cmd_datum, key="form_datum_akcie")
+        f1, f2, f3, f4, f5 = st.columns([1.15, 1.65, 1.65, 1.15, 0.85])
+        form_datum = f1.date_input("Dátum akcie", value=cmd_datum, key="form_datum_akcie")
 
         aktualna_form_sluzba = str(st.session_state.get("form_sluzba") or odp.get("sluzba") or cmd_sluzba).strip()
         if aktualna_form_sluzba and aktualna_form_sluzba not in sluzby_moznosti:
@@ -970,7 +984,7 @@ if "Veliteľský mostík" in menu:
             sluzby_pre_combo = sluzby_moznosti
 
         form_sluzba = f2.selectbox(
-            "Služba / skratka / kombinácia (+)",
+            "Služba / skratka / '+'",
             sluzby_pre_combo,
             key="form_sluzba",
             on_change=_on_form_sluzba_change,
@@ -981,23 +995,36 @@ if "Veliteľský mostík" in menu:
             key="form_miesto",
             on_change=_on_form_miesto_change,
         )
+        default_odmena_cennik = _vypocitaj_cennikovu_odmenu(
+            aktualna_form_sluzba,
+            max(0.0, _cislo(st.session_state.get("form_hodiny", odp.get("hodiny")), 6.0)),
+            kod_krajiny(st.session_state.get("form_krajina_sel") or odp.get("krajina") or form_miesto or "SR"),
+        )
         form_odmena = f4.number_input(
             "Plánovaná odmena",
             min_value=0.0,
             step=10.0,
-            value=max(0.0, _cislo(odp.get("odmena"), 300.0)),
+            value=max(0.0, _cislo(odp.get("odmena"), default_odmena_cennik)),
             key="form_odmena",
         )
+        if "form_krajina_sel" not in st.session_state:
+            st.session_state["form_krajina_sel"] = kod_krajiny(odp.get("krajina") or form_miesto or "SR")
+        kraj_kod = f5.selectbox(
+            "Krajina",
+            ["SR", "ČR"],
+            key="form_krajina_sel",
+            on_change=_on_form_krajina_change,
+        )
 
-        # Variabilné pridanie novej služby alebo kombinácie cez '+'
-        add_s1, add_s2, add_s3 = st.columns([2.0, 1.0, 2.0])
+        # Čistý riadok na pridanie vlastnej služby alebo kombinácie cez '+'
+        add_s1, add_s2, add_s3 = st.columns([2.2, 1.1, 1.7])
         nova_sluzba_input = add_s1.text_input(
-            "Vlastná služba alebo kombinácia (napr. SI + KI, Metasupervízia)",
+            "Vlastná služba alebo kombinácia (+)",
             value="",
-            placeholder="Zadajte názov alebo kombináciu cez +",
+            placeholder="napr. SI + KI, SS + V, Metasupervízia",
             key="input_nova_sluzba",
         )
-        if add_s2.button("➕ Uložiť službu", key="btn_pridaj_sluzbu"):
+        if add_s2.button("➕ Uložiť službu", key="btn_pridaj_sluzbu", use_container_width=True):
             c_nova = _rozpoznaj_sluzbu_zo_skratky_alebo_textu(nova_sluzba_input, predvolena="")
             if c_nova:
                 extra = st.session_state.setdefault(CUSTOM_SERVICES_KEY, [])
@@ -1006,19 +1033,19 @@ if "Veliteľský mostík" in menu:
                 st.session_state["form_sluzba"] = c_nova
                 st.session_state["input_nova_sluzba"] = ""
                 hod_akt = max(0.0, _cislo(st.session_state.get("form_hodiny"), 6.0))
-                km_akt = max(0.0, _cislo(st.session_state.get("form_km"), 0.0))
-                kraj_akt = kod_krajiny(st.session_state.get("form_miesto") or "")
                 if hod_akt > 0.0:
-                    st.session_state["form_odmena"] = _vypocitaj_cennikovu_odmenu(c_nova, hod_akt, kraj_akt, km_akt)
+                    st.session_state["form_odmena"] = _vypocitaj_cennikovu_odmenu(c_nova, hod_akt, kraj_kod)
                 st.rerun()
 
-        kontext_form = rozpoznej_kontext_lokality(f"{form_miesto} {form_sluzba}")
-        kraj_kod = kod_krajiny(odp.get("krajina") if odp.get("partner") == form_miesto else kontext_form["krajina"])
         mena_kod = LEGISLATIVA[kraj_kod]["mena"]
         sym_kod = LEGISLATIVA[kraj_kod]["symbol"]
-        mena_vstup = str(odp.get("mena") or mena_kod) if odp.get("partner") == form_miesto else mena_kod
         cennik_sadzba = sadzba_za_hodinu(_zakladna_sluzba_pre_cennik(form_sluzba), kraj_kod)
-        add_s3.caption(f"Cenník {kraj_kod}: {peniaze(cennik_sadzba, mena_kod)}/h (možno kedykoľvek ručne upraviť)")
+        add_s3.markdown(
+            f"<div style='padding-top: 1.65rem; font-size: 0.85rem; color: #334155;'>"
+            f"Cenník <strong>{kraj_kod}</strong>: <strong>{peniaze(cennik_sadzba, mena_kod)}/h</strong> (možno prepísať)"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
 
         n1, n2, n3, n4 = st.columns(4)
         form_hodiny = n1.number_input(
@@ -1054,6 +1081,8 @@ if "Veliteľský mostík" in menu:
         )
 
         potvrdena_vynimka = bool(st.session_state.get("chk_potvrd_vynimku", False))
+        ma_vyplneny_ciel = bool(str(form_miesto or "").strip())
+
         ekon = neuro.evaluate_schedule_and_economics(
             datum_str=form_datum.strftime("%Y-%m-%d"),
             sluzba_typ=_zakladna_sluzba_pre_cennik(form_sluzba),
@@ -1065,28 +1094,22 @@ if "Veliteľský mostík" in menu:
             krajina=kraj_kod,
             vynimka_potvrdena=potvrdena_vynimka,
             partner_nazov=form_miesto,
-            mena_vstupu=mena_vstup,
+            mena_vstupu=mena_kod,
         )
 
-        sem = ekon.get("semafor") or {}
-        st.markdown(
-            f"{sem.get('odznak', '🟡')} **Zóna: {sem.get('zona', ZONA_ZLTA)}** — "
-            f"**Čistý výnos (po priamych nákladoch):** {peniaze(ekon['cisty_vynos'], mena_kod)} | "
-            f"**Priame náklady (km + ubytovanie):** {peniaze(ekon['priame_naklady_spolu'], mena_kod)} | "
-            f"**Hodnota času na ceste:** {peniaze(ekon['hodnota_casu_cesta'], mena_kod)} | "
-            f"**Reálny hodinový výnos (vrátane cesty):** {peniaze(ekon['realny_hod_vynos'], mena_kod)}/h"
-        )
+        # Filtrujeme neopodstatnenú výnimku na nejednoznačnú supervíziu, ak je už zvolený konkrétny typ (SS/SI)
+        surove_vynimky = [str(v) for v in (ekon.get("vynimky") or []) if str(v).strip()]
+        je_konkretna_supervizia = any(tok in str(form_sluzba).lower() for tok in ("(si)", "(ss)", "individuáln", "skupinov"))
+        vynimky_filtrovane: list[str] = []
+        for v_str in surove_vynimky:
+            if je_konkretna_supervizia and "upresnite typ supervízie" in v_str.lower():
+                continue
+            vynimky_filtrovane.append(v_str)
 
-        spojenia = neuro.suggest_trip_bundling(form_datum.strftime("%Y-%m-%d"), form_miesto)
-        if spojenia:
-            st.info("🔗 **Spájanie výjazdov / prepojenie:** " + " | ".join(spojenia))
-
-        # Zjednotenie odporúčaného doplatku na jedinú konzistentnú hodnotu
         doplatok_val = _cislo(ekon.get("odporucany_doplatok"), 0.0)
         doplatok_txt = peniaze(doplatok_val, mena_kod)
         vynimky_ciste: list[str] = []
-        for v in ekon.get("vynimky") or []:
-            v_str = str(v)
+        for v_str in vynimky_filtrovane:
             if doplatok_val > 0 and ("odporúčaná úprava" in v_str.lower() or "doplatok" in v_str.lower()):
                 v_str = re.sub(
                     r"(odporúčaná\s+úprava/doplatok:\s*)\+?[0-9\s.,]+\s*(?:€|EUR|Kč|CZK)",
@@ -1095,6 +1118,44 @@ if "Veliteľský mostík" in menu:
                     flags=re.IGNORECASE,
                 )
             vynimky_ciste.append(v_str)
+
+        # Spresnenie zóny semafora: prázdny cieľ bez krízy nehodíme do červenej
+        je_kriza_stav = bool(ekon.get("je_kriza"))
+        ma_realnu_vynimku = bool(vynimky_ciste)
+        if not ma_vyplneny_ciel and not je_kriza_stav:
+            zobrazena_zona = ZONA_ORANZOVA
+            zobrazeny_odznak = "🟠"
+        elif je_kriza_stav or (ma_realnu_vynimku and not potvrdena_vynimka):
+            zobrazena_zona = ZONA_CERVENA
+            zobrazeny_odznak = "🔴"
+        else:
+            zobrazena_zona = str((ekon.get("semafor") or {}).get("zona") or ZONA_ZLTA)
+            if zobrazena_zona == ZONA_CERVENA and not ma_realnu_vynimku:
+                zobrazena_zona = ZONA_ZLTA
+            zobrazeny_odznak = "🟢" if zobrazena_zona == "ZELENÁ" else ("🟠" if zobrazena_zona == ZONA_ORANZOVA else "🟡")
+
+        st.markdown(
+            f"{zobrazeny_odznak} **Zóna: {zobrazena_zona}** — "
+            f"**Čistý výnos (po priamych nákladoch):** {peniaze(ekon['cisty_vynos'], mena_kod)} | "
+            f"**Priame náklady (km + ubytovanie):** {peniaze(ekon['priame_naklady_spolu'], mena_kod)} | "
+            f"**Hodnota času na ceste:** {peniaze(ekon['hodnota_casu_cesta'], mena_kod)} | "
+            f"**Reálny hodinový výnos (vrátane cesty):** {peniaze(ekon['realny_hod_vynos'], mena_kod)}/h"
+        )
+
+        # Dekompresný buffer a odhad celkového časového okna
+        celkove_okno_h = round(max(0.0, _cislo(form_hodiny, 0.0)) + max(0.0, _cislo(form_cesta, 0.0)), 1)
+        buffer_min = 45 if (celkove_okno_h >= 6.0 or "ki" in str(form_sluzba).lower() or "kríz" in str(form_sluzba).lower()) else 30
+        st.caption(
+            f"⏱️ Celkové časové okno s presunom: **{celkove_okno_h:g} h** • "
+            f"Odporúčaný dekompresný buffer po akcii: **{buffer_min} min** na zápis a psychohygienu."
+        )
+
+        spojenia = neuro.suggest_trip_bundling(form_datum.strftime("%Y-%m-%d"), form_miesto)
+        if spojenia:
+            st.info("🔗 **Spájanie výjazdov / prepojenie:** " + " | ".join(spojenia))
+
+        if not ma_vyplneny_ciel:
+            st.caption("🟠 Chýba cieľ alebo partner — doplňte názov organizácie, skratku alebo lokalitu.")
 
         if vynimky_ciste:
             prehraj_zvuk_vynimky(zvuk_vynimky)
@@ -1106,24 +1167,29 @@ if "Veliteľský mostík" in menu:
                 f"Odporúčaná úprava / príplatok na dorovnanie efektivity: +{doplatok_txt} (alebo presun na UT–ŠT / spojenie trás)."
             )
 
+        vyzaduje_schvalenie_efektivne = bool(ma_realnu_vynimku or ekon.get("vyzaduje_schvalenie"))
         potvrdena_vynimka_val = False
-        if ekon["vyzaduje_schvalenie"]:
+        if vyzaduje_schvalenie_efektivne and ma_realnu_vynimku:
             potvrdena_vynimka_val = st.checkbox(
                 "Potvrdzujem túto výnimku (posledné slovo mám ja – Human-in-the-Loop)",
                 value=potvrdena_vynimka,
                 key="chk_potvrd_vynimku",
             )
 
+        blokovane_bez_potvrdenia = bool(ma_realnu_vynimku and not potvrdena_vynimka_val)
+
         if st.button("💾 Zapísať dopyt / výjazd", type="primary", use_container_width=True, key="btn_uloz_dopyt_mostik"):
-            if not str(form_miesto or "").strip():
+            if not ma_vyplneny_ciel:
                 st.error("Zadajte cieľ, partnera alebo región.")
-            elif ekon["vyzaduje_schvalenie"] and not potvrdena_vynimka_val:
+            elif blokovane_bez_potvrdenia:
                 st.error("Tento záznam vyžaduje výnimku – zaškrtnite potvrdenie výnimky (posledné slovo máte vy).")
             else:
                 stav_zapisu = "SCHVÁLENÉ (VÝNIMKA)" if potvrdena_vynimka_val else "SCHVÁLENÉ"
-                odmena_v_mene = z_eur(na_eur(float(form_odmena), mena_vstup), mena_kod)
-                ubyt_v_mene = z_eur(na_eur(float(form_ubyt), mena_vstup), mena_kod)
-                sluzba_na_zapis = _rozpoznaj_sluzbu_zo_skratky_alebo_textu(str(form_sluzba or "").strip(), predvolena="Supervízia")
+                odmena_v_mene = z_eur(na_eur(float(form_odmena), mena_kod), mena_kod)
+                ubyt_v_mene = z_eur(na_eur(float(form_ubyt), mena_kod), mena_kod)
+                sluzba_na_zapis = _rozpoznaj_sluzbu_zo_skratky_alebo_textu(
+                    str(form_sluzba or "").strip(), predvolena="Individuálna supervízia (SI)"
+                )
 
                 novy_id = vloz_dopyt(
                     {
@@ -1137,7 +1203,7 @@ if "Veliteľský mostík" in menu:
                         "mena": mena_kod,
                         "celkova_suma": float(odmena_v_mene),
                         "km": float(form_km),
-                        "poznamka": f"Cesta: {form_cesta:.1f}h | Ubytovanie: {ubyt_v_mene:.2f} {sym_kod}",
+                        "poznamka": f"Cesta: {form_cesta:.1f}h | Buffer: {buffer_min}min | Ubytovanie: {ubyt_v_mene:.2f} {sym_kod}",
                     }
                 )
                 neuro.learn_partner_pattern(
@@ -1153,14 +1219,19 @@ if "Veliteľský mostík" in menu:
                 if potvrdena_vynimka_val:
                     neuro.zapis_rozhodnutie_dirigenta(
                         "VYNIMKA_SCHVALENA",
-                        {"dopyt_id": novy_id, "miesto": form_miesto, "datum": form_datum.strftime("%Y-%m-%d")},
+                        {
+                            "dopyt_id": novy_id,
+                            "miesto": form_miesto,
+                            "sluzba": sluzba_na_zapis,
+                            "datum": form_datum.strftime("%Y-%m-%d"),
+                            "dovody": vynimky_ciste,
+                        },
                     )
                 st.session_state.pop(LAST_AUTO_PARTNER_INFO_KEY, None)
                 osviez_dirigent_cache()
                 st.success(f"Záznam #{novy_id} bol uložený so stavom `{stav_zapisu}`.")
                 st.rerun()
 
-    # Akčný radar & Samooprava v plnej šírke (Prediktívny radar beží ticho na pozadí)
     with st.container(border=True):
         st.subheader("🚨 Akčný radar & Samooprava")
         if anomalies:
