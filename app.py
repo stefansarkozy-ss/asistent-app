@@ -46,21 +46,69 @@ st.set_page_config(
 st.markdown(
     """
     <style>
+    .stApp {
+        background-color: #f8fafc;
+        color: #0f172a;
+    }
     [data-testid="stSidebar"] {
         background: linear-gradient(180deg, #050811 0%, #0f172a 100%);
-        border-right: 1px solid rgba(56, 189, 248, 0.2);
+        border-right: 1px solid rgba(56, 189, 248, 0.25);
     }
     [data-testid="stSidebar"] * {
         color: #f8fafc !important;
     }
+    [data-testid="stSidebar"] .stButton > button:not([kind="primary"]) {
+        background-color: rgba(30, 41, 59, 0.9) !important;
+        color: #f8fafc !important;
+        border: 1px solid rgba(148, 163, 184, 0.35) !important;
+    }
+    [data-testid="stSidebar"] .stButton > button:not([kind="primary"]):hover {
+        background-color: rgba(51, 65, 85, 1) !important;
+        border-color: #38bdf8 !important;
+    }
+    .main .stButton > button:not([kind="primary"]) {
+        background-color: #e2e8f0 !important;
+        color: #0f172a !important;
+        border: 1px solid #94a3b8 !important;
+        font-weight: 600 !important;
+        border-radius: 8px !important;
+    }
+    .main .stButton > button:not([kind="primary"]):hover {
+        background-color: #cbd5e1 !important;
+        color: #020617 !important;
+        border-color: #0284c7 !important;
+    }
+    .stButton > button[kind="primary"] {
+        background: linear-gradient(135deg, #0284c7 0%, #1d4ed8 100%) !important;
+        color: #ffffff !important;
+        border: none !important;
+        font-weight: 600 !important;
+        border-radius: 8px !important;
+    }
+    .stButton > button[kind="primary"]:hover {
+        filter: brightness(1.08);
+    }
+    [data-testid="stVerticalBlockBorderWrapper"] {
+        background-color: #ffffff;
+        border-radius: 12px;
+        border-color: #e2e8f0 !important;
+        box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+    }
+    [data-testid="stMetric"] {
+        background-color: #ffffff;
+        padding: 0.9rem 1.1rem;
+        border-radius: 12px;
+        border: 1px solid #e2e8f0;
+        box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
+    }
     .neuro-banner {
-        background: linear-gradient(135deg, #090d16 0%, #1e1b4b 50%, #0369a1 100%);
-        padding: 2rem;
+        background: linear-gradient(135deg, #090d16 0%, #1e1b4b 55%, #0369a1 100%);
+        padding: 1.8rem 2rem;
         border-radius: 16px;
         color: #ffffff;
-        margin-bottom: 1.5rem;
+        margin-bottom: 1.25rem;
         border: 1px solid rgba(56, 189, 248, 0.4);
-        box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.5);
+        box-shadow: 0 14px 28px -8px rgba(15, 23, 42, 0.35);
     }
     </style>
     """,
