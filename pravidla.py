@@ -886,3 +886,44 @@ def vyhodnot_zonu_semafora(
         "mozny_posun_do_zelenej": (not ma_chybajuce) and (not vyzaduje_potvrdenie),
         "potrebuje_super_bossa": bool(je_kriza or vyzaduje_potvrdenie),
     }
+def zostav_hlavicku_idoklady(
+    krajina: Any = "SR",
+    partner: str | None = None,
+    sluzba: str | None = None,
+    datum_akcie: Any = None,
+    suma: Any = 0.0,
+    mena: str | None = None,
+    poznamka: str | None = None,
+) -> dict[str, Any]:
+    """Vráti jednotnú hlavičku podkladu pre iDoklady (SR / ČR) a účtovné entity."""
+    kod = kod_krajiny(krajina or partner or mena)
+    info = LEGISLATIVA.get(kod, LEGISLATIVA["SR"])
+    cieľ_mena = str(mena or info.get("mena") or ("CZK" if kod == "ČR" else "EUR")).strip().upper()
+    if cieľ_mena in {"€"}:
+        cieľ_mena = "EUR"
+    elif cieľ_mena in {"KČ", "KC"}:
+        cieľ_mena = "CZK"
+
+    hodnota = _cislo(suma, 0.0)
+    if cieľ_mena != info.get("mena"):
+        hodnota = prevod_meny(hodnota, cieľ_mena, str(info.get("mena") or "EUR"))
+        cieľ_mena = str(info.get("mena") or "EUR")
+
+    dt_obj = ako_datum(datum_akcie) or date.today()
+    kat_sluzby = kategoria_sluzby(sluzba)
+
+    return {
+        "krajina": kod,
+        "nazov_krajiny": nazov_krajiny(kod),
+        "entita": info.get("entita", ""),
+        "idoklady_okruh": info.get("idoklady_okruh", "SR_EUR" if kod == "SR" else "CR_CZK"),
+        "mena": cieľ_mena,
+        "symbol": info.get("symbol", "€" if cieľ_mena == "EUR" else "Kč"),
+        "timezone": info.get("timezone", "Europe/Bratislava" if kod == "SR" else "Europe/Prague"),
+        "partner": str(partner or "").strip(),
+        "sluzba": str(sluzba or kat_sluzby).strip(),
+        "kategoria_sluzby": kat_sluzby,
+        "datum_akcie": dt_obj.isoformat(),
+        "suma": round(hodnota, 2),
+        "poznamka": str(poznamka or "").strip(),
+    }
