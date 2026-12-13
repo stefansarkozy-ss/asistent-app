@@ -42,6 +42,7 @@ NAV_MENU_KEY = "etien_nav_menu"
 LAST_AUTO_PARTNER_SIG_KEY = "etien_last_auto_partner_sig"
 LAST_AUTO_PARTNER_INFO_KEY = "etien_last_auto_partner_info"
 CUSTOM_SERVICES_KEY = "etien_custom_services_list"
+MISSING_TARGET_ATTEMPT_KEY = "etien_missing_target_attempt"
 
 ZAKLADNE_SLUZBY: list[str] = [
     "Individuálna supervízia (SI)",
@@ -63,13 +64,18 @@ st.set_page_config(
 st.markdown(
     """
     <style>
+    .block-container {
+        padding-top: 1.5rem !important;
+        padding-bottom: 2.2rem !important;
+        max-width: 1280px;
+    }
     .stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"] {
         background-color: #f8fafc !important;
         color: #0f172a !important;
     }
     [data-testid="stSidebar"] {
-        background: linear-gradient(180deg, #050811 0%, #0f172a 100%) !important;
-        border-right: 1px solid rgba(56, 189, 248, 0.25) !important;
+        background: linear-gradient(180deg, #060b16 0%, #0f172a 100%) !important;
+        border-right: 1px solid rgba(56, 189, 248, 0.22) !important;
     }
     [data-testid="stSidebar"] label,
     [data-testid="stSidebar"] p,
@@ -83,7 +89,8 @@ st.markdown(
         color: #ffffff !important;
         border: 1px solid #475569 !important;
         font-weight: 600 !important;
-        border-radius: 8px !important;
+        border-radius: 9px !important;
+        transition: all 0.15s ease;
     }
     [data-testid="stAppViewContainer"] .stButton > button *,
     [data-testid="stAppViewContainer"] button[kind="secondary"] * {
@@ -100,15 +107,17 @@ st.markdown(
         color: #ffffff !important;
         border: none !important;
         font-weight: 600 !important;
-        border-radius: 8px !important;
+        border-radius: 9px !important;
+        box-shadow: 0 4px 12px rgba(29, 78, 216, 0.22);
     }
     [data-testid="stAppViewContainer"] .stButton > button[kind="primary"] * {
         color: #ffffff !important;
     }
     [data-testid="stSidebar"] .stButton > button {
-        background-color: #1e293b !important;
+        background-color: rgba(30, 41, 59, 0.9) !important;
         color: #f8fafc !important;
-        border: 1px solid rgba(148, 163, 184, 0.4) !important;
+        border: 1px solid rgba(148, 163, 184, 0.35) !important;
+        border-radius: 9px !important;
     }
     [data-testid="stSidebar"] .stButton > button * {
         color: #f8fafc !important;
@@ -120,49 +129,67 @@ st.markdown(
     }
     [data-testid="stVerticalBlockBorderWrapper"] {
         background-color: #ffffff !important;
-        border-radius: 12px !important;
+        border-radius: 14px !important;
         border: 1px solid #e2e8f0 !important;
-        box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04) !important;
+        box-shadow: 0 4px 16px rgba(15, 23, 42, 0.035) !important;
+        padding: 0.25rem 0.35rem;
+    }
+    [data-testid="stTextInput"] input,
+    [data-testid="stNumberInput"] input,
+    [data-testid="stDateInput"] input,
+    [data-testid="stSelectbox"] > div > div {
+        border-radius: 8px !important;
+        border-color: #cbd5e1 !important;
     }
     [data-testid="stMetric"] {
         background-color: #ffffff !important;
-        padding: 0.9rem 1.1rem !important;
-        border-radius: 12px !important;
+        padding: 0.65rem 0.8rem !important;
+        border-radius: 10px !important;
         border: 1px solid #e2e8f0 !important;
-        box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04) !important;
+        box-shadow: 0 2px 6px rgba(15, 23, 42, 0.03) !important;
+    }
+    [data-testid="stSidebar"] [data-testid="stMetric"] {
+        background-color: rgba(15, 23, 42, 0.8) !important;
+        border: 1px solid rgba(56, 189, 248, 0.24) !important;
+        box-shadow: none !important;
     }
     [data-testid="stAppViewContainer"] [data-testid="stCheckbox"] label p {
         color: #0f172a !important;
         font-weight: 600 !important;
     }
     .etien-sidebar-status {
-        background: rgba(15, 23, 42, 0.65);
-        border: 1px solid rgba(56, 189, 248, 0.28);
-        border-radius: 10px;
-        padding: 0.6rem 0.75rem;
+        background: rgba(15, 23, 42, 0.72);
+        border: 1px solid rgba(56, 189, 248, 0.26);
+        border-radius: 11px;
+        padding: 0.65rem 0.78rem;
         font-size: 0.80rem;
-        line-height: 1.5;
+        line-height: 1.55;
         color: #e2e8f0;
-        margin-bottom: 0.5rem;
+        margin-bottom: 0.6rem;
     }
     .etien-memory-pill {
-        background-color: #e0f2fe;
-        border: 1px solid #7dd3fc;
+        background-color: #f0f9ff;
+        border: 1px solid #bae6fd;
         color: #0c4a6e;
-        border-radius: 8px;
-        padding: 0.5rem 0.8rem;
-        font-size: 0.88rem;
+        border-radius: 9px;
+        padding: 0.52rem 0.85rem;
+        font-size: 0.86rem;
         font-weight: 500;
-        margin-bottom: 0.65rem;
+        margin-bottom: 0.7rem;
+    }
+    .etien-rate-badge {
+        padding-top: 1.7rem;
+        font-size: 0.84rem;
+        color: #475569;
     }
     .neuro-banner {
         background: linear-gradient(135deg, #090d16 0%, #1e1b4b 55%, #0369a1 100%);
-        padding: 1.65rem 1.9rem;
-        border-radius: 16px;
+        padding: 1.35rem 1.7rem;
+        border-radius: 15px;
         color: #ffffff;
-        margin-bottom: 1.15rem;
-        border: 1px solid rgba(56, 189, 248, 0.4);
-        box-shadow: 0 14px 28px -8px rgba(15, 23, 42, 0.35);
+        margin-bottom: 1.05rem;
+        border: 1px solid rgba(56, 189, 248, 0.35);
+        box-shadow: 0 12px 26px -10px rgba(15, 23, 42, 0.32);
     }
     </style>
     """,
@@ -325,7 +352,11 @@ def _zostav_prediktivny_navrh(
     if isinstance(odporucanie, dict) and odporucanie:
         raw_sl = str(odporucanie.get("sluzba") or rozpoznana_sluzba).strip()
         sluzba_out = _rozpoznaj_sluzbu_zo_skratky_alebo_textu(raw_sl, predvolena=rozpoznana_sluzba)
-        kraj_out = preferovana_krajina if preferovana_krajina in {"SR", "ČR"} else kod_krajiny(odporucanie.get("krajina") or cisty)
+        kraj_out = (
+            preferovana_krajina
+            if preferovana_krajina in {"SR", "ČR"}
+            else kod_krajiny(odporucanie.get("krajina") or cisty)
+        )
         hod_out = max(0.5, min(24.0, _cislo(odporucanie.get("hodiny"), 6.0)))
         km_out = max(0.0, _cislo(odporucanie.get("km"), 0.0))
         nakl_out = vypocitaj_naklady(kraj_out, _zakladna_sluzba_pre_cennik(sluzba_out), hod_out, km_out, spatocna=False)
@@ -351,7 +382,11 @@ def _zostav_prediktivny_navrh(
         }
 
     kontext_cmd = rozpoznej_kontext_lokality(cisty)
-    kraj_cmd = preferovana_krajina if preferovana_krajina in {"SR", "ČR"} else kod_krajiny(kontext_cmd.get("krajina") or cisty)
+    kraj_cmd = (
+        preferovana_krajina
+        if preferovana_krajina in {"SR", "ČR"}
+        else kod_krajiny(kontext_cmd.get("krajina") or cisty)
+    )
     km_cmd = float(kontext_cmd.get("km_tam") or 0.0)
     hod_cmd = 6.0
     nakl_cmd = vypocitaj_naklady(kraj_cmd, _zakladna_sluzba_pre_cennik(rozpoznana_sluzba), hod_cmd, km_cmd, spatocna=False)
@@ -396,6 +431,7 @@ def _aplikuj_navrh_do_policok_karty(
     st.session_state["form_cesta"] = max(0.0, min(24.0, _cislo(navrh.get("cas_cesta_h"), 1.5)))
     st.session_state["form_km"] = max(0.0, _cislo(navrh.get("km"), 0.0))
     st.session_state["form_ubyt"] = max(0.0, _cislo(navrh.get("ubytovanie_eur"), 0.0))
+    st.session_state[MISSING_TARGET_ATTEMPT_KEY] = False
     st.session_state[LAST_AUTO_PARTNER_INFO_KEY] = (
         f"🧠 Prediktívna pamäť ({navrh.get('zdroj', 'história')}): "
         f"<strong>{navrh.get('partner')}</strong> • {navrh.get('sluzba')} • "
@@ -428,7 +464,9 @@ def prenes_dopyt_do_etien_command(polozka: dict[str, Any], prepni_na_mostik: boo
         suma_v = _vypocitaj_cennikovu_odmenu(sluzba_norm, hod, kraj)
 
     stav_txt = str(d.get("stav") or "").upper()
-    vyn_potvrdena = bool(d.get("vynimka_potvrdena", False) or ("VÝNIMKA" in stav_txt) or ("VYNIMKA" in stav_txt))
+    vyn_potvrdena = bool(
+        d.get("vynimka_potvrdena", False) or ("VÝNIMKA" in stav_txt) or ("VYNIMKA" in stav_txt)
+    )
 
     payload = {
         "partner": str(d.get("partner") or d.get("miesto") or d.get("organizacia") or "").strip(),
@@ -466,7 +504,9 @@ def _aplikuj_predvyplnenie_etien_command(sluzby_moznosti: list[str]) -> None:
 
     partner_val = str(prefill.get("miesto") or prefill.get("partner") or "").strip()
     kraj_val = kod_krajiny(prefill.get("krajina") or partner_val or "SR")
-    sluzba_val = _rozpoznaj_sluzbu_zo_skratky_alebo_textu(str(prefill.get("sluzba") or "Individuálna supervízia (SI)").strip())
+    sluzba_val = _rozpoznaj_sluzbu_zo_skratky_alebo_textu(
+        str(prefill.get("sluzba") or "Individuálna supervízia (SI)").strip()
+    )
     if sluzba_val and sluzba_val not in sluzby_moznosti and "+" not in sluzba_val:
         extra = st.session_state.setdefault(CUSTOM_SERVICES_KEY, [])
         if sluzba_val not in extra:
@@ -494,6 +534,7 @@ def _aplikuj_predvyplnenie_etien_command(sluzby_moznosti: list[str]) -> None:
     st.session_state["form_km"] = km_val
     st.session_state["form_ubyt"] = ubyt_val
     st.session_state["chk_potvrd_vynimku"] = vynimka_val
+    st.session_state[MISSING_TARGET_ATTEMPT_KEY] = False
     st.session_state[LAST_AUTO_PARTNER_SIG_KEY] = f"cmd:{partner_val.lower()}|{sluzba_val}|{kraj_val}"
     st.session_state["cmd_odporucanie"] = {
         "partner": partner_val,
@@ -611,6 +652,8 @@ def _on_form_miesto_change() -> None:
     """Callback pred vykreslením widgetov: predvyplní polia karty pri priamej zmene miesta/partnera."""
     moznosti = _ziskaj_sluzby_moznosti()
     cisty = str(st.session_state.get("form_miesto") or "").strip()
+    if cisty:
+        st.session_state[MISSING_TARGET_ATTEMPT_KEY] = False
     sluzba_akt = str(st.session_state.get("form_sluzba") or "Individuálna supervízia (SI)")
     if not cisty:
         return
@@ -628,15 +671,23 @@ def _on_form_miesto_change() -> None:
         )
 
 
-if neuro.last_io_error:
-    st.warning(f"⚠️ Diagnostika úložiska: {neuro.last_io_error}")
+# ==========================================
+# STAV POZADIA & PODMIENENÉ UPOZORNENIA
+# ==========================================
+sys_warnings: list[str] = [str(w) for w in (watchdog.get("system_warnings") or []) if str(w).strip()]
+if getattr(neuro, "last_io_error", ""):
+    sys_warnings.append(f"Diagnostika úložiska: {neuro.last_io_error}")
+
+je_problem_na_pozadi = bool(
+    (watchdog.get("system_healthy") is False)
+    or bool(anomalies)
+    or bool(sys_warnings)
+)
 
 # ==========================================
-# BOČNÝ PANEL (čistý režim bez horných veľkých boxov)
+# BOČNÝ PANEL (štatistiky, pravidlá, pozadie)
 # ==========================================
 st.sidebar.markdown("## 🧠 ETIEN AI DIRIGENT")
-st.sidebar.caption("PO & PIA Home Office • UT–ŠT Hlavný čas • Víkend: Vzdelávanie/Supervízia")
-st.sidebar.markdown("---")
 
 if st.sidebar.button("🏠 Domov (Veliteľský mostík)", use_container_width=True, type="primary"):
     st.session_state[NAV_MENU_KEY] = "⚡ Veliteľský mostík (Dashboard)"
@@ -646,8 +697,8 @@ w_status = psych_report.get("weekly", {})
 tyzden_h = _cislo(w_status.get("hodiny"), 0.0)
 stav_txt_side = (
     "🟢 100 % Homeostáza"
-    if (watchdog.get("system_healthy") and not anomalies)
-    else f"🟠 {len(anomalies)} anomálií"
+    if not je_problem_na_pozadi
+    else f"🟠 {len(anomalies) + len(sys_warnings)} podnetov"
 )
 psych_txt_side = (
     f"🚨 {tyzden_h:g}h / 32h"
@@ -660,13 +711,30 @@ gcal_txt = "🟢 gcal_sync" if neuro.gcal_modul else "🟡 gcal_sync"
 st.sidebar.markdown(
     f"""
     <div class="etien-sidebar-status">
-        <div><strong>Systémy na pozadí:</strong> {stav_txt_side} • {psych_txt_side}</div>
+        <div><strong>Pozadie:</strong> {stav_txt_side} • {psych_txt_side}</div>
         <div>🔮 Prediktívna pamäť: <strong>100 % aktívna</strong> ({len(predictions)} cyklov)</div>
         <div>{brana_txt} • {gcal_txt}</div>
     </div>
     """,
     unsafe_allow_html=True,
 )
+
+s_m1, s_m2 = st.sidebar.columns(2)
+s_m1.metric("Všetky dopyty", metriky.get("pocet_vsetky", 0))
+s_m2.metric("Schválené", metriky.get("pocet_schvalene", 0))
+
+s_m3, s_m4 = st.sidebar.columns(2)
+s_m3.metric("Obrat SR", peniaze(metriky.get("obrat_sr", 0.0), "EUR"))
+s_m4.metric("Obrat ČR", peniaze(metriky.get("obrat_cr", 0.0), "CZK"))
+
+with st.sidebar.expander("ℹ️ Pravidlá, režim & skratky", expanded=False):
+    st.caption(
+        "Cieľ ~5 000 €/mes. (~1 250 €/týždeň, ~400 €/deň)\n\n"
+        "PO & PIA Home Office • UT–ŠT 4–10h (ideál 5–8h) • Víkend: len vzdelávanie/supervízia • "
+        "Čas na ceste, buffer, ubytovanie, cenník SR/ČR a spájanie výjazdov\n\n"
+        "Skratky: SS = Skupinová supervízia, SI = Individuálna supervízia, KI = Krízová intervencia, "
+        "V = Vzdelávanie, K = Konzultácia, Iné • Kombinácia cez '+' (napr. SI + KI)"
+    )
 
 zvuk_vynimky = st.sidebar.checkbox("🔊 Zvuk iba pri výnimkách / kríze", value=True)
 st.sidebar.markdown("---")
@@ -686,15 +754,16 @@ if NAV_MENU_KEY not in st.session_state or st.session_state[NAV_MENU_KEY] not in
 
 menu = st.sidebar.radio("Neuronálna navigácia:", menu_moznosti, key=NAV_MENU_KEY)
 
-st.sidebar.markdown("---")
-if st.sidebar.button("⚡ Vynútiť samo-opravu systému", use_container_width=True):
-    res = neuro.self_heal_and_optimize()
-    osviez_dirigent_cache()
-    if str(res.get("status", "")).startswith("CHYBA"):
-        st.sidebar.error(res["status"])
-    else:
-        st.sidebar.success(f"Synchronizácia hotová. Opravené podklady: {res['invoices_fixed']}")
-    st.rerun()
+if je_problem_na_pozadi:
+    st.sidebar.markdown("---")
+    if st.sidebar.button("⚡ Opraviť zistené problémy na pozadí", use_container_width=True):
+        res = neuro.self_heal_and_optimize()
+        osviez_dirigent_cache()
+        if str(res.get("status", "")).startswith("CHYBA"):
+            st.sidebar.error(res["status"])
+        else:
+            st.sidebar.success(f"Opravené podklady: {res['invoices_fixed']}")
+        st.rerun()
 
 if not MODULY_OK:
     st.error(f"Kritická chyba modulov: {IMPORT_ERROR_MSG}")
@@ -710,16 +779,27 @@ if "Veliteľský mostík" in menu:
     st.markdown(
         """
         <div class="neuro-banner">
-            <h1 style="color: #ffffff !important; margin: 0; font-size: 2.2rem;">🧠 Etien AI – Veliteľský Mostík</h1>
-            <p style="color: #93c5fd !important; margin-top: 0.45rem; font-size: 1.05rem;">
-                Cieľ ~5 000 €/mes. (~1 250 €/týždeň, ~400 €/deň) • PO & PIA Home Office • UT–ŠT 4–10h (ideál 5–8h) • Víkend: len vzdelávanie/supervízia • Skratky SS, SI, KI, V, K, kombinácie '+' a cenník SR/ČR.
-            </p>
+            <h1 style="color: #ffffff !important; margin: 0; font-size: 1.95rem; letter-spacing: -0.01em;">🧠 Etien AI – Veliteľský Mostík</h1>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    with st.expander("📬 Reálny E-mail & SMS vstup (kontrola každé 2 hodiny) + Databázový dopyt", expanded=False):
+    # Akčný radar sa zobrazuje LEN vtedy, keď treba niečo opraviť alebo riešiť
+    if je_problem_na_pozadi:
+        with st.container(border=True):
+            st.subheader("🚨 Akčný radar & Samooprava")
+            for sw in sys_warnings:
+                st.error(sw)
+            for a in anomalies:
+                st.error(f"**{a.get('typ')}:** {a.get('popis')}")
+            if st.button("🛠️ Opraviť chýbajúce fakturačné podklady", key="btn_fix_anomalies_radar"):
+                res_fix = neuro.self_heal_and_optimize()
+                osviez_dirigent_cache()
+                st.success(f"Opravených podkladov: {res_fix.get('invoices_fixed', 0)}")
+                st.rerun()
+
+    with st.expander("📬 Reálny E-mail & SMS vstup + Databázový dopyt", expanded=False):
         if neuro.vstup_brana and hasattr(neuro.vstup_brana, "zostava_do_dalsiej_kontroly"):
             st.caption(neuro.vstup_brana.zostava_do_dalsiej_kontroly(neuro.INTERVAL_KONTROLY_HODIN))
 
@@ -762,10 +842,8 @@ if "Veliteľský mostík" in menu:
 
         res_mail = st.session_state.get("mail_sms_result")
         if isinstance(res_mail, dict):
-            if res_mail.get("ok"):
-                st.info(res_mail.get("msg") or "Kontrola prebehla.")
-            else:
-                st.warning(res_mail.get("msg") or "Kontrola neprebehla.")
+            if not res_mail.get("ok") and res_mail.get("msg"):
+                st.warning(res_mail.get("msg"))
 
             items = res_mail.get("items") or []
             if items:
@@ -782,9 +860,9 @@ if "Veliteľský mostík" in menu:
                         if st.button("💾 Uložiť do dopytov", key=f"save_msg_{idx}_{it.get('id', idx)}"):
                             novy_id = neuro.save_message_to_db(it)
                             osviez_dirigent_cache()
-                            st.success(f"Správa uložená ako dopyt #{novy_id}.")
+                            st.toast(f"Správa uložená ako dopyt #{novy_id}.")
 
-    with st.expander("🗄️ Rýchly databázový dopyt (tabuľka dopyty)", expanded=False):
+        st.markdown("---")
         q1, q2 = st.columns([2, 1])
         stav_filter = q1.selectbox(
             "Filter stavu",
@@ -822,7 +900,6 @@ if "Veliteľský mostík" in menu:
                             filter_stav=stav_filter, limit=int(limit_rows)
                         )
                         osviez_dirigent_cache()
-                        st.success(f"Dopyt #{vybrane_id} bol spracovaný na stav `{novy_stav}`.")
                         st.rerun()
                     else:
                         st.warning(f"Dopyt #{vybrane_id} sa nepodarilo aktualizovať.")
@@ -844,12 +921,9 @@ if "Veliteľský mostík" in menu:
                             filter_stav=stav_filter, limit=int(limit_rows)
                         )
                         osviez_dirigent_cache()
-                        st.success(f"Dopyt #{vybrane_id} bol vymazaný.")
                         st.rerun()
                     else:
                         st.warning(f"Dopyt #{vybrane_id} sa nepodarilo vymazať.")
-            else:
-                st.info("V načítanom výbere nie sú žiadne riadky s platným číselným `id`.")
 
             null_df = df_q[df_q["id"].isna()] if "id" in df_q.columns else pd.DataFrame()
             if not null_df.empty:
@@ -886,7 +960,6 @@ if "Veliteľský mostík" in menu:
                             filter_stav=stav_filter, limit=int(limit_rows)
                         )
                         osviez_dirigent_cache()
-                        st.success(f"Aktualizovaných riadkov bez ID: {upravenych} (nový stav: `{null_novy_stav}`).")
                         st.rerun()
                     else:
                         st.warning("Nepodarilo sa aktualizovať žiadny riadok s `id: None`.")
@@ -905,7 +978,6 @@ if "Veliteľský mostík" in menu:
                             filter_stav=stav_filter, limit=int(limit_rows)
                         )
                         osviez_dirigent_cache()
-                        st.success(f"Vymazaných riadkov bez ID: {vymazanych}.")
                         st.rerun()
                     else:
                         st.warning("Nepodarilo sa vymazať žiadny riadok s `id: None`.")
@@ -916,15 +988,15 @@ if "Veliteľský mostík" in menu:
                         filter_stav=stav_filter, limit=int(limit_rows)
                     )
                     osviez_dirigent_cache()
-                    st.success(f"Priradené nové číselné ID pre {opravenych} riadkov.")
+                    st.toast(f"Priradené nové číselné ID pre {opravenych} riadkov.")
                     st.rerun()
 
     # ==========================================
-    # ETIEN-COMMAND: PREDIKTÍVNE PREDVYPLNENIE KARTY DOPYTU
+    # ETIEN-COMMAND & KARTA DOPYTU
     # ==========================================
     with st.container(border=True):
-        st.subheader("🎯 Etien-Command (Prediktívne vyplnenie karty dopytu)")
-        ec1, ec2, ec3 = st.columns([2.2, 1.3, 1.0])
+        st.subheader("🎯 Etien-Command")
+        ec1, ec2, ec3 = st.columns([2.3, 1.35, 1.0])
         cmd_dotaz = ec1.text_input(
             "Požiadavka / partner / skratka / trasa",
             value="",
@@ -938,38 +1010,28 @@ if "Veliteľský mostík" in menu:
             key="cmd_sluzba_in",
             on_change=_on_cmd_sluzba_change,
         )
-        cmd_datum = ec3.date_input("Dátum (RRRR-MM-DD)", value=datetime.now().date(), key="cmd_datum_in")
+        cmd_datum = ec3.date_input("Dátum", value=datetime.now().date(), key="cmd_datum_in")
 
-        b_cmd1, b_cmd2 = st.columns([1.2, 2.8])
-        if b_cmd1.button("🔄 Obnoviť návrh z pamäte", key="btn_spravovat_etienom"):
-            c_txt = str(cmd_dotaz or st.session_state.get("form_miesto") or "").strip()
-            navrh_manual = _zostav_prediktivny_navrh(
-                neuro, c_txt, cmd_sluzba, sluzby_moznosti, preferovana_krajina=_aktualna_krajina_kod()
-            )
-            if navrh_manual:
-                st.session_state[LAST_AUTO_PARTNER_SIG_KEY] = (
-                    f"manual:{c_txt.lower()}|{cmd_sluzba}|{datetime.now().timestamp()}"
+        if str(cmd_dotaz or st.session_state.get("form_miesto") or "").strip():
+            if st.button("🔄 Obnoviť návrh z pamäte", key="btn_spravovat_etienom"):
+                c_txt = str(cmd_dotaz or st.session_state.get("form_miesto") or "").strip()
+                navrh_manual = _zostav_prediktivny_navrh(
+                    neuro, c_txt, cmd_sluzba, sluzby_moznosti, preferovana_krajina=_aktualna_krajina_kod()
                 )
-                _aplikuj_navrh_do_policok_karty(
-                    navrh_manual,
-                    sluzby_moznosti,
-                    aktualizuj_miesto=True,
-                    aktualizuj_cmd_sluzbu=False,
-                )
-                st.rerun()
-        b_cmd2.caption("Skratky: SS = Skupinová supervízia, SI = Individuálna supervízia, KI = Krízová intervencia, V = Vzdelávanie, K = Konzultácia, Iné • Kombinácia cez '+' (napr. SI + KI)")
-
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Všetky dopyty", metriky.get("pocet_vsetky", 0))
-    m2.metric("Schválené / Podklady", metriky.get("pocet_schvalene", 0))
-    m3.metric("Obrat SR", peniaze(metriky.get("obrat_sr", 0.0), "EUR"))
-    m4.metric("Obrat ČR", peniaze(metriky.get("obrat_cr", 0.0), "CZK"))
+                if navrh_manual:
+                    st.session_state[LAST_AUTO_PARTNER_SIG_KEY] = (
+                        f"manual:{c_txt.lower()}|{cmd_sluzba}|{datetime.now().timestamp()}"
+                    )
+                    _aplikuj_navrh_do_policok_karty(
+                        navrh_manual,
+                        sluzby_moznosti,
+                        aktualizuj_miesto=True,
+                        aktualizuj_cmd_sluzbu=False,
+                    )
+                    st.rerun()
 
     odp = st.session_state.get("cmd_odporucanie") if isinstance(st.session_state.get("cmd_odporucanie"), dict) else {}
     with st.container(border=True):
-        st.caption(
-            "PO & PIA Home Office • UT–ŠT 4–10h (ideál 5–8h) • Víkend: len vzdelávanie/supervízia • Čas na ceste, buffer, ubytovanie, cenník SR/ČR a spájanie výjazdov"
-        )
         navrh_info_txt = str(st.session_state.get(LAST_AUTO_PARTNER_INFO_KEY) or "").strip()
         if navrh_info_txt:
             st.markdown(f'<div class="etien-memory-pill">{navrh_info_txt}</div>', unsafe_allow_html=True)
@@ -1016,8 +1078,7 @@ if "Veliteľský mostík" in menu:
             on_change=_on_form_krajina_change,
         )
 
-        # Čistý riadok na pridanie vlastnej služby alebo kombinácie cez '+'
-        add_s1, add_s2, add_s3 = st.columns([2.2, 1.1, 1.7])
+        add_s1, add_s2, add_s3 = st.columns([2.2, 1.15, 1.65])
         nova_sluzba_input = add_s1.text_input(
             "Vlastná služba alebo kombinácia (+)",
             value="",
@@ -1041,9 +1102,7 @@ if "Veliteľský mostík" in menu:
         sym_kod = LEGISLATIVA[kraj_kod]["symbol"]
         cennik_sadzba = sadzba_za_hodinu(_zakladna_sluzba_pre_cennik(form_sluzba), kraj_kod)
         add_s3.markdown(
-            f"<div style='padding-top: 1.65rem; font-size: 0.85rem; color: #334155;'>"
-            f"Cenník <strong>{kraj_kod}</strong>: <strong>{peniaze(cennik_sadzba, mena_kod)}/h</strong> (možno prepísať)"
-            f"</div>",
+            f"<div class='etien-rate-badge'>Cenník <strong>{kraj_kod}</strong>: <strong>{peniaze(cennik_sadzba, mena_kod)}/h</strong></div>",
             unsafe_allow_html=True,
         )
 
@@ -1097,7 +1156,6 @@ if "Veliteľský mostík" in menu:
             mena_vstupu=mena_kod,
         )
 
-        # Filtrujeme neopodstatnenú výnimku na nejednoznačnú supervíziu, ak je už zvolený konkrétny typ (SS/SI)
         surove_vynimky = [str(v) for v in (ekon.get("vynimky") or []) if str(v).strip()]
         je_konkretna_supervizia = any(tok in str(form_sluzba).lower() for tok in ("(si)", "(ss)", "individuáln", "skupinov"))
         vynimky_filtrovane: list[str] = []
@@ -1119,7 +1177,6 @@ if "Veliteľský mostík" in menu:
                 )
             vynimky_ciste.append(v_str)
 
-        # Spresnenie zóny semafora: prázdny cieľ bez krízy nehodíme do červenej
         je_kriza_stav = bool(ekon.get("je_kriza"))
         ma_realnu_vynimku = bool(vynimky_ciste)
         if not ma_vyplneny_ciel and not je_kriza_stav:
@@ -1134,40 +1191,31 @@ if "Veliteľský mostík" in menu:
                 zobrazena_zona = ZONA_ZLTA
             zobrazeny_odznak = "🟢" if zobrazena_zona == "ZELENÁ" else ("🟠" if zobrazena_zona == ZONA_ORANZOVA else "🟡")
 
-        st.markdown(
-            f"{zobrazeny_odznak} **Zóna: {zobrazena_zona}** — "
-            f"**Čistý výnos (po priamych nákladoch):** {peniaze(ekon['cisty_vynos'], mena_kod)} | "
-            f"**Priame náklady (km + ubytovanie):** {peniaze(ekon['priame_naklady_spolu'], mena_kod)} | "
-            f"**Hodnota času na ceste:** {peniaze(ekon['hodnota_casu_cesta'], mena_kod)} | "
-            f"**Reálny hodinový výnos (vrátane cesty):** {peniaze(ekon['realny_hod_vynos'], mena_kod)}/h"
+        # Ekonomické hlásenie sa zobrazuje až pri zadanom cieli, keď je potrebná úprava / výnimka / kríza
+        zobraz_ekon_hlasenie = bool(
+            ma_vyplneny_ciel and (ma_realnu_vynimku or je_kriza_stav or bool(ekon.get("vyzaduje_schvalenie")))
         )
-
-        # Dekompresný buffer a odhad celkového časového okna
-        celkove_okno_h = round(max(0.0, _cislo(form_hodiny, 0.0)) + max(0.0, _cislo(form_cesta, 0.0)), 1)
-        buffer_min = 45 if (celkove_okno_h >= 6.0 or "ki" in str(form_sluzba).lower() or "kríz" in str(form_sluzba).lower()) else 30
-        st.caption(
-            f"⏱️ Celkové časové okno s presunom: **{celkove_okno_h:g} h** • "
-            f"Odporúčaný dekompresný buffer po akcii: **{buffer_min} min** na zápis a psychohygienu."
-        )
-
-        spojenia = neuro.suggest_trip_bundling(form_datum.strftime("%Y-%m-%d"), form_miesto)
-        if spojenia:
-            st.info("🔗 **Spájanie výjazdov / prepojenie:** " + " | ".join(spojenia))
-
-        if not ma_vyplneny_ciel:
-            st.caption("🟠 Chýba cieľ alebo partner — doplňte názov organizácie, skratku alebo lokalitu.")
-
-        if vynimky_ciste:
-            prehraj_zvuk_vynimky(zvuk_vynimky)
-        for v in vynimky_ciste:
-            st.warning(f"⚠️ **Výnimka:** {v}")
-
-        if doplatok_val > 0 and not any("doplatok" in x.lower() for x in vynimky_ciste):
-            st.caption(
-                f"Odporúčaná úprava / príplatok na dorovnanie efektivity: +{doplatok_txt} (alebo presun na UT–ŠT / spojenie trás)."
+        if zobraz_ekon_hlasenie:
+            st.markdown(
+                f"{zobrazeny_odznak} **Zóna: {zobrazena_zona}** — "
+                f"**Čistý výnos:** {peniaze(ekon['cisty_vynos'], mena_kod)} | "
+                f"**Priame náklady:** {peniaze(ekon['priame_naklady_spolu'], mena_kod)} | "
+                f"**Reálny výnos:** {peniaze(ekon['realny_hod_vynos'], mena_kod)}/h"
             )
 
-        vyzaduje_schvalenie_efektivne = bool(ma_realnu_vynimku or ekon.get("vyzaduje_schvalenie"))
+        spojenia = neuro.suggest_trip_bundling(form_datum.strftime("%Y-%m-%d"), form_miesto)
+        if spojenia and ma_vyplneny_ciel:
+            st.warning("🔗 **Spájanie výjazdov / kolízia:** " + " | ".join(spojenia))
+
+        if bool(st.session_state.get(MISSING_TARGET_ATTEMPT_KEY, False)) and not ma_vyplneny_ciel:
+            st.warning("🟠 Doplňte cieľ, partnera alebo región.")
+
+        if ma_vyplneny_ciel and vynimky_ciste:
+            prehraj_zvuk_vynimky(zvuk_vynimky)
+            for v in vynimky_ciste:
+                st.warning(f"⚠️ **Výnimka:** {v}")
+
+        vyzaduje_schvalenie_efektivne = bool(ma_vyplneny_ciel and (ma_realnu_vynimku or ekon.get("vyzaduje_schvalenie")))
         potvrdena_vynimka_val = False
         if vyzaduje_schvalenie_efektivne and ma_realnu_vynimku:
             potvrdena_vynimka_val = st.checkbox(
@@ -1176,19 +1224,26 @@ if "Veliteľský mostík" in menu:
                 key="chk_potvrd_vynimku",
             )
 
-        blokovane_bez_potvrdenia = bool(ma_realnu_vynimku and not potvrdena_vynimka_val)
+        blokovane_bez_potvrdenia = bool(ma_vyplneny_ciel and ma_realnu_vynimku and not potvrdena_vynimka_val)
 
         if st.button("💾 Zapísať dopyt / výjazd", type="primary", use_container_width=True, key="btn_uloz_dopyt_mostik"):
             if not ma_vyplneny_ciel:
-                st.error("Zadajte cieľ, partnera alebo región.")
+                st.session_state[MISSING_TARGET_ATTEMPT_KEY] = True
+                st.rerun()
             elif blokovane_bez_potvrdenia:
-                st.error("Tento záznam vyžaduje výnimku – zaškrtnite potvrdenie výnimky (posledné slovo máte vy).")
+                st.warning("Tento záznam vyžaduje potvrdenie výnimky.")
             else:
                 stav_zapisu = "SCHVÁLENÉ (VÝNIMKA)" if potvrdena_vynimka_val else "SCHVÁLENÉ"
                 odmena_v_mene = z_eur(na_eur(float(form_odmena), mena_kod), mena_kod)
                 ubyt_v_mene = z_eur(na_eur(float(form_ubyt), mena_kod), mena_kod)
                 sluzba_na_zapis = _rozpoznaj_sluzbu_zo_skratky_alebo_textu(
                     str(form_sluzba or "").strip(), predvolena="Individuálna supervízia (SI)"
+                )
+                celkove_okno_h = round(max(0.0, _cislo(form_hodiny, 0.0)) + max(0.0, _cislo(form_cesta, 0.0)), 1)
+                buffer_min = (
+                    45
+                    if (celkove_okno_h >= 6.0 or "ki" in str(form_sluzba).lower() or "kríz" in str(form_sluzba).lower())
+                    else 30
                 )
 
                 novy_id = vloz_dopyt(
@@ -1227,23 +1282,11 @@ if "Veliteľský mostík" in menu:
                             "dovody": vynimky_ciste,
                         },
                     )
+                st.session_state[MISSING_TARGET_ATTEMPT_KEY] = False
                 st.session_state.pop(LAST_AUTO_PARTNER_INFO_KEY, None)
                 osviez_dirigent_cache()
-                st.success(f"Záznam #{novy_id} bol uložený so stavom `{stav_zapisu}`.")
+                st.toast(f"Záznam #{novy_id} bol uložený ({stav_zapisu}).")
                 st.rerun()
-
-    with st.container(border=True):
-        st.subheader("🚨 Akčný radar & Samooprava")
-        if anomalies:
-            for a in anomalies:
-                st.error(f"**{a.get('typ')}:** {a.get('popis')}")
-            if st.button("🛠️ Opraviť chýbajúce fakturačné podklady", key="btn_fix_anomalies_radar"):
-                res_fix = neuro.self_heal_and_optimize()
-                osviez_dirigent_cache()
-                st.success(f"Opravených podkladov: {res_fix.get('invoices_fixed', 0)}")
-                st.rerun()
-        else:
-            st.success("Systém monitoruje žiadne kritické anomálie; všetky schválené výjazdy sú zosynchronizované.")
 
 elif "Štatistický & Psychohygienický Radar" in menu:
     st.header("🧬 Štatistický & Psychohygienický Radar")
