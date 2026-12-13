@@ -16,7 +16,6 @@ from typing import Any
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Kilometre TAM (východisko pri Bratislave).
-# Účtovaná vzdialenosť je táto hodnota, alebo jej násobok pri spiatočnej / zreťazenej trase.
 KM_TAM: dict[str, int] = {
     "jelka": 90,
     "cífer": 100,
@@ -101,6 +100,7 @@ LEGISLATIVA: dict[str, dict[str, Any]] = {
         "entita": "PhDr. Štefan Šarközy (SR)",
         "idoklady_okruh": "SR_EUR",
         "timezone": "Europe/Bratislava",
+        "sadzba_cesta_hod": 25.0,
     },
     "ČR": {
         "mena": "CZK",
@@ -112,6 +112,7 @@ LEGISLATIVA: dict[str, dict[str, Any]] = {
         "entita": "Etien Institut s.r.o. (ČR)",
         "idoklady_okruh": "CR_CZK",
         "timezone": "Europe/Prague",
+        "sadzba_cesta_hod": 625.0,
     },
 }
 
@@ -119,6 +120,8 @@ KURZ_EUR_CZK: float = 25.0
 PREDVOLENA_SPOTREBA: float = 7.5
 PREDVOLENE_PALIVO: str = "benzin"
 MAX_DENNY_LIMIT_HODIN: float = 10.0
+MIN_HODINOVY_VYNOS_EUR: float = 50.0
+SADZBA_CAS_CESTY_EUR: float = 25.0
 
 # Jednotné pracovné stavy naprieč databázou a modulmi
 STAV_KONTROLA = "NA_KONTROLU"
@@ -128,6 +131,8 @@ STAV_FAKTUROVANE = "FAKTUROVANÉ"
 STAV_ARCHIV = "ARCHIVOVANÉ"
 
 STAVY_DOPYTU: list[str] = [
+    "NOVÝ",
+    "ROZPRACOVANÉ",
     "VYJEDNÁVANIE",
     "SCHVÁLENÉ",
     "SCHVÁLENÉ (VÝNIMKA)",
@@ -186,7 +191,7 @@ SMEROVE_SKUPINY: dict[str, tuple[str, ...]] = {
     "Čechy (ČR)": ("praha",),
 }
 
-# Variabilná konfigurácia pre beh aplikácie (možnosť úpravy za behu bez zásahu do kódu)
+# Variabilná konfigurácia pre beh aplikácie
 _PREDVOLENA_KONFIGURACIA: dict[str, Any] = {
     "harmonogram": {
         "home_office_dni": [0, 4],     # Pondelok (0), Piatok (4)
@@ -209,9 +214,9 @@ _PREDVOLENA_KONFIGURACIA: dict[str, Any] = {
         "zretazenie_nasobok_km": 1.0,
         "spatocna_nasobok_km": 2.0,
         "samostatna_nasobok_km": 1.0,
-        "min_hodinovy_vynos_eur": 50.0,
-        "sadzba_cesta_hod_eur": 25.0,
-        "kombinacia_plus_rezim": "max",  # "max" (najvyššia sadzba), "first" (prvá), "avg" (priemer)
+        "min_hodinovy_vynos_eur": MIN_HODINOVY_VYNOS_EUR,
+        "sadzba_cesta_hod_eur": SADZBA_CAS_CESTY_EUR,
+        "kombinacia_plus_rezim": "max",
     },
     "ciele": {
         "mesacny_eur": 5000.0,
@@ -229,7 +234,6 @@ PRAVIDLA_KONFIG: dict[str, Any] = copy.deepcopy(_PREDVOLENA_KONFIGURACIA)
 
 
 def nastav_pravidlo(cesta_bodkova: str, hodnota: Any) -> None:
-    """Nastaví parameter v PRAVIDLA_KONFIG cez bodkovú cestu (napr. 'harmonogram.max_hodin_den')."""
     casti = [c.strip() for c in str(cesta_bodkova or "").split(".") if c.strip()]
     if not casti:
         return
@@ -242,7 +246,6 @@ def nastav_pravidlo(cesta_bodkova: str, hodnota: Any) -> None:
 
 
 def ziskaj_pravidlo(cesta_bodkova: str, predvolene: Any = None) -> Any:
-    """Bezpečne vráti hodnotu z PRAVIDLA_KONFIG podľa bodkovej cesty."""
     casti = [c.strip() for c in str(cesta_bodkova or "").split(".") if c.strip()]
     if not casti:
         return predvolene
@@ -255,16 +258,11 @@ def ziskaj_pravidlo(cesta_bodkova: str, predvolene: Any = None) -> Any:
 
 
 def resetuj_pravidla() -> None:
-    """Obnoví predvolenú konfiguráciu pravidiel."""
     global PRAVIDLA_KONFIG
     PRAVIDLA_KONFIG = copy.deepcopy(_PREDVOLENA_KONFIGURACIA)
 
 
-# ---------------------------------------------------------------------------
-# Pomocné pretypovania, stavy a formátovanie
-# ---------------------------------------------------------------------------
 def _cislo(hodnota: Any, predvolene: float = 0.0) -> float:
-    """Bezpečne prevedie hodnotu na float; pri None, NaN, inf alebo chybnom texte vráti predvolenú hodnotu."""
     if hodnota is None or isinstance(hodnota, bool):
         return float(predvolene)
     if isinstance(hodnota, (int, float)):
@@ -293,7 +291,6 @@ def bez_diakritiky(text: str | None) -> str:
 
 
 def normalizuj_stav_dopytu(stav: Any) -> str:
-    """Zjednotí zápis stavu dopytu pre dopyty_modul, dirigent, fakturáciu a UI."""
     txt = str(stav or "").strip().upper()
     if not txt:
         return "VYJEDNÁVANIE"
@@ -331,7 +328,6 @@ def nazov_krajiny(kod: Any) -> str:
 
 
 def prevod_meny(suma: Any, z_meny: str, do_meny: str, kurz: float | None = None) -> float:
-    """Prepočíta sumu medzi EUR a CZK."""
     val = _cislo(suma, 0.0)
     z_m = str(z_meny or "EUR").strip().upper().replace("€", "EUR").replace("KČ", "CZK").replace("KC", "CZK")
     do_m = str(do_meny or "EUR").strip().upper().replace("€", "EUR").replace("KČ", "CZK").replace("KC", "CZK")
@@ -404,7 +400,6 @@ def odchod_a_koniec(
     minuty_tam: Any,
     minuty_po: Any = 0,
 ) -> tuple[datetime, datetime, datetime]:
-    """Vypočíta čas odchodu, začiatku akcie a konca (vrátane presunov)."""
     hod_val = max(0.0, _cislo(hodiny, 0.0))
     pred_min = int(round(max(0.0, _cislo(minuty_tam, 0.0))))
     po_min = int(round(max(0.0, _cislo(minuty_po, 0.0))))
@@ -414,11 +409,7 @@ def odchod_a_koniec(
     return odchod, zaciatok, koniec
 
 
-# ---------------------------------------------------------------------------
-# Partneri, lokality, trasy a cenník služieb (SS, SI, KI, V, K, Iné, '+')
-# ---------------------------------------------------------------------------
 def nacitaj_csv_partnerov(chyby: list[str] | None = None) -> list[dict[str, str]]:
-    """Načíta zoznam známych partnerov z partneri_sr.csv a partneri_cz.csv."""
     partneri: list[dict[str, str]] = []
     for fname, krajina in (("partneri_sr.csv", "SR"), ("partneri_cz.csv", "ČR")):
         path = os.path.join(BASE_DIR, fname)
@@ -454,7 +445,6 @@ def nacitaj_csv_partnerov(chyby: list[str] | None = None) -> list[dict[str, str]
 
 
 def najdi_trasu(text: str | None) -> tuple[str, int] | None:
-    """Vráti najpresnejší (najdlhší) zásah z tabuľky kilometrov."""
     normalizovany = bez_diakritiky(text)
     if not normalizovany:
         return None
@@ -485,10 +475,6 @@ def minuty_jazdy(km: Any) -> int:
 
 
 def rozpoznej_kontext_lokality(text: str | None) -> dict[str, Any]:
-    """
-    Spojí KM_TAM, CSV partnerov a legislatívu SR/ČR do jedného kontextu
-    pre validator.py, vstup_brana.py a moduly.
-    """
     raw = str(text or "").strip()
     norm = bez_diakritiky(raw)
     trasa = najdi_trasu(raw)
@@ -519,7 +505,6 @@ def rozpoznej_kontext_lokality(text: str | None) -> dict[str, Any]:
 
 
 def vypocitaj_zretazenu_trasu(miesta: list[str], navrat_do_vychodiska: bool = True) -> dict[str, Any]:
-    """Vypočíta orientačnú vzdialenosť a čas jazdy pre zreťazený výjazd cez viac zastávok."""
     ciste: list[str] = []
     for m in miesta or []:
         txt = str(m or "").strip()
@@ -564,9 +549,6 @@ def vypocitaj_zretazenu_trasu(miesta: list[str], navrat_do_vychodiska: bool = Tr
 
 
 def navrhni_zretazenie_trasy(miesta: list[str]) -> dict[str, Any]:
-    """
-    Vyhodnotí, či sú miesta na rovnakej trase / v jednom regióne a oplatí sa ich zreťaziť.
-    """
     ciste: list[str] = []
     for m in miesta or []:
         txt = str(m or "").strip()
@@ -612,7 +594,6 @@ def navrhni_zretazenie_trasy(miesta: list[str]) -> dict[str, Any]:
 
 
 def kategoria_sluzby(nazov: str | None) -> str:
-    """Namapuje názov služby alebo skratku (SS, SI, KI, V, K, Iné) na kategóriu v HODINOVE_SADZBY."""
     prv = str(nazov or "").split("+")[0].strip()
     text = bez_diakritiky(prv)
     if not text:
@@ -634,10 +615,6 @@ def kategoria_sluzby(nazov: str | None) -> str:
 
 
 def rozloz_kombinaciu_sluzieb(sluzba: str | None, krajina: Any = "SR") -> dict[str, Any]:
-    """
-    Rozloží jednu službu alebo kombináciu cez '+' (napr. 'SI + KI') na zoznam položiek
-    a vráti sadzby vrátane najvyššej sadzby z kombinácie.
-    """
     kod = kod_krajiny(krajina)
     cennik = HODINOVE_SADZBY.get(kod, HODINOVE_SADZBY["SR"])
     raw = str(sluzba or "").strip()
@@ -673,13 +650,11 @@ def rozloz_kombinaciu_sluzieb(sluzba: str | None, krajina: Any = "SR") -> dict[s
 
 
 def sadzba_za_hodinu(sluzba: str | None, krajina: Any) -> float:
-    """Vráti hodinovú sadzbu podľa cenníka SR/ČR (pri '+' kombinácii zohľadní pravidlo kombinácie)."""
     rozklad = rozloz_kombinaciu_sluzieb(sluzba, krajina)
     return float(rozklad["efektivna_sadzba"])
 
 
 def stravne_za_cas(krajina: Any, hodiny_mimo: Any) -> float:
-    """Stravné podľa času od odchodu po návrat. Pod 5 hodín je 0."""
     hod = max(0.0, _cislo(hodiny_mimo, 0.0))
     pasma = LEGISLATIVA[kod_krajiny(krajina)]["stravne"]
     for od_hod, do_hod, suma in pasma:
@@ -700,7 +675,6 @@ def vypocitaj_naklady(
     palivo: str | None = None,
     ubytovanie: Any = 0.0,
 ) -> dict[str, Any]:
-    """Komplexný prepočet odmeny, kilometrov, náhrady za km, PHM, stravného a času na ceste."""
     kod = kod_krajiny(krajina)
     info = LEGISLATIVA[kod]
     hod_s = max(0.0, _cislo(hodiny_sluzby, 0.0))
@@ -747,10 +721,13 @@ def vypocitaj_naklady(
         "kategoria_sluzby": kategoria_sluzby(sluzba),
         "hodinova_sadzba": sadzba_h,
         "odmena_orientacna": odmena_orientacna,
+        "cena_sluzby": odmena_orientacna,
+        "celkom": odmena_orientacna,
         "uctovane_km": uctovane_km,
         "hodiny_cesty": hod_cesty,
         "hodiny_mimo": mimo_hod,
         "nahrada_za_km": nahrada_za_km,
+        "naklady_km": nahrada_za_km,
         "naklad_phm": naklad_phm,
         "stravne": stravne,
         "ubytovanie": ubyt,
@@ -758,14 +735,12 @@ def vypocitaj_naklady(
     }
 
 
-# ---------------------------------------------------------------------------
-# Harmonogram, detekcia krízy a 4-zónový semafor
-# ---------------------------------------------------------------------------
 def je_krizovy_text(text: str | None) -> bool:
     norm = bez_diakritiky(text)
     if not norm:
         return False
     return any(bez_diakritiky(slovo) in norm for slovo in KRIZOVE_VYRAZY)
+
 
 def vyhodnot_harmonogram(
     datum_obj: date,
@@ -775,7 +750,6 @@ def vyhodnot_harmonogram(
     krajina: Any = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Vyhodnotí pracovný deň, víkend, limity hodín, presuny a potrebu výnimky podľa PRAVIDLA_KONFIG."""
     _ = (krajina, kwargs)
     weekday = datum_obj.weekday()
     hod = max(0.0, _cislo(hodiny, 0.0))
@@ -826,6 +800,7 @@ def vyhodnot_harmonogram(
         "varovania": varovania,
     }
 
+
 def vyhodnot_semafor(
     *,
     je_kriza: bool = False,
@@ -836,7 +811,6 @@ def vyhodnot_semafor(
     ma_nadvaznost_alebo_navrh: bool = False,
     je_komplet_spracovane: bool = False,
 ) -> dict[str, str]:
-    """Vráti jednotný 4-zónový semafor (ČERVENÁ / ORANŽOVÁ / ŽLTÁ / ZELENÁ)."""
     kriza_prioritne = bool(ziskaj_pravidlo("semafor.kriza_pred_chybajucimi_udajmi", True))
     chybaju_udaje = bool(chyba_datum or chyba_miesto or chyba_sluzba)
 
@@ -858,6 +832,8 @@ def vyhodnot_semafor(
         "odznak": ZONA_ODZNAK[zona],
         "popis": ZONA_POPIS[zona],
     }
+
+
 def vyhodnot_zonu_semafora(
     chybajuce_udaje: list[str] | tuple[str, ...] | bool = False,
     je_kriza: bool = False,
@@ -869,15 +845,14 @@ def vyhodnot_zonu_semafora(
     chyba_miesto: bool = False,
     chyba_sluzba: bool = False,
     ma_nadvaznost_alebo_navrh: bool = False,
-    je_komplet_spracovane: bool = False,
+    je_komplet_spracovane: bool | None = None,
 ) -> dict[str, Any]:
-    """Kompatibilný vstupný bod pre app.py aj dirigent.py na vyhodnotenie 4-zónového semafora."""
     ma_chybajuce = (
         bool(chybajuce_udaje)
         if isinstance(chybajuce_udaje, (list, tuple, set, bool))
         else bool(chyba_datum or chyba_miesto or chyba_sluzba)
     )
-    komplet = bool(komplet_spracovane or je_komplet_spracovane) and not ma_chybajuce
+    komplet = bool(komplet_spracovane if je_komplet_spracovane is None else je_komplet_spracovane) and not ma_chybajuce
     vyzaduje_potvrdenie = bool(vyzaduje_vynimku and not vynimka_potvrdena)
 
     vysledok = vyhodnot_semafor(
@@ -898,6 +873,8 @@ def vyhodnot_zonu_semafora(
         "mozny_posun_do_zelenej": (not ma_chybajuce) and (not vyzaduje_potvrdenie),
         "potrebuje_super_bossa": bool(je_kriza or vyzaduje_potvrdenie),
     }
+
+
 def zostav_hlavicku_idoklady(
     krajina: Any = "SR",
     partner: str | None = None,
@@ -907,19 +884,18 @@ def zostav_hlavicku_idoklady(
     mena: str | None = None,
     poznamka: str | None = None,
 ) -> dict[str, Any]:
-    """Vráti jednotnú hlavičku podkladu pre iDoklady (SR / ČR) a účtovné entity."""
     kod = kod_krajiny(krajina or partner or mena)
     info = LEGISLATIVA.get(kod, LEGISLATIVA["SR"])
-    cieľ_mena = str(mena or info.get("mena") or ("CZK" if kod == "ČR" else "EUR")).strip().upper()
-    if cieľ_mena in {"€"}:
-        cieľ_mena = "EUR"
-    elif cieľ_mena in {"KČ", "KC"}:
-        cieľ_mena = "CZK"
+    ciel_mena = str(mena or info.get("mena") or ("CZK" if kod == "ČR" else "EUR")).strip().upper()
+    if ciel_mena in {"€"}:
+        ciel_mena = "EUR"
+    elif ciel_mena in {"KČ", "KC"}:
+        ciel_mena = "CZK"
 
     hodnota = _cislo(suma, 0.0)
-    if cieľ_mena != info.get("mena"):
+    if ciel_mena != info.get("mena"):
         hodnota = prevod_meny(hodnota, cieľ_mena, str(info.get("mena") or "EUR"))
-        cieľ_mena = str(info.get("mena") or "EUR")
+        ciel_mena = str(info.get("mena") or "EUR")
 
     dt_obj = ako_datum(datum_akcie) or date.today()
     kat_sluzby = kategoria_sluzby(sluzba)
@@ -929,8 +905,8 @@ def zostav_hlavicku_idoklady(
         "nazov_krajiny": nazov_krajiny(kod),
         "entita": info.get("entita", ""),
         "idoklady_okruh": info.get("idoklady_okruh", "SR_EUR" if kod == "SR" else "CR_CZK"),
-        "mena": cieľ_mena,
-        "symbol": info.get("symbol", "€" if cieľ_mena == "EUR" else "Kč"),
+        "mena": ciel_mena,
+        "symbol": info.get("symbol", "€" if ciel_mena == "EUR" else "Kč"),
         "timezone": info.get("timezone", "Europe/Bratislava" if kod == "SR" else "Europe/Prague"),
         "partner": str(partner or "").strip(),
         "sluzba": str(sluzba or kat_sluzby).strip(),

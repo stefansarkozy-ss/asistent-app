@@ -1,5 +1,6 @@
 # ==========================================
 # validator.py - ETIEN AI VALIDÁTOR (VRCHOLOVÝ ŠÉF, DOZOR & ROZHODCA)
+# Prepojené priamo na pravidla.py, dirigent.py a app.py
 # ==========================================
 
 from __future__ import annotations
@@ -16,6 +17,8 @@ from pravidla import (
     KURZ_EUR_CZK,
     LEGISLATIVA,
     MAX_DENNY_LIMIT_HODIN,
+    MIN_HODINOVY_VYNOS_EUR,
+    SADZBA_CAS_CESTY_EUR,
     ZONA_CERVENA,
     ZONA_ODZNAK,
     ZONA_ORANZOVA,
@@ -83,8 +86,8 @@ PRAHY_VALIDATORA: dict[str, float | int] = {
     "ideal_max_hodin_den": 8.0,
     "max_hodin_den": float(MAX_DENNY_LIMIT_HODIN),
     "max_hodin_tyzden": 32.0,
-    "min_hodinovy_vynos_eur": 50.0,
-    "sadzba_cesta_hod_eur": 25.0,
+    "min_hodinovy_vynos_eur": float(MIN_HODINOVY_VYNOS_EUR),
+    "sadzba_cesta_hod_eur": float(SADZBA_CAS_CESTY_EUR),
     "tolerancia_km": 5.0,
     "duplicita_okno_dni": 0,
 }
@@ -151,7 +154,7 @@ class _SpojenieContext:
 class EtienAsistentValidator:
     """
     Zjednotený vrcholový validátor, rozhodca a dozor pre Etien AI:
-    - Stojí nad pravidlami (pravidla.py) a pod dirigentom (app.py / dirigent.py).
+    - Stojí nad pravidlami (pravidla.py) a pod dirigentom (dirigent.py / app.py).
     - Rozhoduje v 4-zónovom semafore (🔴, 🟠, 🟡, 🟢) s automatickým posunom
       🟠 -> 🟡 po doplnení chýbajúcich údajov.
     - Kontroluje harmonogram, týždennú kapacitu, duplicity, zreťazenie trás,
@@ -430,7 +433,7 @@ class EtienAsistentValidator:
         partner_nazov: str,
         typ_sluzby: str,
         hodiny: float,
-        krajina: str,
+        krajina: str = "SR",
     ) -> None:
         kluc = str(klucove_slovo or "").strip().lower()
         if not kluc:
@@ -467,6 +470,14 @@ class EtienAsistentValidator:
                 conn.commit()
         except Exception as e:
             self.last_db_error = f"{type(e).__name__}: {e}"
+            self._uloz_audit_log(
+                jurisdikcia=kraj_kod,
+                eticky_status="ZÁZNAM",
+                pravny_status=kraj_kod,
+                ekonomicky_status=f"{hod:g} h",
+                psychologicky_status="UČENIE",
+                detaily=f"Partner: {partner_nazov or kluc} | Služba: {typ_sluzby} | Hod: {hod:g}h",
+            )
 
     def navrhni_podla_partnera(self, dotaz: str) -> dict[str, Any] | None:
         """Navrhne službu, krajinu, hodiny, menu, entitu a trasu podľa profilu partnera alebo pravidiel."""
@@ -664,38 +675,38 @@ class EtienAsistentValidator:
                     (w_start, w_end),
                 ).fetchall()
 
-            miesta_rovnaky_den: list[str] = []
-            novy_cas = ako_cas(cas_zaciatku)
-            novy_hod = max(0.0, _num(hodiny, 0.0))
+                miesta_rovnaky_den: list[str] = []
+                novy_cas = ako_cas(cas_zaciatku)
+                novy_hod = max(0.0, _num(hodiny, 0.0))
 
-            for r in riadky:
-                d_akcie = str(r["datum_akcie"] or "").strip()
-                m_txt = str(r["miesto"] or "").strip()
-                m_low = m_txt.lower()
-                if d_akcie == den_str and m_txt:
-                    miesta_rovnaky_den.append(m_txt)
-                    dalsie_miesta.append(m_txt)
-                    if novy_cas is not None and novy_hod > 0 and has_cas:
-                        ex_cas = ako_cas(r["cas_zaciatku"])
-                        ex_hod = max(1.0, _num(r["hodiny"] if has_hod else 2.0, 2.0))
-                        if ex_cas is not None:
-                            _, s_new, e_new = odchod_a_koniec(den, novy_cas, novy_hod, 0)
-                            _, s_ex, e_ex = odchod_a_koniec(den, ex_cas, ex_hod, 0)
-                            if s_new < e_ex and s_ex < e_new:
-                                navrhy.append(
-                                    f"Časový prekryv v deň {den_str} s existujúcou položkou ({m_txt}, {ex_cas.strftime('%H:%M')}) – overte poradie a presuny."
-                                )
-                if m_low and lok_low and (m_low in lok_low or lok_low in m_low):
-                    navrhy.append(
-                        f"V rovnakom týždni je už naplánovaný smer `{m_txt}` ({d_akcie}) – zvážte zreťazenie výjazdu."
+                for r in riadky:
+                    d_akcie = str(r["datum_akcie"] or "").strip()
+                    m_txt = str(r["miesto"] or "").strip()
+                    m_low = m_txt.lower()
+                    if d_akcie == den_str and m_txt:
+                        miesta_rovnaky_den.append(m_txt)
+                        dalsie_miesta.append(m_txt)
+                        if novy_cas is not None and novy_hod > 0 and has_cas:
+                            ex_cas = ako_cas(r["cas_zaciatku"])
+                            ex_hod = max(1.0, _num(r["hodiny"] if has_hod else 2.0, 2.0))
+                            if ex_cas is not None:
+                                _, s_new, e_new = odchod_a_koniec(den, novy_cas, novy_hod, 0)
+                                _, s_ex, e_ex = odchod_a_koniec(den, ex_cas, ex_hod, 0)
+                                if s_new < e_ex and s_ex < e_new:
+                                    navrhy.append(
+                                        f"Časový prekryv v deň {den_str} s existujúcou položkou ({m_txt}, {ex_cas.strftime('%H:%M')}) – overte poradie a presuny."
+                                    )
+                    if m_low and lok_low and (m_low in lok_low or lok_low in m_low):
+                        navrhy.append(
+                            f"V rovnakom týždni je už naplánovaný smer `{m_txt}` ({d_akcie}) – zvážte zreťazenie výjazdu."
+                        )
+
+                if miesta_rovnaky_den:
+                    miesta_den = ", ".join(sorted(set(miesta_rovnaky_den)))
+                    navrhy.insert(
+                        0,
+                        f"V rovnaký deň ({den_str}) už máte položku ({miesta_den}) – odporúča sa zreťaziť trasu a prepojiť služby.",
                     )
-
-            if miesta_rovnaky_den:
-                miesta_den = ", ".join(sorted(set(miesta_rovnaky_den)))
-                navrhy.insert(
-                    0,
-                    f"V rovnaký deň ({den_str}) už máte položku ({miesta_den}) – odporúča sa zreťaziť trasu a prepojiť služby.",
-                )
         except Exception as e:
             self.last_db_error = f"{type(e).__name__}: {e}"
 
@@ -1148,7 +1159,7 @@ class EtienAsistentValidator:
 
     def vyhodnot_celok(self, zaznam: dict[str, Any] | None) -> dict[str, Any]:
         """
-        Jednotný vstup pre dirigenta app.py a všetky moduly (dopyty, výjazdy,
+        Jednotný vstup pre dirigenta (dirigent.py / app.py) a všetky moduly (dopyty, výjazdy,
         fakturácia/iDoklady, vstupná brána, Google Kalendár).
         """
         d = zaznam if isinstance(zaznam, dict) else {}
@@ -1190,7 +1201,7 @@ class EtienAsistentValidator:
         )
 
     def balicek_pre_dirigenta(self, zaznamy: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-        """Pripraví prehľadný súhrn pre dirigenta app.py naprieč 4 zónami a iDokladmi SR/ČR."""
+        """Pripraví prehľadný súhrn pre dirigenta naprieč 4 zónami a iDokladmi SR/ČR."""
         polozky = [z for z in (zaznamy or []) if isinstance(z, dict)]
         vyhodnotenia = [self.vyhodnot_celok(p) for p in polozky]
         pocty = {
