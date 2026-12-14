@@ -369,6 +369,8 @@ def _bezpecne_nacitaj_modul(cesta: str):
 dopyty_modul, _err_dopyty = _bezpecne_nacitaj_modul("moduly.dopyty_modul")
 vyjazd_modul, _err_vyjazd = _bezpecne_nacitaj_modul("moduly.vyjazd_modul")
 fakturacia_modul, _err_fakt = _bezpecne_nacitaj_modul("moduly.fakturacia_modul")
+vstup_brana_modul, _ = _bezpecne_nacitaj_modul("moduly.vstup_brana")
+gcal_sync_modul, _ = _bezpecne_nacitaj_modul("moduly.gcal_sync_modul")
 
 MODULY_OK = all(m is not None for m in (dopyty_modul, vyjazd_modul, fakturacia_modul))
 IMPORT_ERROR_MSG = "; ".join(x for x in (_err_dopyty, _err_vyjazd, _err_fakt) if x)
@@ -865,6 +867,7 @@ def _on_typ_paliva_change() -> None:
 
 
 def _vycisti_kartu_dopytu() -> None:
+    """Bezpečne vyčistí všetky polia karty dopytu (volané cez on_click callback pred vykreslením widgetov)."""
     ponuka = _ziskaj_sluzby_moznosti()
     kraj_default = "SR"
     st.session_state["cmd_dotaz_in"] = ""
@@ -1055,6 +1058,7 @@ def _on_form_miesto_change() -> None:
 
 sluzby_moznosti = _ziskaj_sluzby_moznosti()
 
+st.session_state.setdefault("cmd_dotaz_in", "")
 st.session_state.setdefault("form_datum_akcie", datetime.now().date())
 st.session_state.setdefault("form_krajina_sel", "SR")
 st.session_state.setdefault("form_miesto", "")
@@ -1106,7 +1110,6 @@ if st.sidebar.button("🏠 Domov (Veliteľský mostík)", use_container_width=Tr
     st.session_state[NAV_MENU_KEY] = "⚡ Veliteľský mostík (Dashboard)"
     st.rerun()
 
-# Keď všetko na pozadí funguje bez chýb, systémové hlášky ostávajú ticho skryté
 if je_problem_na_pozadi:
     st.sidebar.markdown(
         f"""
@@ -1125,6 +1128,9 @@ if je_problem_na_pozadi:
             st.sidebar.success(f"Opravené podklady: {res['invoices_fixed']}")
         st.rerun()
 
+active_gcal_mod = getattr(neuro, "gcal_modul", None) or gcal_sync_modul
+active_brana_mod = getattr(neuro, "vstup_brana", None) or vstup_brana_modul
+
 menu_moznosti = [
     "⚡ Veliteľský mostík (Dashboard)",
     "🚗 Kniha jázd (Automatická)",
@@ -1133,8 +1139,10 @@ menu_moznosti = [
     "🗺️ Dispečer (Trasy & SR/ČR)",
     "💶 Financmajster (Ekonomika)",
 ]
-if neuro.gcal_modul is not None and hasattr(neuro.gcal_modul, "render"):
+if active_gcal_mod is not None and hasattr(active_gcal_mod, "render"):
     menu_moznosti.append("🗓️ Google Kalendár")
+if active_brana_mod is not None and hasattr(active_brana_mod, "render"):
+    menu_moznosti.append("🚪 Vstupná brána (Médiá & GCal)")
 
 if NAV_MENU_KEY not in st.session_state or st.session_state[NAV_MENU_KEY] not in menu_moznosti:
     st.session_state[NAV_MENU_KEY] = menu_moznosti[0]
@@ -1205,8 +1213,8 @@ if "Veliteľský mostík" in menu:
                 st.rerun()
 
     with st.expander("📬 Reálny E-mail & SMS vstup + Databázový dopyt", expanded=False):
-        if neuro.vstup_brana and hasattr(neuro.vstup_brana, "zostava_do_dalsiej_kontroly"):
-            st.caption(neuro.vstup_brana.zostava_do_dalsiej_kontroly(neuro.INTERVAL_KONTROLY_HODIN))
+        if active_brana_mod and hasattr(active_brana_mod, "zostava_do_dalsiej_kontroly"):
+            st.caption(active_brana_mod.zostava_do_dalsiej_kontroly(neuro.INTERVAL_KONTROLY_HODIN))
 
         im1, im2, im3, im4 = st.columns(4)
         imap_server = im1.text_input("IMAP server", value=os.environ.get("ETIEN_IMAP_SERVER", ""))
@@ -1333,15 +1341,18 @@ if "Veliteľský mostík" in menu:
         top_c1, top_c2 = st.columns([4.4, 1.0])
         top_c1.text_input(
             "Požiadavka / partner / skratka / trasa",
-            value="",
             placeholder="napr. Piešťany SI + SS 22.12.2026, SS Trnava, 15.12.2026 Brno...",
             key="cmd_dotaz_in",
             on_change=_on_cmd_partner_change,
         )
         top_c2.markdown('<div style="padding-top:1.72rem;"></div>', unsafe_allow_html=True)
-        if top_c2.button("🧹 Vyčistiť", use_container_width=True, help="Vráti kartu do čistého stavu"):
-            _vycisti_kartu_dopytu()
-            st.rerun()
+        top_c2.button(
+            "🧹 Vyčistiť",
+            use_container_width=True,
+            help="Vráti kartu do čistého stavu",
+            key="btn_vycistit_kartu_dopytu",
+            on_click=_vycisti_kartu_dopytu,
+        )
 
         # 2. riadok: Dátum akcie | Cieľ / partner / región | Východisko | Krajina
         f1, f2, f3, f4 = st.columns([1.05, 1.85, 1.15, 0.75])
@@ -1682,6 +1693,11 @@ if "Veliteľský mostík" in menu:
                 ciel_cisty = str(form_miesto).strip()
                 vychodisko_ciste = str(form_vychodisko or "Bratislava").strip()
                 datum_akcie_str = cmd_datum.strftime("%Y-%m-%d")
+                poznamka_zapis = (
+                    f"Služba: {sluzba_cas_str} | Cesta: {cesta_cas_str} ({form_cesta:.1f}h) | "
+                    f"Rozpis: {rozpis_sluzieb_txt} | Palivo: {form_spotreba:g}l/100km × {form_cena_paliva:g}{sym_kod}/l "
+                    f"({balík['suma_km']:.2f} {sym_kod}) | Buffer: {buffer_min}min | Ubytovanie: {ubyt_v_mene:.2f} {sym_kod}"
+                )
 
                 novy_id = vloz_dopyt(
                     {
@@ -1695,11 +1711,7 @@ if "Veliteľský mostík" in menu:
                         "mena": mena_kod,
                         "celkova_suma": float(odmena_v_mene),
                         "km": float(km_spolu_efektivne),
-                        "poznamka": (
-                            f"Služba: {sluzba_cas_str} | Cesta: {cesta_cas_str} ({form_cesta:.1f}h) | "
-                            f"Rozpis: {rozpis_sluzieb_txt} | Palivo: {form_spotreba:g}l/100km × {form_cena_paliva:g}{sym_kod}/l "
-                            f"({balík['suma_km']:.2f} {sym_kod}) | Buffer: {buffer_min}min | Ubytovanie: {ubyt_v_mene:.2f} {sym_kod}"
-                        ),
+                        "poznamka": poznamka_zapis,
                     }
                 )
 
@@ -1729,6 +1741,31 @@ if "Veliteľský mostík" in menu:
                         }
                     )
 
+                # Nadväzná synchronizácia do Google Kalendára (ak je modul dostupný)
+                gcal_msg = ""
+                if active_gcal_mod is not None and hasattr(active_gcal_mod, "uloz_udalost_z_dopytu"):
+                    try:
+                        gcal_res = active_gcal_mod.uloz_udalost_z_dopytu(
+                            dopyt_id=novy_id,
+                            datum=datum_akcie_str,
+                            zaciatok=sluzba_od_val.strftime("%H:%M"),
+                            koniec=sluzba_do_val.strftime("%H:%M"),
+                            odchod=cesta_od_val.strftime("%H:%M"),
+                            hodiny=float(spolu_hodiny),
+                            sluzba=sluzba_na_zapis,
+                            organizacia=ciel_cisty,
+                            miesto=ciel_cisty,
+                            popis=poznamka_zapis,
+                            krajina=kraj_kod,
+                            vynimka_potvrdena=potvrdena_vynimka_val,
+                            kolizia_potvrdena=potvrdena_vynimka_val,
+                            buffer_minut=buffer_min,
+                        )
+                        if isinstance(gcal_res, dict) and gcal_res.get("status") == "SYNCHRONIZOVANE":
+                            gcal_msg = " + GCal"
+                    except Exception:
+                        pass
+
                 neuro.learn_partner_pattern(
                     partner=ciel_cisty,
                     krajina=kraj_kod,
@@ -1754,7 +1791,7 @@ if "Veliteľský mostík" in menu:
                 st.session_state.pop(LAST_AUTO_PARTNER_INFO_KEY, None)
                 osviez_dirigent_cache()
                 kj_msg = f" + Kniha jázd #{kj_id}" if kj_id else ""
-                st.toast(f"Záznam #{novy_id}{kj_msg} bol uložený ({stav_zapisu}).")
+                st.toast(f"Záznam #{novy_id}{kj_msg}{gcal_msg} bol uložený ({stav_zapisu}).")
                 st.rerun()
 
 elif "Kniha jázd" in menu:
@@ -1892,4 +1929,9 @@ elif "Financmajster" in menu:
     fakturacia_modul.render()
 
 elif "Google Kalendár" in menu:
-    neuro.gcal_modul.render()
+    if active_gcal_mod is not None and hasattr(active_gcal_mod, "render"):
+        active_gcal_mod.render()
+
+elif "Vstupná brána" in menu:
+    if active_brana_mod is not None and hasattr(active_brana_mod, "render"):
+        active_brana_mod.render()
