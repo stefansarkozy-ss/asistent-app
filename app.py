@@ -21,6 +21,7 @@ from dirigent import (
     EtienNeurosytemConductor,
     na_eur,
 )
+from most_pomocnik import rendruj_sondar_alebo_modul, zjednot_zonu_semafora
 from pravidla import (
     LEGISLATIVA,
     ZONA_CERVENA,
@@ -374,6 +375,7 @@ vyjazd_modul, _err_vyjazd = _bezpecne_nacitaj_modul("moduly.vyjazd_modul")
 fakturacia_modul, _err_fakt = _bezpecne_nacitaj_modul("moduly.fakturacia_modul")
 vstup_brana_modul, _ = _bezpecne_nacitaj_modul("moduly.vstup_brana")
 gcal_sync_modul, _ = _bezpecne_nacitaj_modul("moduly.gcal_sync_modul")
+most_sync_modul, _ = _bezpecne_nacitaj_modul("moduly.most_sync_modul")
 
 MODULY_OK = all(m is not None for m in (dopyty_modul, vyjazd_modul, fakturacia_modul))
 IMPORT_ERROR_MSG = "; ".join(x for x in (_err_dopyty, _err_vyjazd, _err_fakt) if x)
@@ -558,7 +560,7 @@ def _aktualne_km_spolu() -> float:
     return round(km_zadane * 2.0 if tam_a_spat else km_zadane, 2)
 
 
-def _vypocitaj_kompletny_balík_sum(
+def _vypocitaj_kompletny_balik_sum(
     polozky_s_hodinami_a_sadzbou: list[tuple[str, float, float]],
     cas_cesta_h: float,
     kilometre_spolu: float,
@@ -1169,6 +1171,8 @@ if active_gcal_mod is not None and hasattr(active_gcal_mod, "render"):
     menu_moznosti.append("🗓️ Google Kalendár")
 if active_brana_mod is not None and hasattr(active_brana_mod, "render"):
     menu_moznosti.append("🚪 Vstupná brána (Médiá & GCal)")
+if most_sync_modul is not None and hasattr(most_sync_modul, "render"):
+    menu_moznosti.append("🔌 Mostík & Zber dát")
 
 if NAV_MENU_KEY not in st.session_state or st.session_state[NAV_MENU_KEY] not in menu_moznosti:
     st.session_state[NAV_MENU_KEY] = menu_moznosti[0]
@@ -1211,6 +1215,7 @@ zvuk_vynimky = st.sidebar.checkbox("🔊 Zvuk pri výnimkách / kríze", value=T
 if not MODULY_OK:
     st.error(f"Kritická chyba modulov: {IMPORT_ERROR_MSG}")
     st.stop()
+
 
 # ==========================================
 # HLAVNÝ OBSAH PODĽA VÝBERU
@@ -1574,7 +1579,7 @@ if "Veliteľský mostík" in menu:
             f"{naz} ({hd:g}h × {sz:g}{sym_kod}/1h)" for naz, hd, sz in polozky_s_hodinami_a_sadzbou
         )
 
-        balík = _vypocitaj_kompletny_balík_sum(
+        balik = _vypocitaj_kompletny_balik_sum(
             polozky_s_hodinami_a_sadzbou=polozky_s_hodinami_a_sadzbou,
             cas_cesta_h=form_cesta,
             kilometre_spolu=km_spolu_efektivne,
@@ -1583,7 +1588,7 @@ if "Veliteľský mostík" in menu:
             ubytovanie=form_ubyt,
             krajina_kod=kraj_kod,
         )
-        celkova_suma_balika = balík["celkova_suma"]
+        celkova_suma_balika = balik["celkova_suma"]
 
         sluzba_cas_str = f"{sluzba_od_val.strftime('%H:%M')}–{sluzba_do_val.strftime('%H:%M')}"
         cesta_cas_str = f"{cesta_od_val.strftime('%H:%M')}–{cesta_do_val.strftime('%H:%M')}"
@@ -1594,10 +1599,10 @@ if "Veliteľský mostík" in menu:
                 <div class="etien-summary-grid">
                     <span><strong>Čas služby:</strong> {sluzba_cas_str} ({spolu_hodiny:g} h)</span>
                     <span><strong>Čas cesty:</strong> {cesta_cas_str} ({form_cesta:g} h)</span>
-                    <span><strong>Služby ({rozpis_sluzieb_txt}):</strong> {peniaze(balík["suma_sluzba"], mena_kod)}</span>
-                    <span><strong>Cesta:</strong> {peniaze(balík["suma_cesta"], mena_kod)}</span>
-                    <span><strong>Km ({km_spolu_efektivne:g} km · {form_spotreba:g}l/100km · {form_cena_paliva:g}{sym_kod}/l):</strong> {peniaze(balík["suma_km"], mena_kod)}</span>
-                    <span><strong>Ubytovanie:</strong> {peniaze(balík["suma_ubytovanie"], mena_kod)}</span>
+                    <span><strong>Služby ({rozpis_sluzieb_txt}):</strong> {peniaze(balik["suma_sluzba"], mena_kod)}</span>
+                    <span><strong>Cesta:</strong> {peniaze(balik["suma_cesta"], mena_kod)}</span>
+                    <span><strong>Km ({km_spolu_efektivne:g} km · {form_spotreba:g}l/100km · {form_cena_paliva:g}{sym_kod}/l):</strong> {peniaze(balik["suma_km"], mena_kod)}</span>
+                    <span><strong>Ubytovanie:</strong> {peniaze(balik["suma_ubytovanie"], mena_kod)}</span>
                     <span class="etien-summary-total">Spolu: {peniaze(celkova_suma_balika, mena_kod)}</span>
                 </div>
             </div>
@@ -1649,18 +1654,15 @@ if "Veliteľský mostík" in menu:
 
         je_kriza_stav = bool(ekon.get("je_kriza"))
         ma_realnu_vynimku = bool(vynimky_ciste)
-        if not ma_vyplneny_ciel and not je_kriza_stav:
-            zobrazena_zona = ZONA_ORANZOVA
-            zobrazeny_odznak = "🟠"
-        elif je_kriza_stav or (ma_realnu_vynimku and not potvrdena_vynimka):
-            zobrazena_zona = ZONA_CERVENA
-            zobrazeny_odznak = "🔴"
-        else:
-            semafor_dict = ekon.get("semafor") if isinstance(ekon.get("semafor"), dict) else {}
-            zobrazena_zona = str(semafor_dict.get("zona") or ZONA_ZLTA)
-            if zobrazena_zona == ZONA_CERVENA and not ma_realnu_vynimku:
-                zobrazena_zona = ZONA_ZLTA
-            zobrazeny_odznak = "🟢" if zobrazena_zona == "ZELENÁ" else ("🟠" if zobrazena_zona == ZONA_ORANZOVA else "🟡")
+        zobrazena_zona, zobrazeny_odznak = zjednot_zonu_semafora(
+            ekon=ekon,
+            ma_vyplneny_ciel=ma_vyplneny_ciel,
+            ma_realnu_vynimku=ma_realnu_vynimku,
+            potvrdena_vynimka=potvrdena_vynimka,
+            zona_cervena=ZONA_CERVENA,
+            zona_oranzova=ZONA_ORANZOVA,
+            zona_zlta=ZONA_ZLTA,
+        )
 
         cisty_vynos_val = _cislo(ekon.get("cisty_vynos"), 0.0)
         priame_naklady_val = _cislo(ekon.get("priame_naklady_spolu"), 0.0)
@@ -1741,7 +1743,7 @@ if "Veliteľský mostík" in menu:
                 poznamka_zapis = (
                     f"Služba: {sluzba_cas_str} | Cesta: {cesta_cas_str} ({form_cesta:.1f}h) | "
                     f"Rozpis: {rozpis_sluzieb_txt} | Palivo: {form_spotreba:g}l/100km × {form_cena_paliva:g}{sym_kod}/l "
-                    f"({balík['suma_km']:.2f} {sym_kod}) | Buffer: {buffer_min}min | Ubytovanie: {ubyt_v_mene:.2f} {sym_kod}"
+                    f"({balik['suma_km']:.2f} {sym_kod}) | Buffer: {buffer_min}min | Ubytovanie: {ubyt_v_mene:.2f} {sym_kod}"
                 )
 
                 novy_id = vloz_dopyt(
@@ -1778,7 +1780,7 @@ if "Veliteľský mostík" in menu:
                             "spotreba_l_100km": form_spotreba,
                             "palivo_typ": palivo_typ_sel,
                             "cena_paliva": form_cena_paliva,
-                            "naklad_palivo": balík["suma_km"],
+                            "naklad_palivo": balik["suma_km"],
                             "mena": mena_kod,
                             "stav": "AUTOMATICKY",
                             "poznamka": f"Nadväznosť na dopyt #{novy_id} ({stav_zapisu})",
@@ -1967,11 +1969,7 @@ elif "Štatistický & Psychohygienický Radar" in menu:
             st.info("Zatiaľ nie sú zapísané žiadne rozhodnutia ani potvrdené výnimky dirigenta.")
 
 elif "Sondár" in menu:
-    if dopyty_modul is not None and hasattr(dopyty_modul, "render"):
-        try:
-            dopyty_modul.render(conductor=neuro)
-        except TypeError:
-            dopyty_modul.render()
+    rendruj_sondar_alebo_modul(dopyty_modul, neuro)
 
 elif "Dispečer" in menu:
     if vyjazd_modul is not None and hasattr(vyjazd_modul, "render"):
@@ -1988,3 +1986,7 @@ elif "Google Kalendár" in menu:
 elif "Vstupná brána" in menu:
     if active_brana_mod is not None and hasattr(active_brana_mod, "render"):
         active_brana_mod.render()
+
+elif "Mostík & Zber dát" in menu:
+    if most_sync_modul is not None and hasattr(most_sync_modul, "render"):
+        most_sync_modul.render(conductor=neuro)
