@@ -1,0 +1,15 @@
+[
+  {
+    "cas": "2026-12-14 01:55:19",
+    "typ": "VYNIMKA_SCHVALENA",
+    "detail": {
+      "dopyt_id": 1,
+      "miesto": "Piešťany",
+      "sluzba": "Individuálna supervízia (SI) + Skupinová supervízia (SS)",
+      "datum": "2026-12-22",
+      "dovody": [
+        "Reálny hodinový výnos (38,31 €/h) je pod cieľovou hranicou 50,00 €/h – odporúčaná úprava/doplatok: +135,04 €."
+      ]
+    }
+  }
+]

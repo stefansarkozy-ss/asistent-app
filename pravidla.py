@@ -217,6 +217,7 @@ _PREDVOLENA_KONFIGURACIA: dict[str, Any] = {
         "min_hodinovy_vynos_eur": MIN_HODINOVY_VYNOS_EUR,
         "sadzba_cesta_hod_eur": SADZBA_CAS_CESTY_EUR,
         "kombinacia_plus_rezim": "max",
+        "pouzit_palivo_ako_hlavny_naklad_km": True,
     },
     "ciele": {
         "mesacny_eur": 5000.0,
@@ -407,6 +408,44 @@ def odchod_a_koniec(
     odchod = zaciatok - timedelta(minutes=pred_min)
     koniec = zaciatok + timedelta(hours=hod_val, minutes=po_min)
     return odchod, zaciatok, koniec
+
+
+def casove_okno_sluzby_a_cesty(
+    datum_obj: date,
+    zaciatok_sluzby: Any,
+    hodiny_sluzby: Any,
+    km_efektivne: Any = 0.0,
+    hodiny_cesty_zadane: Any = 0.0,
+    rezerva_minuty: Any = 15,
+) -> dict[str, Any]:
+    """Vypočíta jednotné časové okno služby a cesty (odchod, začiatok, koniec, návrat)."""
+    t_start = ako_cas(zaciatok_sluzby) or time(9, 0)
+    hod_s = max(0.0, _cislo(hodiny_sluzby, 0.0))
+    km_val = max(0.0, _cislo(km_efektivne, 0.0))
+    hod_c_zad = max(0.0, _cislo(hodiny_cesty_zadane, 0.0))
+    rezerva_m = int(round(max(0.0, _cislo(rezerva_minuty, 15.0))))
+
+    min_jazdy = minuty_jazdy(km_val)
+    hod_cesty = round(hod_c_zad if hod_c_zad > 0 else (min_jazdy / 60.0), 2)
+    polovica_cesty_min = int(round((hod_cesty * 60.0) / 2.0)) if km_val > 0 or hod_c_zad > 0 else 0
+
+    odchod, sluzba_od_dt, sluzba_do_dt = odchod_a_koniec(
+        datum_obj,
+        t_start,
+        hod_s,
+        polovica_cesty_min + (rezerva_m if polovica_cesty_min > 0 else 0),
+        po_min=0,
+    )
+    navrat_dt = sluzba_do_dt + timedelta(minutes=polovica_cesty_min + (rezerva_m if polovica_cesty_min > 0 else 0))
+
+    return {
+        "sluzba_od": sluzba_od_dt.time(),
+        "sluzba_do": sluzba_do_dt.time(),
+        "cesta_od": odchod.time(),
+        "cesta_do": navrat_dt.time(),
+        "hodiny_cesty": hod_cesty,
+        "minuty_jazdy": min_jazdy,
+    }
 
 
 def nacitaj_csv_partnerov(chyby: list[str] | None = None) -> list[dict[str, str]]:
@@ -654,6 +693,55 @@ def sadzba_za_hodinu(sluzba: str | None, krajina: Any) -> float:
     return float(rozklad["efektivna_sadzba"])
 
 
+def vypocitaj_polozky_sluzieb(
+    polozky: list[dict[str, Any]] | list[tuple[Any, Any, Any]] | None,
+    krajina: Any = "SR",
+) -> dict[str, Any]:
+    """Spracuje viacero riadkov služieb s vlastnými hodinami a sadzbami."""
+    kod = kod_krajiny(krajina)
+    cennik = HODINOVE_SADZBY.get(kod, HODINOVE_SADZBY["SR"])
+    spracovane: list[dict[str, Any]] = []
+    hodiny_spolu = 0.0
+    suma_spolu = 0.0
+
+    for item in polozky or []:
+        if isinstance(item, dict):
+            nazov = str(item.get("sluzba") or item.get("nazov") or "Supervízia").strip() or "Supervízia"
+            hod = max(0.0, _cislo(item.get("hodiny"), 0.0))
+            kat = kategoria_sluzby(nazov)
+            predvolena = float(cennik.get(kat, cennik.get("Supervízia", 55.0)))
+            sadzba = max(0.0, _cislo(item.get("sadzba"), predvolena))
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            nazov = str(item[0] or "Supervízia").strip() or "Supervízia"
+            hod = max(0.0, _cislo(item[1], 0.0))
+            kat = kategoria_sluzby(nazov)
+            predvolena = float(cennik.get(kat, cennik.get("Supervízia", 55.0)))
+            sadzba = max(0.0, _cislo(item[2] if len(item) >= 3 else predvolena, predvolena))
+        else:
+            continue
+
+        medzisucet = round(hod * sadzba, 2)
+        hodiny_spolu = round(hodiny_spolu + hod, 2)
+        suma_spolu = round(suma_spolu + medzisucet, 2)
+        spracovane.append(
+            {
+                "sluzba": nazov,
+                "kategoria": kat,
+                "hodiny": round(hod, 2),
+                "sadzba": round(sadzba, 2),
+                "medzisucet": medzisucet,
+            }
+        )
+
+    efektivna_sadzba = round(suma_spolu / hodiny_spolu, 2) if hodiny_spolu > 0 else 0.0
+    return {
+        "polozky": spracovane,
+        "hodiny_spolu": hodiny_spolu,
+        "suma_spolu": suma_spolu,
+        "efektivna_sadzba": efektivna_sadzba,
+    }
+
+
 def stravne_za_cas(krajina: Any, hodiny_mimo: Any) -> float:
     hod = max(0.0, _cislo(hodiny_mimo, 0.0))
     pasma = LEGISLATIVA[kod_krajiny(krajina)]["stravne"]
@@ -673,19 +761,23 @@ def vypocitaj_naklady(
     hodiny_mimo: Any = None,
     spotreba_l_100km: Any = None,
     palivo: str | None = None,
+    cena_paliva: Any = None,
     ubytovanie: Any = 0.0,
+    polozky_sluzieb: list[dict[str, Any]] | list[tuple[Any, Any, Any]] | None = None,
 ) -> dict[str, Any]:
     kod = kod_krajiny(krajina)
     info = LEGISLATIVA[kod]
-    hod_s = max(0.0, _cislo(hodiny_sluzby, 0.0))
     km_base = max(0.0, _cislo(km_tam, 0.0))
     ubyt = max(0.0, _cislo(ubytovanie, 0.0))
+
+    rozpis_poloziek = vypocitaj_polozky_sluzieb(polozky_sluzieb, kod) if polozky_sluzieb else None
+    hod_s = max(0.0, rozpis_poloziek["hodiny_spolu"] if rozpis_poloziek else _cislo(hodiny_sluzby, 0.0))
 
     if zretazene_km is not None and _cislo(zretazene_km, -1.0) >= 0:
         nasobok = _cislo(ziskaj_pravidlo("ekonomika.zretazenie_nasobok_km", 1.0), 1.0)
         uctovane_km = round(_cislo(zretazene_km, 0.0) * nasobok, 1)
     elif spatocna:
-        nasobok = _cislo(ziskaj_pravidlo("ekonomika.spatocna_nasobok_km", 2.0), 2.0)
+        nasobok = _cislo(ziskaj_pravidlo("ekonomika.spatocna_nasobobok_km", 2.0), 2.0)
         uctovane_km = round(km_base * nasobok, 1)
     else:
         nasobok = _cislo(ziskaj_pravidlo("ekonomika.samostatna_nasobok_km", 1.0), 1.0)
@@ -694,8 +786,12 @@ def vypocitaj_naklady(
     hod_cesty = round(minuty_jazdy(uctovane_km) / 60.0, 2)
     mimo_hod = max(hod_s + hod_cesty, _cislo(hodiny_mimo, 0.0)) if hodiny_mimo is not None else round(hod_s + hod_cesty, 2)
 
-    sadzba_h = sadzba_za_hodinu(sluzba, kod)
-    odmena_orientacna = round(hod_s * sadzba_h, 2)
+    if rozpis_poloziek and rozpis_poloziek["polozky"]:
+        sadzba_h = rozpis_poloziek["efektivna_sadzba"]
+        odmena_orientacna = rozpis_poloziek["suma_spolu"]
+    else:
+        sadzba_h = sadzba_za_hodinu(sluzba, kod)
+        odmena_orientacna = round(hod_s * sadzba_h, 2)
 
     nahrada_km_sadzba = _cislo(info.get("nahrada_za_km"), 0.0)
     nahrada_za_km = round(uctovane_km * nahrada_km_sadzba, 2)
@@ -708,11 +804,17 @@ def vypocitaj_naklady(
         ),
     )
     typ_paliva = str(palivo or ziskaj_pravidlo("ekonomika.predvolene_palivo", PREDVOLENE_PALIVO) or "benzin").strip().lower()
-    cena_phm = _cislo(info.get("phm_nafta" if "naft" in typ_paliva or "dies" in typ_paliva else "phm_benzin"), 0.0)
+    predvolena_cena_phm = _cislo(info.get("phm_nafta" if "naft" in typ_paliva or "dies" in typ_paliva else "phm_benzin"), 0.0)
+    cena_phm = max(0.0, _cislo(cena_paliva, predvolena_cena_phm)) if cena_paliva is not None else predvolena_cena_phm
     naklad_phm = round((uctovane_km / 100.0) * spotreba * cena_phm, 2)
 
     stravne = stravne_za_cas(kod, mimo_hod)
-    priame_naklady = round(nahrada_za_km + naklad_phm + stravne + ubyt, 2)
+    hlavny_naklad_km = (
+        naklad_phm
+        if (bool(ziskaj_pravidlo("ekonomika.pouzit_palivo_ako_hlavny_naklad_km", True)) and naklad_phm > 0.0)
+        else nahrada_za_km
+    )
+    priame_naklady = round(hlavny_naklad_km + stravne + ubyt, 2)
 
     return {
         "krajina": kod,
@@ -727,11 +829,14 @@ def vypocitaj_naklady(
         "hodiny_cesty": hod_cesty,
         "hodiny_mimo": mimo_hod,
         "nahrada_za_km": nahrada_za_km,
-        "naklady_km": nahrada_za_km,
+        "naklady_km": hlavny_naklad_km,
         "naklad_phm": naklad_phm,
+        "cena_paliva": cena_phm,
+        "spotreba_l_100km": spotreba,
         "stravne": stravne,
         "ubytovanie": ubyt,
         "priame_naklady": priame_naklady,
+        "polozky_sluzieb": rozpis_poloziek["polozky"] if rozpis_poloziek else [],
     }
 
 
@@ -894,7 +999,7 @@ def zostav_hlavicku_idoklady(
 
     hodnota = _cislo(suma, 0.0)
     if ciel_mena != info.get("mena"):
-        hodnota = prevod_meny(hodnota, cieľ_mena, str(info.get("mena") or "EUR"))
+        hodnota = prevod_meny(hodnota, ciel_mena, str(info.get("mena") or "EUR"))
         ciel_mena = str(info.get("mena") or "EUR")
 
     dt_obj = ako_datum(datum_akcie) or date.today()

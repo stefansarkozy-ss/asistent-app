@@ -1,0 +1,24 @@
+{
+  "Piešťany": {
+    "pocet": 1,
+    "krajina": "SR",
+    "sluzba": "Individuálna supervízia (SI) + Skupinová supervízia (SS)",
+    "avg_hodiny": 5.0,
+    "avg_km": 160.0,
+    "avg_cas_cesta_h": 2.3,
+    "avg_ubytovanie_eur": 0.0,
+    "avg_odmena": 337.54,
+    "historia": [
+      {
+        "datum": "2026-12-14",
+        "krajina": "SR",
+        "sluzba": "Individuálna supervízia (SI) + Skupinová supervízia (SS)",
+        "hodiny": 5.0,
+        "km": 160.0,
+        "cesta_h": 2.3,
+        "ubytovanie_eur": 0.0,
+        "odmena": 337.54
+      }
+    ]
+  }
+}

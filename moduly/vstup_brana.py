@@ -22,6 +22,41 @@ import streamlit as st
 
 from databaze import get_connection
 
+try:
+    from pravidla import (  # type: ignore
+        _cislo as _pr_cislo,
+        ako_datum as _pr_ako_datum,
+        bez_diakritiky as _pr_bez_diakritiky,
+        kategoria_sluzby as _pr_kategoria_sluzby,
+        kod_krajiny as _pr_kod_krajiny,
+        odhadni_km as _pr_odhadni_km,
+    )
+except Exception:
+    _pr_cislo = None
+    _pr_ako_datum = None
+    _pr_bez_diakritiky = None
+    _pr_kategoria_sluzby = None
+    _pr_kod_krajiny = None
+    _pr_odhadni_km = None
+
+try:
+    from validator import skontroluj_zaznam as _val_skontroluj_zaznam  # type: ignore
+except Exception:
+    _val_skontroluj_zaznam = None
+
+try:
+    from moduly.fakturacia_modul import (  # type: ignore
+        spracuj_udalost_z_kalendara_pre_fakturaciu as _fa_spracuj_gcal,
+    )
+except Exception:
+    try:
+        from fakturacia_modul import (  # type: ignore
+            spracuj_udalost_z_kalendara_pre_fakturaciu as _fa_spracuj_gcal,
+        )
+    except Exception:
+        _fa_spracuj_gcal = None
+
+
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ARCHIVE_DIR = os.path.join(BASE_DIR, "Archív")
 STATE_FILE = os.path.join(ARCHIVE_DIR, "vstup_brana_stav.json")
@@ -89,6 +124,7 @@ LOKALITY_CZ: tuple[tuple[str, str], ...] = (
 _DATUM_RE = re.compile(r"\b(20\d{2}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}\.\d{1,2}\.20\d{2})\b")
 _CAS_RE = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b")
 _HOD_RE = re.compile(r"\b(\d+(?:[.,]\d+)?)\s*(?:h|hod|hodin|hodiny|hodina)\b")
+_KM_RE = re.compile(r"\b(\d+(?:[.,]\d+)?)\s*km\b")
 
 
 def _zaznamenaj_chybu(sprava: str) -> None:
@@ -106,6 +142,11 @@ def _nacitaj_poslednu_chybu() -> str:
 
 
 def _bez_diakritiky(hodnota: str | None) -> str:
+    if callable(_pr_bez_diakritiky):
+        try:
+            return str(_pr_bez_diakritiky(hodnota))
+        except Exception:
+            pass
     txt = str(hodnota or "").strip()
     if not txt:
         return ""
@@ -131,6 +172,11 @@ def _bezpecny_int(hodnota: Any, predvolene: int) -> int:
 
 
 def _bezpecny_float(hodnota: Any, predvolene: float) -> float:
+    if callable(_pr_cislo):
+        try:
+            return float(_pr_cislo(hodnota, predvolene))
+        except Exception:
+            pass
     if hodnota is None or isinstance(hodnota, bool):
         return predvolene
     if isinstance(hodnota, (int, float)):
@@ -305,6 +351,32 @@ def _nacitaj_partnerov_z_db() -> list[str]:
     except Exception as exc:
         _zaznamenaj_chybu(f"Chyba pri čítaní partnerov: {exc}")
     return nazvy
+
+
+def _nacitaj_alias_mapu() -> list[dict[str, Any]]:
+    """Načíta naučené väzby partnerov, služieb, priemerných hodín a krajiny z ai_alias_map."""
+    zaznamy: list[dict[str, Any]] = []
+    try:
+        with get_connection() as conn:
+            cur = conn.cursor()
+            stlpce = _get_table_columns(cur, "ai_alias_map")
+            if {"partner_nazov", "typ_sluzby", "avg_hodiny", "krajina"}.issubset(stlpce):
+                rows = cur.execute(
+                    "SELECT klucove_slovo, partner_nazov, typ_sluzby, avg_hodiny, krajina FROM ai_alias_map"
+                ).fetchall()
+                for r in rows:
+                    zaznamy.append(
+                        {
+                            "kluc": _bez_diakritiky(str(r[0] or "")),
+                            "partner": str(r[1] or "").strip(),
+                            "sluzba": str(r[2] or "").strip(),
+                            "hodiny": _bezpecny_float(r[3], 4.0),
+                            "krajina": str(r[4] or "SR").strip(),
+                        }
+                    )
+    except Exception:
+        pass
+    return zaznamy
 
 
 def ma_uplynuty_interval(interval_hodin: float = INTERVAL_HODIN) -> bool:
@@ -530,6 +602,13 @@ def _normalizuj_datum(hodnota: str) -> str:
     txt = str(hodnota or "").strip()
     if not txt:
         return ""
+    if callable(_pr_ako_datum):
+        try:
+            d_obj = _pr_ako_datum(txt)
+            if isinstance(d_obj, dt.date):
+                return d_obj.strftime("%Y-%m-%d")
+        except Exception:
+            pass
     for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%d.%m.%Y", "%d.%m.%y"):
         try:
             return dt.datetime.strptime(txt[:10], fmt).strftime("%Y-%m-%d")
@@ -539,7 +618,7 @@ def _normalizuj_datum(hodnota: str) -> str:
 
 
 def _krok_1_analyza(surovy_vstup: dict[str, Any], vetva: str) -> dict[str, Any]:
-    """Krok 1: Analýza štruktúry, textu, času, dátumu a lokality vstupu."""
+    """Krok 1: Analýza štruktúry, textu, času, dátumu, hodín, km a lokality vstupu."""
     text = str(surovy_vstup.get("text") or surovy_vstup.get("summary") or "").strip()
     predmet = str(surovy_vstup.get("predmet") or surovy_vstup.get("summary") or "").strip()
     odosielatel = str(surovy_vstup.get("odosielatel") or surovy_vstup.get("organizer") or "").strip()
@@ -564,6 +643,11 @@ def _krok_1_analyza(surovy_vstup: dict[str, Any], vetva: str) -> dict[str, Any]:
     if hodiny_zistene <= 0.0 and surovy_vstup.get("hodiny") is not None:
         hodiny_zistene = max(0.0, _bezpecny_float(surovy_vstup.get("hodiny"), 0.0))
 
+    km_match = _KM_RE.search(spojeny_norm)
+    km_zistene = _bezpecny_float(km_match.group(1), 0.0) if km_match else 0.0
+    if km_zistene <= 0.0 and surovy_vstup.get("km") is not None:
+        km_zistene = max(0.0, _bezpecny_float(surovy_vstup.get("km"), 0.0))
+
     return {
         "vetva": vetva,
         "id": str(surovy_vstup.get("id") or surovy_vstup.get("event_id") or "").strip(),
@@ -576,10 +660,15 @@ def _krok_1_analyza(surovy_vstup: dict[str, Any], vetva: str) -> dict[str, Any]:
         "datum_zisteny": datum_zisteny,
         "cas_zisteny": cas_zisteny,
         "hodiny_zistene": hodiny_zistene,
+        "km_zistene": km_zistene,
     }
 
 
-def _krok_2_indukcia(analyza: dict[str, Any], znami_partneri: list[str] | None = None) -> dict[str, Any]:
+def _krok_2_indukcia(
+    analyza: dict[str, Any],
+    znami_partneri: list[str] | None = None,
+    alias_mapa: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Krok 2: Indukcia partnera, krajiny (SR/ČR), meny (EUR/CZK), služby a pamäťových väzieb."""
     spojeny_norm = _bez_diakritiky(
         f"{analyza['odosielatel']} {analyza['predmet']} {analyza['text']} {analyza['lokalita_raw']}"
@@ -588,13 +677,30 @@ def _krok_2_indukcia(analyza: dict[str, Any], znami_partneri: list[str] | None =
     krajina = "SR"
     mena = "EUR"
     partner = ""
+    sluzba_z_pamate = ""
+    hodiny_z_pamate = 0.0
 
-    for kluc, nazov in LOKALITY_CZ:
-        if kluc in spojeny_norm:
-            krajina = "ČR"
-            mena = "CZK"
-            partner = nazov
+    aliasy = alias_mapa if alias_mapa is not None else _nacitaj_alias_mapu()
+    for al in aliasy:
+        p_al = str(al.get("partner") or "").strip()
+        k_al = str(al.get("kluc") or "").strip()
+        p_al_norm = _bez_diakritiky(p_al)
+        if (len(p_al_norm) >= 3 and p_al_norm in spojeny_norm) or (len(k_al) >= 3 and k_al in spojeny_norm):
+            partner = p_al
+            sluzba_z_pamate = str(al.get("sluzba") or "")
+            hodiny_z_pamate = _bezpecny_float(al.get("hodiny"), 0.0)
+            if str(al.get("krajina") or "").upper() in {"ČR", "CZ"}:
+                krajina = "ČR"
+                mena = "CZK"
             break
+
+    if not partner:
+        for kluc, nazov in LOKALITY_CZ:
+            if kluc in spojeny_norm:
+                krajina = "ČR"
+                mena = "CZK"
+                partner = nazov
+                break
 
     if not partner:
         for kluc, nazov in LOKALITY_SR:
@@ -604,7 +710,15 @@ def _krok_2_indukcia(analyza: dict[str, Any], znami_partneri: list[str] | None =
                 partner = nazov
                 break
 
-    if any(tok in spojeny_norm for tok in ("kc", "czk", "cr", "ceska republika", "czech")):
+    if callable(_pr_kod_krajiny):
+        try:
+            k_det = _pr_kod_krajiny(f"{partner} {analyza['lokalita_raw']} {spojeny_norm}")
+            if k_det == "ČR":
+                krajina = "ČR"
+                mena = "CZK"
+        except Exception:
+            pass
+    elif any(tok in spojeny_norm for tok in ("kc", "czk", "cr", "ceska republika", "czech")):
         krajina = "ČR"
         mena = "CZK"
     elif any(tok in spojeny_norm for tok in ("eur", "€", "slovensko", "sr")):
@@ -622,22 +736,35 @@ def _krok_2_indukcia(analyza: dict[str, Any], znami_partneri: list[str] | None =
     if not partner and analyza["lokalita_raw"]:
         partner = analyza["lokalita_raw"]
 
-    zvolena_sluzba = "Konzultácia / Koučing"
+    zvolena_sluzba = sluzba_z_pamate or "Konzultácia / Koučing"
     for sluzba_nazov, slova in SLUZBY_KLUC.items():
         if any(s in spojeny_norm for s in slova):
             zvolena_sluzba = sluzba_nazov
             break
 
-    hodiny = analyza["hodiny_zistene"] if analyza["hodiny_zistene"] > 0 else 4.0
+    hodiny = (
+        analyza["hodiny_zistene"]
+        if analyza["hodiny_zistene"] > 0
+        else (hodiny_z_pamate if hodiny_z_pamate > 0 else 4.0)
+    )
+
+    miesto_final = analyza["lokalita_raw"] or partner
+    km_final = _bezpecny_float(analyza.get("km_zistene"), 0.0)
+    if km_final <= 0.0 and callable(_pr_odhadni_km) and miesto_final:
+        try:
+            km_final = max(0.0, float(_pr_odhadni_km(miesto_final)))
+        except Exception:
+            km_final = 0.0
 
     return {
         **analyza,
         "partner": partner,
-        "miesto": analyza["lokalita_raw"] or partner,
+        "miesto": miesto_final,
         "krajina": krajina,
         "mena": mena,
         "sluzba": zvolena_sluzba,
         "hodiny": hodiny,
+        "km": km_final,
     }
 
 
@@ -669,6 +796,25 @@ def _krok_3_dedukcia(indukcia: dict[str, Any]) -> dict[str, Any]:
         zona = "ORANŽOVÁ"
     else:
         zona = "ŽLTÁ"
+
+    if callable(_val_skontroluj_zaznam) and not je_kriza and not chybajuce:
+        try:
+            audit = _val_skontroluj_zaznam(
+                {
+                    "partner": indukcia.get("partner"),
+                    "miesto": indukcia.get("miesto"),
+                    "sluzby": indukcia.get("sluzba"),
+                    "datum_akcie": indukcia.get("datum_zisteny"),
+                    "hodiny": indukcia.get("hodiny"),
+                    "km": indukcia.get("km"),
+                    "krajina": indukcia.get("krajina"),
+                    "mena": indukcia.get("mena"),
+                }
+            )
+            if isinstance(audit, dict) and str(audit.get("zona") or "").upper() in {"ČERVENÁ", "CERVENA"}:
+                zona = "ČERVENÁ"
+        except Exception:
+            pass
 
     return {
         **indukcia,
@@ -739,6 +885,7 @@ def _krok_5_aplikacia(overenie: dict[str, Any]) -> dict[str, Any]:
         "mena": overenie.get("mena") or "EUR",
         "sluzba": overenie.get("sluzba") or "Konzultácia / Koučing",
         "hodiny": overenie.get("hodiny") or 4.0,
+        "km": overenie.get("km") or 0.0,
         "datum_zisteny": overenie.get("datum_zisteny") or "",
         "cas_zisteny": overenie.get("cas_zisteny") or "",
         "cas_prijatia": overenie.get("cas_prijatia") or dt.datetime.now().isoformat(timespec="seconds"),
@@ -767,13 +914,14 @@ def spracuj_vstup_cez_5_krokov(
     obsahove_hashe: dict[str, str] | None = None,
     znami_partneri: list[str] | None = None,
     zname_gcal_udalosti: set[str] | None = None,
+    alias_mapa: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Spustí jednotný 5-krokový motor (analýza -> indukcia -> dedukcia -> overenie -> aplikácia)."""
     stav = _nacitaj_stav()
     zn = zname_id if zname_id is not None else set(stav.get("spracovane_id", []))
     hashe = obsahove_hashe if obsahove_hashe is not None else dict(stav.get("obsahove_hashe") or {})
     k1 = _krok_1_analyza(surovy_vstup, vetva=vetva)
-    k2 = _krok_2_indukcia(k1, znami_partneri=znami_partneri)
+    k2 = _krok_2_indukcia(k1, znami_partneri=znami_partneri, alias_mapa=alias_mapa)
     k3 = _krok_3_dedukcia(k2)
     k4 = _krok_4_overenie(
         k3,
@@ -782,6 +930,17 @@ def spracuj_vstup_cez_5_krokov(
         zname_gcal_udalosti=zname_gcal_udalosti,
     )
     return _krok_5_aplikacia(k4)
+
+
+def _odovzdaj_gcal_do_fakturacie_ak_treba(polozka: dict[str, Any]) -> None:
+    """Pri udalostiach z GCal určených na podklad/predfaktúru prepojí záznam do fakturacia_modul.py."""
+    if not callable(_fa_spracuj_gcal):
+        return
+    if str(polozka.get("cielovy_objekt") or "") == "KALKULACIA_PREDFAKTURA":
+        try:
+            _fa_spracuj_gcal(polozka)
+        except Exception as exc:
+            _zaznamenaj_chybu(f"Chyba pri prepojení udalosti GCal do fakturácie: {exc}")
 
 
 def spracuj_vstup(
@@ -845,6 +1004,7 @@ def spracuj_vstup(
         dopyt_id = _uloz_gcal_spatnu_vazbu_do_dopytov(spracovane)
         if dopyt_id > 0:
             spracovane["dopyt_id"] = dopyt_id
+        _odovzdaj_gcal_do_fakturacie_ak_treba(spracovane)
         if raw_id:
             zn.add(raw_id)
             if raw_id not in poradie_id:
@@ -879,6 +1039,7 @@ def _uloz_gcal_spatnu_vazbu_do_dopytov(polozka: dict[str, Any]) -> int:
     mena = str(polozka.get("mena") or ("CZK" if krajina == "ČR" else "EUR")).strip()
     sluzba = str(polozka.get("sluzba") or "Konzultácia / Koučing").strip()
     hodiny = _bezpecny_float(polozka.get("hodiny"), 4.0)
+    km = _bezpecny_float(polozka.get("km"), 0.0)
     zona = str(polozka.get("zona") or "ŽLTÁ").strip()
     text_obsah = str(polozka.get("text") or predmet).strip()
     odosielatel = str(polozka.get("odosielatel") or "Google Kalendár").strip()
@@ -898,7 +1059,7 @@ def _uloz_gcal_spatnu_vazbu_do_dopytov(polozka: dict[str, Any]) -> int:
                     """
                     UPDATE dopyty
                     SET odosielatel = ?, predmet = ?, text = ?, zona = ?, org = ?, miesto = ?,
-                        hodiny = ?, mena = ?, krajina = ?, datum_akcie = ?, sluzby = ?
+                        hodiny = ?, km = ?, mena = ?, krajina = ?, datum_akcie = ?, sluzby = ?
                     WHERE id = ?
                     """,
                     (
@@ -909,6 +1070,7 @@ def _uloz_gcal_spatnu_vazbu_do_dopytov(polozka: dict[str, Any]) -> int:
                         partner,
                         miesto,
                         hodiny,
+                        km,
                         mena,
                         krajina,
                         datum_akcie,
@@ -924,7 +1086,7 @@ def _uloz_gcal_spatnu_vazbu_do_dopytov(polozka: dict[str, Any]) -> int:
                         org, miesto, celkova_suma, hodiny, mena, krajina,
                         datum_akcie, sluzby, km, ext_id, zdroj_kanal, poznamka
                     )
-                    VALUES (?, ?, ?, ?, 'SPÄTNÁ VÄZBA Z GCAL', ?, ?, ?, 0.0, ?, ?, ?, ?, ?, 0.0, ?, 'gcal', ?)
+                    VALUES (?, ?, ?, ?, 'SPÄTNÁ VÄZBA Z GCAL', ?, ?, ?, 0.0, ?, ?, ?, ?, ?, ?, ?, 'gcal', ?)
                     """,
                     (
                         teraz,
@@ -939,6 +1101,7 @@ def _uloz_gcal_spatnu_vazbu_do_dopytov(polozka: dict[str, Any]) -> int:
                         krajina,
                         datum_akcie,
                         sluzba,
+                        km,
                         ev_id,
                         f"GCal spätná väzba | {polozka.get('cielovy_objekt') or 'DOPYT_A_KALKULACIA'}",
                     ),
@@ -965,6 +1128,7 @@ def spracuj_spatnu_vazbu_z_kalendara(udalosti_z_kalendara: list[dict[str, Any]])
     zname_id: set[str] = set(poradie_id)
     hashe: dict[str, str] = dict(stav.get("obsahove_hashe") or {})
     znami_partneri = _nacitaj_partnerov_z_db()
+    alias_mapa = _nacitaj_alias_mapu()
     zname_gcal_udalosti = _nacitaj_zname_gcal_udalosti()
     vysledky: list[dict[str, Any]] = []
 
@@ -986,6 +1150,7 @@ def spracuj_spatnu_vazbu_z_kalendara(udalosti_z_kalendara: list[dict[str, Any]])
             obsahove_hashe=hashe,
             znami_partneri=znami_partneri,
             zname_gcal_udalosti=zname_gcal_udalosti,
+            alias_mapa=alias_mapa,
         )
         if not spracovane.get("moze_pokracovat"):
             continue
@@ -997,9 +1162,10 @@ def spracuj_spatnu_vazbu_z_kalendara(udalosti_z_kalendara: list[dict[str, Any]])
         dopyt_id = _uloz_gcal_spatnu_vazbu_do_dopytov(spracovane)
         if dopyt_id > 0:
             spracovane["dopyt_id"] = dopyt_id
+        _odovzdaj_gcal_do_fakturacie_ak_treba(spracovane)
 
         zname_id.add(raw_ev_id)
-        if raw_id not in poradie_id:
+        if raw_ev_id not in poradie_id:
             poradie_id.append(raw_ev_id)
         hashe[raw_ev_id] = str(spracovane.get("obsah_hash") or _obsahovy_hash(spracovane))
         vysledky.append(spracovane)
@@ -1037,6 +1203,7 @@ def nacitaj_nove(
     zname_id: set[str] = set(poradie_id)
     hashe: dict[str, str] = dict(stav.get("obsahove_hashe") or {})
     znami_partneri = _nacitaj_partnerov_z_db()
+    alias_mapa = _nacitaj_alias_mapu()
     dt_od_casu = _parsuj_iso_bez_tz(od_casu)
 
     kandidati: list[dict[str, Any]] = []
@@ -1079,6 +1246,7 @@ def nacitaj_nove(
             zname_id=zname_id,
             obsahove_hashe=hashe,
             znami_partneri=znami_partneri,
+            alias_mapa=alias_mapa,
         )
         if not spracovane.get("moze_pokracovat"):
             continue
@@ -1139,7 +1307,7 @@ def render() -> None:
     try:
         with get_connection() as conn:
             df = pd.read_sql(
-                "SELECT id, datum_vytvorenia, datum_akcie, odosielatel, predmet, org, miesto, hodiny, krajina, mena, zona, stav FROM dopyty WHERE zdroj_kanal = 'gcal' ORDER BY id DESC LIMIT 25",
+                "SELECT id, datum_vytvorenia, datum_akcie, odosielatel, predmet, org, miesto, hodiny, km, krajina, mena, zona, stav FROM dopyty WHERE zdroj_kanal = 'gcal' ORDER BY id DESC LIMIT 25",
                 conn,
             )
     except Exception as exc:

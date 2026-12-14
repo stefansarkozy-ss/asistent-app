@@ -1,3 +1,8 @@
+# ==========================================
+# moduly/dopyty_modul.py - SONDÁR, ČAKÁREŇ DOPYTOV, 4-ZÓNOVÝ SEMAFOR & NADVÄZNOSŤ NA GCAL / Fa / KNIHU JÁZD
+# Prepojené na app.py, pravidla.py, validator.py a databaze.py
+# ==========================================
+
 from __future__ import annotations
 
 import datetime as dt
@@ -26,26 +31,41 @@ GCAL_FEEDBACK_FILE = os.path.join(ARCHIVE_DIR, "gcal_spatna_vazba.json")
 IDOKLADY_PODKLADY_FILE = os.path.join(ARCHIVE_DIR, "idoklady_podklady.json")
 
 INTERVAL_HODIN = 2.0
-DENNY_LIMIT_HODIN = 6.0
+PREDVOLENE_HODINY_DOPYTU = 6.0
 MAX_DIAGNOSTIK = 10
 
 _BG_THREAD_LOCK = threading.Lock()
 _BG_THREAD_STARTED = False
 _ZAZNAMNIK_DIAGNOSTIKY: list[dict[str, str]] = []
 
-# Voliteľné externé moduly
+# Napojenie na pravidla.py
 try:
     from pravidla import (  # type: ignore
+        LEGISLATIVA,
+        MAX_DENNY_LIMIT_HODIN,
+        PREDVOLENA_SPOTREBA,
+        PREDVOLENE_PALIVO,
         ZONA_CERVENA,
         ZONA_ODZNAK,
         ZONA_ORANZOVA,
         ZONA_ZELENA,
         ZONA_ZLTA,
+        ako_cas,
         ako_datum,
+        casove_okno_sluzby_a_cesty,
+        kod_krajiny,
         vypocitaj_naklady,
+        vypocitaj_polozky_sluzieb,
         ziskaj_pravidlo,
     )
 except Exception:
+    LEGISLATIVA = {
+        "SR": {"mena": "EUR", "phm_benzin": 1.65, "phm_nafta": 1.58},
+        "ČR": {"mena": "CZK", "phm_benzin": 41.80, "phm_nafta": 44.50},
+    }
+    MAX_DENNY_LIMIT_HODIN = 10.0
+    PREDVOLENA_SPOTREBA = 7.5
+    PREDVOLENE_PALIVO = "benzin"
     ZONA_CERVENA = "ČERVENÁ"
     ZONA_ORANZOVA = "ORANŽOVÁ"
     ZONA_ZLTA = "ŽLTÁ"
@@ -56,16 +76,24 @@ except Exception:
         ZONA_ZLTA: "🟡",
         ZONA_ZELENA: "🟢",
     }
+    ako_cas = None  # type: ignore
     ako_datum = None  # type: ignore
+    casove_okno_sluzby_a_cesty = None  # type: ignore
+    kod_krajiny = None  # type: ignore
     vypocitaj_naklady = None  # type: ignore
+    vypocitaj_polozky_sluzieb = None  # type: ignore
     ziskaj_pravidlo = None  # type: ignore
 
+DENNY_LIMIT_HODIN = float(MAX_DENNY_LIMIT_HODIN)
+
+# Napojenie na validator.py
 try:
     from validator import EtienAsistentValidator, PRAHY_VALIDATORA  # type: ignore
 except Exception:
     EtienAsistentValidator = None  # type: ignore
     PRAHY_VALIDATORA = {"max_hodin_den": 10.0, "max_hodin_tyzden": 32.0}
 
+# Voliteľné externé moduly
 try:
     from moduly import vstup_brana as _vstup_brana  # type: ignore
 except Exception:
@@ -303,6 +331,9 @@ def _detekuj_krajinu_a_menu(text: str, partner: str = "") -> tuple[str, str]:
         return "SR", "EUR"
     if any(p in norm for p in PARTNERI_SR):
         return "SR", "EUR"
+    if callable(kod_krajiny):
+        k = kod_krajiny(f"{partner} {text}")
+        return k, ("CZK" if k == "ČR" else "EUR")
     return "SR", "EUR"
 
 
@@ -371,7 +402,7 @@ def _extrakt_hodiny_a_km(text: str) -> tuple[float, float]:
     cisty = _ocisti_telo_spravy(text)
     norm = ocisti_a_normalizuj_text(cisty)
 
-    hodiny = DENNY_LIMIT_HODIN
+    hodiny = PREDVOLENE_HODINY_DOPYTU
     m_hod = re.search(r"\b(\d+(?:[.,]\d+)?)\s*(?:hod|hodin|hodiny|h)\b", norm)
     if m_hod:
         try:
@@ -392,6 +423,99 @@ def _extrakt_hodiny_a_km(text: str) -> tuple[float, float]:
     return hodiny, km
 
 
+def _parsuj_polozky_sluzieb_json(raw_val: Any) -> list[dict[str, Any]]:
+    """Načíta viacriadkové položky služieb z JSON reťazca alebo zoznamu."""
+    if not raw_val:
+        return []
+    data = raw_val
+    if isinstance(raw_val, str):
+        try:
+            data = json.loads(raw_val)
+        except Exception:
+            return []
+    if not isinstance(data, list):
+        return []
+    vysledok: list[dict[str, Any]] = []
+    for item in data:
+        if isinstance(item, dict):
+            naz = str(item.get("sluzba") or item.get("nazov") or "").strip()
+            if naz:
+                vysledok.append(
+                    {
+                        "sluzba": naz,
+                        "hodiny": round(max(0.0, float(item.get("hodiny") or 0.0)), 2),
+                        "sadzba": round(max(0.0, float(item.get("sadzba") or 0.0)), 2),
+                    }
+                )
+        elif isinstance(item, (list, tuple)) and len(item) >= 3:
+            naz = str(item[0] or "").strip()
+            if naz:
+                vysledok.append(
+                    {
+                        "sluzba": naz,
+                        "hodiny": round(max(0.0, float(item[1] or 0.0)), 2),
+                        "sadzba": round(max(0.0, float(item[2] or 0.0)), 2),
+                    }
+                )
+    return vysledok
+
+
+def _vypocitaj_casy_sluzby_a_cesty(
+    datum_akcie: str,
+    sluzba_od: str,
+    hodiny: float,
+    km_efektivne: float,
+    hodiny_cesta: float = 0.0,
+) -> dict[str, Any]:
+    """Vypočíta konzistentné časové okná služby a cesty cez pravidla.py alebo fallback."""
+    datum_obj = dt.date.today()
+    if datum_akcie:
+        if callable(ako_datum):
+            d_parsed = ako_datum(datum_akcie)
+            if d_parsed is not None:
+                datum_obj = d_parsed
+        else:
+            try:
+                datum_obj = dt.date.fromisoformat(datum_akcie[:10])
+            except Exception:
+                pass
+
+    if callable(casove_okno_sluzby_a_cesty):
+        okno = casove_okno_sluzby_a_cesty(
+            datum_obj=datum_obj,
+            zaciatok_sluzby=sluzba_od or "09:00",
+            hodiny_sluzby=hodiny,
+            km_efektivne=km_efektivne,
+            hodiny_cesty_zadane=hodiny_cesta,
+        )
+        return {
+            "sluzba_od": okno["sluzba_od"].strftime("%H:%M"),
+            "sluzba_do": okno["sluzba_do"].strftime("%H:%M"),
+            "cesta_od": okno["cesta_od"].strftime("%H:%M") if (km_efektivne > 0 or hodiny_cesta > 0) else "",
+            "cesta_do": okno["cesta_do"].strftime("%H:%M") if (km_efektivne > 0 or hodiny_cesta > 0) else "",
+            "hodiny_cesta": float(okno["hodiny_cesty"]),
+        }
+
+    t_start = dt.time(9, 0)
+    if sluzba_od:
+        try:
+            hh, mm = [int(x) for x in sluzba_od.strip()[:5].split(":")]
+            t_start = dt.time(hh, mm)
+        except Exception:
+            pass
+    dt_start = dt.datetime.combine(datum_obj, t_start)
+    dt_end = dt_start + dt.timedelta(hours=max(0.0, hodiny))
+    hod_c = round(hodiny_cesta if hodiny_cesta > 0 else (km_efektivne / 70.0), 2)
+    pol_min = int(round((hod_c * 60.0) / 2.0)) + (15 if hod_c > 0 else 0)
+    return {
+        "sluzba_od": dt_start.strftime("%H:%M"),
+        "sluzba_do": dt_end.strftime("%H:%M"),
+        "cesta_od": (dt_start - dt.timedelta(minutes=pol_min)).strftime("%H:%M") if hod_c > 0 else "",
+        "cesta_do": (dt_end + dt.timedelta(minutes=pol_min)).strftime("%H:%M") if hod_c > 0 else "",
+        "hodiny_cesta": hod_c,
+    }
+
+
 def _urci_zonu_dopytu(
     partner: str,
     miesto: str,
@@ -399,10 +523,19 @@ def _urci_zonu_dopytu(
     datum_akcie: str,
     krizove_slova: list[str] | None = None,
     vynimka_potvrdena: bool = False,
-    hodiny: float = DENNY_LIMIT_HODIN,
+    hodiny: float = PREDVOLENE_HODINY_DOPYTU,
     km: float = 0.0,
     krajina: str = "SR",
     text_spravy: str = "",
+    sluzba_od: str = "",
+    sluzba_do: str = "",
+    cesta_od: str = "",
+    cesta_do: str = "",
+    hodiny_cesta: float = 0.0,
+    tam_a_spat: bool = False,
+    spotreba_l_100km: float = 0.0,
+    cena_paliva: float = 0.0,
+    polozky_sluzieb: list[dict[str, Any]] | None = None,
 ) -> str:
     """
     Určí zónu semafora cez EtienAsistentValidator (s posunom ORANZOVA -> ZLTA
@@ -426,18 +559,33 @@ def _urci_zonu_dopytu(
                     ma_datum = True
 
             kriz_text = " ".join(krizove_slova or [])
+            polozky_tuples = (
+                [(p["sluzba"], float(p["hodiny"]), float(p["sadzba"])) for p in polozky_sluzieb]
+                if polozky_sluzieb
+                else None
+            )
             audit_res = val.audit_request(
                 surovy_text=f"{text_spravy} {kriz_text}".strip() or (sluzby or partner or miesto),
                 hodiny=float(hodiny or 0.0),
                 datum_obj=datum_obj,
                 service_type=sluzby or "Supervízia",
                 krajina=krajina or partner or miesto or "SR",
+                hodiny_cesta=float(hodiny_cesta or 0.0),
                 km=float(km or 0.0),
                 ulozit_log=False,
                 vynimka_potvrdena=bool(vynimka_potvrdena),
                 komplet_spracovane=bool((partner or miesto) and (sluzby or "").strip() and ma_datum),
                 partner_nazov=(partner or miesto).strip(),
                 ma_datum=ma_datum,
+                cas_zaciatku=sluzba_od or None,
+                sluzba_od=sluzba_od or None,
+                sluzba_do=sluzba_do or None,
+                cesta_od=cesta_od or None,
+                cesta_do=cesta_do or None,
+                tam_a_spat=bool(tam_a_spat),
+                spotreba_l_100km=float(spotreba_l_100km or 0.0),
+                cena_paliva=float(cena_paliva or 0.0),
+                polozky_sluzieb=polozky_tuples,
             )
             zona_kod = _normalizuj_kod_zony(audit_res.get("zona"))
             if zona_kod == "ZELENA":
@@ -542,23 +690,44 @@ def vyhodnot_text_sondara(subject: str, body: str) -> dict[str, Any]:
 
 
 def _normalizuj_polozku_dopytu(raw: dict[str, Any]) -> dict[str, Any]:
-    """Zjednotí kanonický slovník dopytu naprieč modulmi."""
+    """Zjednotí kanonický slovník dopytu naprieč modulmi, časovými oknami a palivom."""
     partner = str(raw.get("partner") or raw.get("org") or raw.get("organizacia") or "").strip()
     miesto = str(raw.get("miesto") or raw.get("lokalita") or partner).strip()
-    sluzby = str(raw.get("sluzby") or raw.get("sluzba") or raw.get("predmet") or "").strip()
     datum_akcie = str(
         raw.get("datum_akcie") or raw.get("datum_zisteny") or raw.get("datum") or ""
     ).strip()
 
-    try:
-        hodiny = float(raw.get("hodiny") if raw.get("hodiny") is not None else DENNY_LIMIT_HODIN)
-    except Exception:
-        hodiny = DENNY_LIMIT_HODIN
+    krajina_raw = str(raw.get("krajina") or "").strip()
+    mena_raw = str(raw.get("mena") or "").strip()
+    if not krajina_raw or not mena_raw:
+        krajina_det, mena_det = _detekuj_krajinu_a_menu(
+            f"{partner} {miesto} {raw.get('sluzby', '')} {raw.get('text_spravy', '')}",
+            partner=partner,
+        )
+        krajina = krajina_raw or krajina_det
+        mena = mena_raw or mena_det
+    else:
+        krajina = krajina_raw
+        mena = mena_raw
+
+    polozky_sluzieb = _parsuj_polozky_sluzieb_json(raw.get("polozky_sluzieb"))
+    sluzby = str(raw.get("sluzby") or raw.get("sluzba") or raw.get("predmet") or "").strip()
+    if polozky_sluzieb:
+        sluzby = " + ".join(p["sluzba"] for p in polozky_sluzieb)
+        hodiny = round(sum(float(p["hodiny"]) for p in polozky_sluzieb), 2)
+    else:
+        try:
+            hodiny = float(raw.get("hodiny") if raw.get("hodiny") is not None else PREDVOLENE_HODINY_DOPYTU)
+        except Exception:
+            hodiny = PREDVOLENE_HODINY_DOPYTU
 
     try:
         km = float(raw.get("km") if raw.get("km") is not None else 0.0)
     except Exception:
         km = 0.0
+
+    tam_a_spat = bool(raw.get("tam_a_spat", False))
+    km_efektivne = round(km * 2.0 if tam_a_spat else km, 1)
 
     try:
         celkova_suma = float(
@@ -567,18 +736,32 @@ def _normalizuj_polozku_dopytu(raw: dict[str, Any]) -> dict[str, Any]:
     except Exception:
         celkova_suma = 0.0
 
-    krajina_raw = str(raw.get("krajina") or "").strip()
-    mena_raw = str(raw.get("mena") or "").strip()
-    if not krajina_raw or not mena_raw:
-        krajina_det, mena_det = _detekuj_krajinu_a_menu(
-            f"{partner} {miesto} {sluzby} {raw.get('text_spravy', '')}",
-            partner=partner,
-        )
-        krajina = krajina_raw or krajina_det
-        mena = mena_raw or mena_det
-    else:
-        krajina = krajina_raw
-        mena = mena_raw
+    info_kraj = LEGISLATIVA.get("ČR" if krajina == "ČR" else "SR", LEGISLATIVA["SR"])
+    predvolena_cena_phm = float(info_kraj.get("phm_benzin", 1.65))
+    try:
+        spotreba = float(raw.get("spotreba_l_100km") or PREDVOLENA_SPOTREBA)
+    except Exception:
+        spotreba = float(PREDVOLENA_SPOTREBA)
+    try:
+        cena_paliva = float(raw.get("cena_paliva") or predvolena_cena_phm)
+    except Exception:
+        cena_paliva = predvolena_cena_phm
+
+    naklady_phm = round((km_efektivne / 100.0) * max(0.0, spotreba) * max(0.0, cena_paliva), 2)
+
+    sluzba_od = str(raw.get("sluzba_od") or "09:00").strip()
+    hod_cesta_raw = float(raw.get("hodiny_cesta") or 0.0)
+    casy = _vypocitaj_casy_sluzby_a_cesty(
+        datum_akcie=datum_akcie,
+        sluzba_od=sluzba_od,
+        hodiny=hodiny,
+        km_efektivne=km_efektivne,
+        hodiny_cesta=hod_cesta_raw,
+    )
+    sluzba_do = str(raw.get("sluzba_do") or casy["sluzba_do"]).strip()
+    cesta_od = str(raw.get("cesta_od") or casy["cesta_od"]).strip()
+    cesta_do = str(raw.get("cesta_do") or casy["cesta_do"]).strip()
+    hodiny_cesta = round(hod_cesta_raw if hod_cesta_raw > 0 else float(casy["hodiny_cesta"]), 2)
 
     kanal = str(raw.get("kanal") or raw.get("zdroj_kanal") or "email").strip().lower()
     vynimka_potvrdena = bool(raw.get("vynimka_potvrdena", False))
@@ -598,6 +781,15 @@ def _normalizuj_polozku_dopytu(raw: dict[str, Any]) -> dict[str, Any]:
             km=km,
             krajina=krajina,
             text_spravy=text_spravy,
+            sluzba_od=sluzba_od,
+            sluzba_do=sluzba_do,
+            cesta_od=cesta_od,
+            cesta_do=cesta_do,
+            hodiny_cesta=hodiny_cesta,
+            tam_a_spat=tam_a_spat,
+            spotreba_l_100km=spotreba,
+            cena_paliva=cena_paliva,
+            polozky_sluzieb=polozky_sluzieb,
         )
 
     return {
@@ -606,8 +798,18 @@ def _normalizuj_polozku_dopytu(raw: dict[str, Any]) -> dict[str, Any]:
         "miesto": miesto,
         "sluzby": sluzby,
         "datum_akcie": datum_akcie,
+        "sluzba_od": sluzba_od,
+        "sluzba_do": sluzba_do,
+        "cesta_od": cesta_od,
+        "cesta_do": cesta_do,
+        "hodiny_cesta": hodiny_cesta,
         "hodiny": round(hodiny, 2),
         "km": round(km, 1),
+        "tam_a_spat": tam_a_spat,
+        "km_efektivne": km_efektivne,
+        "spotreba_l_100km": round(spotreba, 2),
+        "cena_paliva": round(cena_paliva, 2),
+        "naklady_phm": naklady_phm,
         "celkova_suma": round(celkova_suma, 2),
         "mena": mena,
         "krajina": krajina,
@@ -618,6 +820,7 @@ def _normalizuj_polozku_dopytu(raw: dict[str, Any]) -> dict[str, Any]:
         "vynimka_potvrdena": vynimka_potvrdena,
         "text_spravy": text_spravy,
         "thread_key": str(raw.get("thread_key") or "").strip(),
+        "polozky_sluzieb": polozky_sluzieb,
     }
 
 
@@ -630,7 +833,7 @@ def _ensure_column(conn: Any, table: str, column: str, col_type: str) -> None:
 
 
 def init_db() -> None:
-    """Inicializuje a bezpečne migruje tabuľky pre dopyty, vlákna, notifikácie a spracované správy."""
+    """Inicializuje a bezpečne migruje tabuľky pre dopyty, knihu jázd, notifikácie a spracované správy."""
     try:
         with get_connection() as conn:
             cur = conn.cursor()
@@ -642,8 +845,17 @@ def init_db() -> None:
                     miesto TEXT,
                     sluzby TEXT,
                     datum_akcie TEXT,
+                    sluzba_od TEXT DEFAULT '09:00',
+                    sluzba_do TEXT DEFAULT '15:00',
+                    cesta_od TEXT DEFAULT '',
+                    cesta_do TEXT DEFAULT '',
+                    hodiny_cesta REAL DEFAULT 0.0,
                     hodiny REAL DEFAULT 6.0,
                     km REAL DEFAULT 0.0,
+                    tam_a_spat INTEGER DEFAULT 0,
+                    spotreba_l_100km REAL DEFAULT 7.5,
+                    cena_paliva REAL DEFAULT 1.65,
+                    naklady_phm REAL DEFAULT 0.0,
                     celkova_suma REAL DEFAULT 0.0,
                     mena TEXT DEFAULT 'EUR',
                     krajina TEXT DEFAULT 'SR',
@@ -653,9 +865,35 @@ def init_db() -> None:
                     zoznam TEXT DEFAULT 'dop',
                     vynimka_potvrdena INTEGER DEFAULT 0,
                     text_spravy TEXT,
+                    polozky_sluzieb TEXT DEFAULT '[]',
                     thread_key TEXT,
                     message_id TEXT,
                     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS kniha_jazd (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dopyt_id INTEGER,
+                    datum_jazdy TEXT,
+                    vychodisko TEXT DEFAULT 'Bratislava a okolie',
+                    ciel TEXT,
+                    ucel_jazdy TEXT,
+                    rezim_trasy TEXT DEFAULT 'jednosmer',
+                    km_spolu REAL DEFAULT 0.0,
+                    cesta_od TEXT DEFAULT '',
+                    cesta_do TEXT DEFAULT '',
+                    sluzba_od TEXT DEFAULT '',
+                    sluzba_do TEXT DEFAULT '',
+                    spotreba_l_100km REAL DEFAULT 7.5,
+                    cena_paliva REAL DEFAULT 1.65,
+                    naklady_palivo REAL DEFAULT 0.0,
+                    mena TEXT DEFAULT 'EUR',
+                    krajina TEXT DEFAULT 'SR',
+                    stav TEXT DEFAULT 'PLÁNOVANÉ',
                     updated_at TEXT DEFAULT CURRENT_TIMESTAMP
                 )
                 """
@@ -683,26 +921,123 @@ def init_db() -> None:
                 )
                 """
             )
-            _ensure_column(conn, "dopyty", "miesto", "TEXT")
-            _ensure_column(conn, "dopyty", "sluzby", "TEXT")
-            _ensure_column(conn, "dopyty", "datum_akcie", "TEXT")
-            _ensure_column(conn, "dopyty", "hodiny", "REAL DEFAULT 6.0")
-            _ensure_column(conn, "dopyty", "km", "REAL DEFAULT 0.0")
-            _ensure_column(conn, "dopyty", "celkova_suma", "REAL DEFAULT 0.0")
-            _ensure_column(conn, "dopyty", "mena", "TEXT DEFAULT 'EUR'")
-            _ensure_column(conn, "dopyty", "krajina", "TEXT DEFAULT 'SR'")
-            _ensure_column(conn, "dopyty", "kanal", "TEXT DEFAULT 'email'")
-            _ensure_column(conn, "dopyty", "zona", "TEXT DEFAULT 'ORANZOVA'")
-            _ensure_column(conn, "dopyty", "stav", "TEXT DEFAULT 'NOVÝ'")
-            _ensure_column(conn, "dopyty", "zoznam", "TEXT DEFAULT 'dop'")
-            _ensure_column(conn, "dopyty", "vynimka_potvrdena", "INTEGER DEFAULT 0")
-            _ensure_column(conn, "dopyty", "text_spravy", "TEXT")
-            _ensure_column(conn, "dopyty", "thread_key", "TEXT")
-            _ensure_column(conn, "dopyty", "message_id", "TEXT")
-            _ensure_column(conn, "dopyty", "updated_at", "TEXT")
+            for col_name, col_def in (
+                ("miesto", "TEXT"),
+                ("sluzby", "TEXT"),
+                ("datum_akcie", "TEXT"),
+                ("sluzba_od", "TEXT DEFAULT '09:00'"),
+                ("sluzba_do", "TEXT DEFAULT '15:00'"),
+                ("cesta_od", "TEXT DEFAULT ''"),
+                ("cesta_do", "TEXT DEFAULT ''"),
+                ("hodiny_cesta", "REAL DEFAULT 0.0"),
+                ("hodiny", "REAL DEFAULT 6.0"),
+                ("km", "REAL DEFAULT 0.0"),
+                ("tam_a_spat", "INTEGER DEFAULT 0"),
+                ("spotreba_l_100km", "REAL DEFAULT 7.5"),
+                ("cena_paliva", "REAL DEFAULT 1.65"),
+                ("naklady_phm", "REAL DEFAULT 0.0"),
+                ("celkova_suma", "REAL DEFAULT 0.0"),
+                ("mena", "TEXT DEFAULT 'EUR'"),
+                ("krajina", "TEXT DEFAULT 'SR'"),
+                ("kanal", "TEXT DEFAULT 'email'"),
+                ("zona", "TEXT DEFAULT 'ORANZOVA'"),
+                ("stav", "TEXT DEFAULT 'NOVÝ'"),
+                ("zoznam", "TEXT DEFAULT 'dop'"),
+                ("vynimka_potvrdena", "INTEGER DEFAULT 0"),
+                ("text_spravy", "TEXT"),
+                ("polozky_sluzieb", "TEXT DEFAULT '[]'"),
+                ("thread_key", "TEXT"),
+                ("message_id", "TEXT"),
+                ("updated_at", "TEXT"),
+            ):
+                _ensure_column(conn, "dopyty", col_name, col_def)
             conn.commit()
     except Exception as exc:
         _zaznamenaj_diagnostiku("init_db", "CHYBA", str(exc))
+
+
+def _synchronizuj_knihu_jazd(dopyt_id: int, norm: dict[str, Any]) -> tuple[bool, str]:
+    """Vytvorí alebo aktualizuje nadväzný záznam v knihe jázd pri terénnom dopyte."""
+    km_ef = float(norm.get("km_efektivne") or 0.0)
+    if km_ef <= 0.0:
+        return False, "Bez kilometrov – zápis do knihy jázd nie je potrebný."
+
+    try:
+        with get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT id FROM kniha_jazd WHERE dopyt_id = ? LIMIT 1", (int(dopyt_id),))
+            exist = cur.fetchone()
+            teraz = dt.datetime.now().isoformat(timespec="seconds")
+            rezim = "tam_a_spat" if norm.get("tam_a_spat") else "jednosmer"
+            stav_jazdy = "POTVRDENÉ" if norm.get("zona") == "ZELENA" else "PLÁNOVANÉ"
+            ciel = (norm.get("miesto") or norm.get("partner") or "").strip()
+            ucel = (norm.get("sluzby") or "Výjazd v teréne").strip()
+
+            if exist:
+                cur.execute(
+                    """
+                    UPDATE kniha_jazd
+                    SET datum_jazdy = ?, ciel = ?, ucel_jazdy = ?, rezim_trasy = ?,
+                        km_spolu = ?, cesta_od = ?, cesta_do = ?, sluzba_od = ?, sluzba_do = ?,
+                        spotreba_l_100km = ?, cena_paliva = ?, naklady_palivo = ?,
+                        mena = ?, krajina = ?, stav = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        norm.get("datum_akcie") or dt.date.today().isoformat(),
+                        ciel,
+                        ucel,
+                        rezim,
+                        km_ef,
+                        norm.get("cesta_od") or "",
+                        norm.get("cesta_do") or "",
+                        norm.get("sluzba_od") or "",
+                        norm.get("sluzba_do") or "",
+                        float(norm.get("spotreba_l_100km") or PREDVOLENA_SPOTREBA),
+                        float(norm.get("cena_paliva") or 1.65),
+                        float(norm.get("naklady_phm") or 0.0),
+                        norm.get("mena") or "EUR",
+                        norm.get("krajina") or "SR",
+                        stav_jazdy,
+                        teraz,
+                        int(exist[0]),
+                    ),
+                )
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO kniha_jazd (
+                        dopyt_id, datum_jazdy, vychodisko, ciel, ucel_jazdy, rezim_trasy,
+                        km_spolu, cesta_od, cesta_do, sluzba_od, sluzba_do,
+                        spotreba_l_100km, cena_paliva, naklady_palivo, mena, krajina, stav, updated_at
+                    )
+                    VALUES (?, ?, 'Bratislava a okolie', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        int(dopyt_id),
+                        norm.get("datum_akcie") or dt.date.today().isoformat(),
+                        ciel,
+                        ucel,
+                        rezim,
+                        km_ef,
+                        norm.get("cesta_od") or "",
+                        norm.get("cesta_do") or "",
+                        norm.get("sluzba_od") or "",
+                        norm.get("sluzba_do") or "",
+                        float(norm.get("spotreba_l_100km") or PREDVOLENA_SPOTREBA),
+                        float(norm.get("cena_paliva") or 1.65),
+                        float(norm.get("naklady_phm") or 0.0),
+                        norm.get("mena") or "EUR",
+                        norm.get("krajina") or "SR",
+                        stav_jazdy,
+                        teraz,
+                    ),
+                )
+            conn.commit()
+        return True, f"Kniha jázd aktualizovaná ({km_ef:g} km, palivo {float(norm.get('naklady_phm') or 0.0):.2f} {norm.get('mena') or 'EUR'})."
+    except Exception as exc:
+        _zaznamenaj_diagnostiku("kniha_jazd", "CHYBA", str(exc))
+        return False, f"Chyba zápisu do knihy jázd: {exc}"
 
 
 def _zapis_notifikaciu(dopyt_id: int | None, titulok: str, sprava: str, uroven: str = "INFO") -> None:
@@ -727,8 +1062,27 @@ def _zapis_notifikaciu(dopyt_id: int | None, titulok: str, sprava: str, uroven: 
         _zaznamenaj_diagnostiku("notifikacie", "CHYBA", str(exc))
 
 
-def _vypocitaj_odhad_sumy(hodiny: float, km: float, mena: str, krajina: str = "SR", sluzba: str = "Supervízia") -> float:
-    """Vypočíta odhad sumy cez pravidla.py (ak je dostupný) alebo cez fallback sadzby."""
+def _vypocitaj_odhad_sumy(
+    hodiny: float,
+    km: float,
+    mena: str,
+    krajina: str = "SR",
+    sluzba: str = "Supervízia",
+    tam_a_spat: bool = False,
+    spotreba_l_100km: float | None = None,
+    cena_paliva: float | None = None,
+    polozky_sluzieb: list[dict[str, Any]] | None = None,
+) -> float:
+    """Vypočíta odhad odmeny za služby cez pravidla.py (zjednotené s celkom / odmena_orientacna)."""
+    if polozky_sluzieb:
+        if callable(vypocitaj_polozky_sluzieb):
+            rozpis = vypocitaj_polozky_sluzieb(polozky_sluzieb, krajina=krajina)
+            if rozpis.get("suma_spolu", 0.0) > 0:
+                return round(float(rozpis["suma_spolu"]), 2)
+        sucet = sum(float(p.get("hodiny") or 0.0) * float(p.get("sadzba") or 0.0) for p in polozky_sluzieb)
+        if sucet > 0:
+            return round(sucet, 2)
+
     if callable(vypocitaj_naklady):
         try:
             kraj_kod = "ČR" if str(mena or "").upper() == "CZK" or "ČR" in str(krajina or "").upper() else "SR"
@@ -737,16 +1091,19 @@ def _vypocitaj_odhad_sumy(hodiny: float, km: float, mena: str, krajina: str = "S
                 sluzba=sluzba or "Supervízia",
                 hodiny_sluzby=max(0.0, float(hodiny or 0.0)),
                 km_tam=max(0.0, float(km or 0.0)),
-                spatocna=False,
+                spatocna=bool(tam_a_spat),
+                spotreba_l_100km=spotreba_l_100km,
+                cena_paliva=cena_paliva,
             )
-            if isinstance(res, dict) and res.get("odhad_spolu") is not None:
-                return round(float(res["odhad_spolu"]), 2)
+            if isinstance(res, dict):
+                hodnota = res.get("celkom") if res.get("celkom") is not None else res.get("odmena_orientacna")
+                if hodnota is not None and float(hodnota) > 0:
+                    return round(float(hodnota), 2)
         except Exception:
             pass
 
-    sadzba_hod = 950.0 if str(mena or "").upper() == "CZK" else 45.0
-    sadzba_km = 12.0 if str(mena or "").upper() == "CZK" else 0.45
-    return round(max(0.0, float(hodiny or 0.0)) * sadzba_hod + max(0.0, float(km or 0.0)) * sadzba_km, 2)
+    sadzba_hod = 1400.0 if str(mena or "").upper() == "CZK" else 55.0
+    return round(max(0.0, float(hodiny or 0.0)) * sadzba_hod, 2)
 
 
 def _spust_zapis_do_gcal_po_zelenej(polozka: dict[str, Any]) -> tuple[bool, str]:
@@ -764,8 +1121,12 @@ def _spust_zapis_do_gcal_po_zelenej(polozka: dict[str, Any]) -> tuple[bool, str]
         "miesto": norm["miesto"] or norm["partner"],
         "sluzby": norm["sluzby"],
         "datum_akcie": norm["datum_akcie"],
+        "sluzba_od": norm["sluzba_od"],
+        "sluzba_do": norm["sluzba_do"],
+        "cesta_od": norm["cesta_od"],
+        "cesta_do": norm["cesta_do"],
         "hodiny": norm["hodiny"],
-        "km": norm["km"],
+        "km": norm["km_efektivne"],
         "celkova_suma": norm["celkova_suma"],
         "mena": norm["mena"],
         "krajina": norm["krajina"],
@@ -804,6 +1165,10 @@ def _prenes_do_fakturacie(polozka: dict[str, Any]) -> tuple[bool, str]:
             norm["mena"],
             krajina=norm["krajina"],
             sluzba=norm["sluzby"],
+            tam_a_spat=norm["tam_a_spat"],
+            spotreba_l_100km=norm["spotreba_l_100km"],
+            cena_paliva=norm["cena_paliva"],
+            polozky_sluzieb=norm["polozky_sluzieb"],
         )
     )
     norm["celkova_suma"] = suma
@@ -816,7 +1181,7 @@ def _prenes_do_fakturacie(polozka: dict[str, Any]) -> tuple[bool, str]:
                     "partner": norm["partner"] or norm["miesto"],
                     "celkova_suma": suma,
                     "hodiny": norm["hodiny"],
-                    "km": norm["km"],
+                    "km": norm["km_efektivne"],
                     "krajina": norm["krajina"],
                     "mena": norm["mena"],
                 }
@@ -874,7 +1239,7 @@ def _prenes_do_fakturacie(polozka: dict[str, Any]) -> tuple[bool, str]:
                         norm["sluzby"],
                         norm["datum_akcie"],
                         norm["hodiny"],
-                        norm["km"],
+                        norm["km_efektivne"],
                         suma,
                         norm["mena"],
                         norm["krajina"],
@@ -894,7 +1259,7 @@ def _prenes_do_fakturacie(polozka: dict[str, Any]) -> tuple[bool, str]:
                         norm["sluzby"],
                         norm["datum_akcie"],
                         norm["hodiny"],
-                        norm["km"],
+                        norm["km_efektivne"],
                         suma,
                         norm["mena"],
                         norm["krajina"],
@@ -924,7 +1289,7 @@ def _prenes_do_fakturacie(polozka: dict[str, Any]) -> tuple[bool, str]:
 
 
 def uloz_alebo_zluc_dopyt(polozka: dict[str, Any]) -> tuple[int | None, str]:
-    """Uloží nový dopyt alebo zlúči aktualizáciu do otvoreného vlákna."""
+    """Uloží nový dopyt alebo zlúči aktualizáciu do otvoreného vlákna a zosynchronizuje knihu jázd."""
     init_db()
     norm = _normalizuj_polozku_dopytu(polozka)
     if norm["celkova_suma"] <= 0:
@@ -934,12 +1299,17 @@ def uloz_alebo_zluc_dopyt(polozka: dict[str, Any]) -> tuple[int | None, str]:
             norm["mena"],
             krajina=norm["krajina"],
             sluzba=norm["sluzby"],
+            tam_a_spat=norm["tam_a_spat"],
+            spotreba_l_100km=norm["spotreba_l_100km"],
+            cena_paliva=norm["cena_paliva"],
+            polozky_sluzieb=norm["polozky_sluzieb"],
         )
 
     teraz = dt.datetime.now().isoformat(timespec="seconds")
     thread_key = norm["thread_key"] or ocisti_a_normalizuj_text(
         f"{norm['partner']} {norm['sluzby']} {norm['datum_akcie']}"
     )[:120]
+    polozky_json = json.dumps(norm.get("polozky_sluzieb") or [], ensure_ascii=False)
 
     try:
         with get_connection() as conn:
@@ -949,9 +1319,11 @@ def uloz_alebo_zluc_dopyt(polozka: dict[str, Any]) -> tuple[int | None, str]:
                     """
                     UPDATE dopyty
                     SET partner = ?, miesto = ?, sluzby = ?, datum_akcie = ?,
-                        hodiny = ?, km = ?, celkova_suma = ?, mena = ?, krajina = ?,
+                        sluzba_od = ?, sluzba_do = ?, cesta_od = ?, cesta_do = ?, hodiny_cesta = ?,
+                        hodiny = ?, km = ?, tam_a_spat = ?, spotreba_l_100km = ?, cena_paliva = ?, naklady_phm = ?,
+                        celkova_suma = ?, mena = ?, krajina = ?,
                         kanal = ?, zona = ?, stav = ?, zoznam = ?,
-                        vynimka_potvrdena = ?, text_spravy = ?, thread_key = ?, updated_at = ?
+                        vynimka_potvrdena = ?, text_spravy = ?, polozky_sluzieb = ?, thread_key = ?, updated_at = ?
                     WHERE id = ?
                     """,
                     (
@@ -959,8 +1331,17 @@ def uloz_alebo_zluc_dopyt(polozka: dict[str, Any]) -> tuple[int | None, str]:
                         norm["miesto"],
                         norm["sluzby"],
                         norm["datum_akcie"],
+                        norm["sluzba_od"],
+                        norm["sluzba_do"],
+                        norm["cesta_od"],
+                        norm["cesta_do"],
+                        norm["hodiny_cesta"],
                         norm["hodiny"],
                         norm["km"],
+                        1 if norm["tam_a_spat"] else 0,
+                        norm["spotreba_l_100km"],
+                        norm["cena_paliva"],
+                        norm["naklady_phm"],
                         norm["celkova_suma"],
                         norm["mena"],
                         norm["krajina"],
@@ -970,13 +1351,16 @@ def uloz_alebo_zluc_dopyt(polozka: dict[str, Any]) -> tuple[int | None, str]:
                         norm["zoznam"],
                         1 if norm["vynimka_potvrdena"] else 0,
                         norm["text_spravy"],
+                        polozky_json,
                         thread_key,
                         teraz,
                         norm["dopyt_id"],
                     ),
                 )
                 conn.commit()
-                return int(norm["dopyt_id"]), "Aktualizované"
+                saved_id = int(norm["dopyt_id"])
+                _synchronizuj_knihu_jazd(saved_id, norm)
+                return saved_id, "Aktualizované"
 
             if thread_key:
                 cur.execute(
@@ -999,6 +1383,10 @@ def uloz_alebo_zluc_dopyt(polozka: dict[str, Any]) -> tuple[int | None, str]:
                         norm["mena"],
                         krajina=norm["krajina"],
                         sluzba=norm["sluzby"],
+                        tam_a_spat=norm["tam_a_spat"],
+                        spotreba_l_100km=norm["spotreba_l_100km"],
+                        cena_paliva=norm["cena_paliva"],
+                        polozky_sluzieb=norm["polozky_sluzieb"],
                     )
                     spojeny_text = "\n---\n".join(
                         [t for t in [str(row[4] or "").strip(), norm["text_spravy"]] if t]
@@ -1013,6 +1401,15 @@ def uloz_alebo_zluc_dopyt(polozka: dict[str, Any]) -> tuple[int | None, str]:
                         km=nove_km,
                         krajina=norm["krajina"],
                         text_spravy=spojeny_text,
+                        sluzba_od=norm["sluzba_od"],
+                        sluzba_do=norm["sluzba_do"],
+                        cesta_od=norm["cesta_od"],
+                        cesta_do=norm["cesta_do"],
+                        hodiny_cesta=norm["hodiny_cesta"],
+                        tam_a_spat=norm["tam_a_spat"],
+                        spotreba_l_100km=norm["spotreba_l_100km"],
+                        cena_paliva=norm["cena_paliva"],
+                        polozky_sluzieb=norm["polozky_sluzieb"],
                     )
                     if _normalizuj_kod_zony(row[5]) == "CERVENA" and not norm["vynimka_potvrdena"]:
                         nova_zona = "CERVENA"
@@ -1024,8 +1421,9 @@ def uloz_alebo_zluc_dopyt(polozka: dict[str, Any]) -> tuple[int | None, str]:
                             miesto = COALESCE(NULLIF(?, ''), miesto),
                             sluzby = COALESCE(NULLIF(?, ''), sluzby),
                             datum_akcie = COALESCE(NULLIF(?, ''), datum_akcie),
-                            hodiny = ?, km = ?, celkova_suma = ?,
-                            mena = ?, krajina = ?, zona = ?, text_spravy = ?, updated_at = ?
+                            sluzba_od = ?, sluzba_do = ?, cesta_od = ?, cesta_do = ?, hodiny_cesta = ?,
+                            hodiny = ?, km = ?, tam_a_spat = ?, spotreba_l_100km = ?, cena_paliva = ?, naklady_phm = ?,
+                            celkova_suma = ?, mena = ?, krajina = ?, zona = ?, text_spravy = ?, polozky_sluzieb = ?, updated_at = ?
                         WHERE id = ?
                         """,
                         (
@@ -1033,35 +1431,58 @@ def uloz_alebo_zluc_dopyt(polozka: dict[str, Any]) -> tuple[int | None, str]:
                             norm["miesto"],
                             norm["sluzby"],
                             norm["datum_akcie"],
+                            norm["sluzba_od"],
+                            norm["sluzba_do"],
+                            norm["cesta_od"],
+                            norm["cesta_do"],
+                            norm["hodiny_cesta"],
                             nove_hod,
                             nove_km,
+                            1 if norm["tam_a_spat"] else 0,
+                            norm["spotreba_l_100km"],
+                            norm["cena_paliva"],
+                            norm["naklady_phm"],
                             nova_suma,
                             norm["mena"],
                             norm["krajina"],
                             nova_zona,
                             spojeny_text,
+                            polozky_json,
                             teraz,
                             exist_id,
                         ),
                     )
                     conn.commit()
+                    norm["km"] = nove_km
+                    norm["km_efektivne"] = round(nove_km * 2.0 if norm["tam_a_spat"] else nove_km, 1)
+                    _synchronizuj_knihu_jazd(exist_id, norm)
                     return exist_id, "Zlúčené do vlákna"
 
             cur.execute(
                 """
                 INSERT INTO dopyty
-                (partner, miesto, sluzby, datum_akcie, hodiny, km, celkova_suma,
+                (partner, miesto, sluzby, datum_akcie, sluzba_od, sluzba_do, cesta_od, cesta_do, hodiny_cesta,
+                 hodiny, km, tam_a_spat, spotreba_l_100km, cena_paliva, naklady_phm, celkova_suma,
                  mena, krajina, kanal, zona, stav, zoznam, vynimka_potvrdena,
-                 text_spravy, thread_key, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 text_spravy, polozky_sluzieb, thread_key, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     norm["partner"],
                     norm["miesto"],
                     norm["sluzby"],
                     norm["datum_akcie"],
+                    norm["sluzba_od"],
+                    norm["sluzba_do"],
+                    norm["cesta_od"],
+                    norm["cesta_do"],
+                    norm["hodiny_cesta"],
                     norm["hodiny"],
                     norm["km"],
+                    1 if norm["tam_a_spat"] else 0,
+                    norm["spotreba_l_100km"],
+                    norm["cena_paliva"],
+                    norm["naklady_phm"],
                     norm["celkova_suma"],
                     norm["mena"],
                     norm["krajina"],
@@ -1071,6 +1492,7 @@ def uloz_alebo_zluc_dopyt(polozka: dict[str, Any]) -> tuple[int | None, str]:
                     norm["zoznam"],
                     1 if norm["vynimka_potvrdena"] else 0,
                     norm["text_spravy"],
+                    polozky_json,
                     thread_key,
                     teraz,
                     teraz,
@@ -1078,6 +1500,7 @@ def uloz_alebo_zluc_dopyt(polozka: dict[str, Any]) -> tuple[int | None, str]:
             )
             conn.commit()
             new_id = int(cur.lastrowid)
+            _synchronizuj_knihu_jazd(new_id, norm)
             return new_id, "Uložené"
     except Exception as exc:
         _zaznamenaj_diagnostiku("uloz_alebo_zluc_dopyt", "CHYBA", str(exc))
@@ -1326,8 +1749,11 @@ def _celodenny_kontext_dna(
     lokalita: str = "",
     sluzby: str = "",
     hodiny: float = 0.0,
+    cas_zaciatku: str = "",
+    cesta_od: str = "",
+    cesta_do: str = "",
 ) -> dict[str, Any]:
-    """Skontroluje ostatné dopyty v rovnaký deň, duplicitu vs. paralelnú službu a zreťazenie trasy."""
+    """Skontroluje ostatné dopyty v rovnaký deň, časové prekryvy, duplicitu a zreťazenie trasy."""
     if not datum_akcie:
         return {
             "pocet": 0,
@@ -1363,7 +1789,14 @@ def _celodenny_kontext_dna(
                             f"Týždenný súčet {float(dup_info['tyzden_hodiny']):.1f} h prekračuje hranicu {max_tyz:.0f} h."
                         )
             if hasattr(val, "navrhni_spajanie_vyjazdov"):
-                for navrh in val.navrhni_spajanie_vyjazdov(datum_akcie, lokalita, hodiny=hodiny):
+                for navrh in val.navrhni_spajanie_vyjazdov(
+                    datum_akcie,
+                    lokalita,
+                    cas_zaciatku=cas_zaciatku or None,
+                    hodiny=hodiny,
+                    cesta_od=cesta_od or None,
+                    cesta_do=cesta_do or None,
+                ):
                     if navrh and navrh not in upozornenia:
                         upozornenia.append(str(navrh))
         except Exception as exc:
@@ -1405,7 +1838,7 @@ def _celodenny_kontext_dna(
     miesta = [str(r[2] or r[1] or "").strip() for r in rows if (r[2] or r[1])]
     if hodiny_spolu > DENNY_LIMIT_HODIN:
         upozornenia.append(
-            f"Súčet ostatných položiek v deň {datum_akcie} je {hodiny_spolu:.1f} h (nad limit {DENNY_LIMIT_HODIN:.1f} h)."
+            f"Súčet ostatných položiek v deň {datum_akcie} je {hodiny_spolu:.1f} h (nad denný strop {DENNY_LIMIT_HODIN:.1f} h)."
         )
     elif len(miesta) >= 1:
         den_msg = f"V deň {datum_akcie} už existuje záznam ({', '.join(miesta)}) – zvážte reťazenie trasy."
@@ -1443,7 +1876,7 @@ def _nacitaj_dopyty(filter_zona: str = "Všetky", filter_zoznam: str = "Všetky"
 
 
 def render() -> None:
-    """Hlavné Streamlit rozhranie pre Sondára, čakáreň dopytov, 4 zóny semafora a diagnostiku."""
+    """Hlavné Streamlit rozhranie pre Sondára, čakáreň dopytov, 4 zóny semafora a knihu jázd."""
     init_db()
     _spusti_24_7_pozadie()
 
@@ -1500,16 +1933,27 @@ def render() -> None:
         with st.form("form_novy_dopyt", clear_on_submit=True):
             f_partner = st.text_input("Partner / organizácia")
             f_miesto = st.text_input("Miesto / lokalita")
-            f_sluzby = st.text_input("Služba / predmet")
+            f_sluzby = st.text_input("Služba / predmet", value="Supervízia")
             c1, c2, c3, c4 = st.columns(4)
             with c1:
                 f_datum = st.text_input("Dátum akcie (YYYY-MM-DD)", value=dt.date.today().isoformat())
             with c2:
-                f_hodiny = st.number_input("Hodiny", min_value=0.0, max_value=48.0, value=DENNY_LIMIT_HODIN, step=0.5)
+                f_sluzba_od = st.text_input("Začiatok služby (HH:MM)", value="09:00")
             with c3:
-                f_km = st.number_input("Kilometre (km)", min_value=0.0, max_value=2000.0, value=0.0, step=5.0)
+                f_hodiny = st.number_input("Hodiny", min_value=0.0, max_value=48.0, value=PREDVOLENE_HODINY_DOPYTU, step=0.5)
             with c4:
                 f_krajina = st.selectbox("Krajina / mena", ["SR (EUR)", "ČR (CZK)"], index=0)
+
+            t1, t2, t3, t4 = st.columns(4)
+            with t1:
+                f_km = st.number_input("Kilometre jednosmer (km)", min_value=0.0, max_value=2000.0, value=0.0, step=5.0)
+            with t2:
+                f_tam_spat = st.checkbox("Tam a späť (2× km)", value=True)
+            with t3:
+                f_spotreba = st.number_input("Spotreba (l/100 km)", min_value=0.0, max_value=30.0, value=float(PREDVOLENA_SPOTREBA), step=0.1)
+            with t4:
+                predv_phm = float(LEGISLATIVA["ČR"]["phm_benzin"] if f_krajina.startswith("ČR") else LEGISLATIVA["SR"]["phm_benzin"])
+                f_cena_phm = st.number_input("Cena paliva / l", min_value=0.0, max_value=200.0, value=predv_phm, step=0.05)
 
             f_text = st.text_area("Text správy / poznámka pre Sondára")
             f_vynimka = st.checkbox("Potvrdiť výnimku / krízový signál (posun z ČERVENEJ)", value=False)
@@ -1531,6 +1975,9 @@ def render() -> None:
                     mena_val,
                     krajina=krajina_val,
                     sluzba=sluzby_val,
+                    tam_a_spat=f_tam_spat,
+                    spotreba_l_100km=f_spotreba,
+                    cena_paliva=f_cena_phm,
                 )
                 zona_val = _urci_zonu_dopytu(
                     partner=partner_val,
@@ -1543,6 +1990,10 @@ def render() -> None:
                     km=km_val,
                     krajina=krajina_val,
                     text_spravy=f_text,
+                    sluzba_od=f_sluzba_od,
+                    tam_a_spat=f_tam_spat,
+                    spotreba_l_100km=f_spotreba,
+                    cena_paliva=f_cena_phm,
                 )
                 d_id, status_msg = uloz_alebo_zluc_dopyt(
                     {
@@ -1550,8 +2001,12 @@ def render() -> None:
                         "miesto": miesto_val,
                         "sluzby": sluzby_val,
                         "datum_akcie": datum_val,
+                        "sluzba_od": f_sluzba_od,
                         "hodiny": hod_val,
                         "km": km_val,
+                        "tam_a_spat": f_tam_spat,
+                        "spotreba_l_100km": f_spotreba,
+                        "cena_paliva": f_cena_phm,
                         "celkova_suma": suma_val,
                         "mena": mena_val,
                         "krajina": krajina_val,
@@ -1571,27 +2026,29 @@ def render() -> None:
     if df.empty:
         st.info("Pre zvolený filter zatiaľ nie sú k dispozícii žiadne dopyty.")
     else:
-        st.dataframe(
-            df[
-                [
-                    "id",
-                    "zona",
-                    "zoznam",
-                    "partner",
-                    "miesto",
-                    "sluzby",
-                    "datum_akcie",
-                    "hodiny",
-                    "km",
-                    "celkova_suma",
-                    "mena",
-                    "krajina",
-                    "kanal",
-                ]
-            ],
-            use_container_width=True,
-            hide_index=True,
-        )
+        zobrazene_stlpce = [
+            c
+            for c in [
+                "id",
+                "zona",
+                "zoznam",
+                "partner",
+                "miesto",
+                "sluzby",
+                "datum_akcie",
+                "sluzba_od",
+                "sluzba_do",
+                "hodiny",
+                "km",
+                "naklady_phm",
+                "celkova_suma",
+                "mena",
+                "krajina",
+                "kanal",
+            ]
+            if c in df.columns
+        ]
+        st.dataframe(df[zobrazene_stlpce], use_container_width=True, hide_index=True)
 
         vybrane_id = st.selectbox("Vybrať dopyt na úpravu / schválenie (ID)", options=df["id"].tolist())
         row = df[df["id"] == vybrane_id].iloc[0]
@@ -1602,6 +2059,9 @@ def render() -> None:
             lokalita=str(row.get("miesto") or row.get("partner") or ""),
             sluzby=str(row.get("sluzby") or ""),
             hodiny=float(row.get("hodiny") or 0.0),
+            cas_zaciatku=str(row.get("sluzba_od") or ""),
+            cesta_od=str(row.get("cesta_od") or ""),
+            cesta_do=str(row.get("cesta_do") or ""),
         )
         if kontext["upozornenie"]:
             st.warning(f"📅 Celodenný kontext: {kontext['upozornenie']}")
@@ -1615,25 +2075,44 @@ def render() -> None:
             with uc1:
                 u_datum = st.text_input("Dátum akcie", value=str(row.get("datum_akcie") or ""))
             with uc2:
-                u_hodiny = st.number_input("Hodiny", min_value=0.0, max_value=48.0, value=float(row.get("hodiny") or 0.0), step=0.5)
+                u_sluzba_od = st.text_input("Služba od", value=str(row.get("sluzba_od") or "09:00"))
             with uc3:
-                u_km = st.number_input("Km", min_value=0.0, max_value=2000.0, value=float(row.get("km") or 0.0), step=5.0)
+                u_sluzba_do = st.text_input("Služba do", value=str(row.get("sluzba_do") or ""))
             with uc4:
-                u_suma = st.number_input("Suma", min_value=0.0, max_value=1000000.0, value=float(row.get("celkova_suma") or 0.0), step=10.0)
+                u_hodiny = st.number_input("Hodiny", min_value=0.0, max_value=48.0, value=float(row.get("hodiny") or 0.0), step=0.5)
+
+            uc_t1, uc_t2, uc_t3, uc_t4 = st.columns(4)
+            with uc_t1:
+                u_km = st.number_input("Km jednosmer", min_value=0.0, max_value=2000.0, value=float(row.get("km") or 0.0), step=5.0)
+            with uc_t2:
+                u_tam_spat = st.checkbox("Tam a späť (2× km)", value=bool(row.get("tam_a_spat") or 0))
+            with uc_t3:
+                u_spotreba = st.number_input("Spotreba (l/100 km)", min_value=0.0, max_value=30.0, value=float(row.get("spotreba_l_100km") or PREDVOLENA_SPOTREBA), step=0.1)
+            with uc_t4:
+                u_cena_phm = st.number_input("Cena paliva / l", min_value=0.0, max_value=200.0, value=float(row.get("cena_paliva") or 1.65), step=0.05)
+
+            uc_c1, uc_c2, uc_c3, uc_c4 = st.columns(4)
+            with uc_c1:
+                u_cesta_od = st.text_input("Cesta od", value=str(row.get("cesta_od") or ""))
+            with uc_c2:
+                u_cesta_do = st.text_input("Cesta do", value=str(row.get("cesta_do") or ""))
+            with uc_c3:
+                u_suma = st.number_input("Suma služby", min_value=0.0, max_value=1000000.0, value=float(row.get("celkova_suma") or 0.0), step=10.0)
+            with uc_c4:
+                akt_zona = _normalizuj_kod_zony(row.get("zona") or "ORANZOVA")
+                u_zona = st.selectbox("Zóna", ZONY_SEMAFORA, index=ZONY_SEMAFORA.index(akt_zona) if akt_zona in ZONY_SEMAFORA else 0)
 
             uc5, uc6, uc7, uc8 = st.columns(4)
             with uc5:
-                akt_zona = _normalizuj_kod_zony(row.get("zona") or "ORANZOVA")
-                u_zona = st.selectbox("Zóna", ZONY_SEMAFORA, index=ZONY_SEMAFORA.index(akt_zona) if akt_zona in ZONY_SEMAFORA else 0)
-            with uc6:
                 akt_zoz = str(row.get("zoznam") or "dop")
                 u_zoznam = st.selectbox("Zoznam", ZOZNAMY_DOPYTOV, index=ZOZNAMY_DOPYTOV.index(akt_zoz) if akt_zoz in ZOZNAMY_DOPYTOV else 0)
-            with uc7:
+            with uc6:
                 u_mena = st.selectbox("Mena", ["EUR", "CZK"], index=0 if str(row.get("mena") or "EUR") == "EUR" else 1)
-            with uc8:
+            with uc7:
                 u_krajina = st.selectbox("Krajina", ["SR", "ČR"], index=0 if str(row.get("krajina") or "SR") == "SR" else 1)
+            with uc8:
+                u_vynimka = st.checkbox("Výnimka potvrdená", value=bool(row.get("vynimka_potvrdena") or 0))
 
-            u_vynimka = st.checkbox("Výnimka potvrdená", value=bool(row.get("vynimka_potvrdena") or 0))
             u_text = st.text_area("Text správy", value=str(row.get("text_spravy") or ""))
 
             b_save, b_green, b_del = st.columns(3)
@@ -1661,6 +2140,13 @@ def render() -> None:
                         km=float(u_km or 0.0),
                         krajina=u_krajina,
                         text_spravy=u_text,
+                        sluzba_od=u_sluzba_od,
+                        sluzba_do=u_sluzba_do,
+                        cesta_od=u_cesta_od,
+                        cesta_do=u_cesta_do,
+                        tam_a_spat=u_tam_spat,
+                        spotreba_l_100km=u_spotreba,
+                        cena_paliva=u_cena_phm,
                     )
 
                 aktualny_payload = _normalizuj_polozku_dopytu(
@@ -1670,8 +2156,15 @@ def render() -> None:
                         "miesto": u_miesto,
                         "sluzby": u_sluzby,
                         "datum_akcie": u_datum,
+                        "sluzba_od": u_sluzba_od,
+                        "sluzba_do": u_sluzba_do,
+                        "cesta_od": u_cesta_od,
+                        "cesta_do": u_cesta_do,
                         "hodiny": u_hodiny,
                         "km": u_km,
+                        "tam_a_spat": u_tam_spat,
+                        "spotreba_l_100km": u_spotreba,
+                        "cena_paliva": u_cena_phm,
                         "celkova_suma": (
                             u_suma
                             if u_suma > 0
@@ -1681,6 +2174,9 @@ def render() -> None:
                                 u_mena,
                                 krajina=u_krajina,
                                 sluzba=u_sluzby,
+                                tam_a_spat=u_tam_spat,
+                                spotreba_l_100km=u_spotreba,
+                                cena_paliva=u_cena_phm,
                             )
                         ),
                         "mena": u_mena,
@@ -1714,8 +2210,9 @@ def render() -> None:
                 try:
                     with get_connection() as conn:
                         conn.execute("DELETE FROM dopyty WHERE id = ?", (int(vybrane_id),))
+                        conn.execute("DELETE FROM kniha_jazd WHERE dopyt_id = ?", (int(vybrane_id),))
                         conn.commit()
-                    st.success(f"Dopyt ID {vybrane_id} bol zmazaný.")
+                    st.success(f"Dopyt ID {vybrane_id} (aj nadväzný záznam v knihe jázd) bol zmazaný.")
                     st.rerun()
                 except Exception as exc:
                     st.error(f"Chyba pri mazaní: {exc}")

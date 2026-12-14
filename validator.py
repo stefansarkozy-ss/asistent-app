@@ -1,6 +1,6 @@
 # ==========================================
 # validator.py - ETIEN AI VALIDÁTOR (VRCHOLOVÝ ŠÉF, DOZOR & ROZHODCA)
-# Prepojené priamo na pravidla.py, dirigent.py a app.py
+# Prepojené priamo na pravidla.py, dirigent.py, databaze.py a app.py
 # ==========================================
 
 from __future__ import annotations
@@ -122,6 +122,32 @@ def _to_date(datum_obj: Any) -> dt.date:
     return dt.datetime.now().date()
 
 
+def _to_time(cas_obj: Any) -> dt.time | None:
+    """Bezpečne prevedie vstup na dt.time alebo vráti None."""
+    if cas_obj is None:
+        return None
+    if isinstance(cas_obj, dt.time):
+        return cas_obj
+    if isinstance(cas_obj, dt.datetime):
+        return cas_obj.time()
+    parsed = ako_cas(cas_obj)
+    if isinstance(parsed, dt.time):
+        return parsed
+    if isinstance(parsed, dt.datetime):
+        return parsed.time()
+    return None
+
+
+def _trvanie_hodin_medzi_casmi(cas_od: dt.time | None, cas_do: dt.time | None) -> float | None:
+    if cas_od is None or cas_do is None:
+        return None
+    dt_od = dt.datetime(2026, 1, 1, cas_od.hour, cas_od.minute)
+    dt_do = dt.datetime(2026, 1, 1, cas_do.hour, cas_do.minute)
+    if dt_do < dt_od:
+        dt_do += dt.timedelta(days=1)
+    return round((dt_do - dt_od).total_seconds() / 3600.0, 2)
+
+
 class _SpojenieContext:
     """Kontextový manažér pre spojenie z databaze.get_connection()."""
 
@@ -158,7 +184,8 @@ class EtienAsistentValidator:
     - Rozhoduje v 4-zónovom semafore (🔴, 🟠, 🟡, 🟢) s automatickým posunom
       🟠 -> 🟡 po doplnení chýbajúcich údajov.
     - Kontroluje harmonogram, týždennú kapacitu, duplicity, zreťazenie trás,
-      časové okná, ekonomiku, jurisdikcie SR/ČR (EUR/CZK), dátovú integritu
+      časové okná služby aj cesty, viacriadkové položky, palivo a náklady,
+      jurisdikcie SR/ČR (EUR/CZK), nadväznosť na knihu jázd, dátovú integritu
       a pripravenosť pre Google Kalendár a iDoklady.
     - Pri výnimkách a krízach má vždy posledné slovo super boss.
     """
@@ -468,8 +495,6 @@ class EtienAsistentValidator:
                     ),
                 )
                 conn.commit()
-        except Exception as e:
-            self.last_db_error = f"{type(e).__name__}: {e}"
             self._uloz_audit_log(
                 jurisdikcia=kraj_kod,
                 eticky_status="ZÁZNAM",
@@ -478,6 +503,8 @@ class EtienAsistentValidator:
                 psychologicky_status="UČENIE",
                 detaily=f"Partner: {partner_nazov or kluc} | Služba: {typ_sluzby} | Hod: {hod:g}h",
             )
+        except Exception as e:
+            self.last_db_error = f"{type(e).__name__}: {e}"
 
     def navrhni_podla_partnera(self, dotaz: str) -> dict[str, Any] | None:
         """Navrhne službu, krajinu, hodiny, menu, entitu a trasu podľa profilu partnera alebo pravidiel."""
@@ -639,13 +666,26 @@ class EtienAsistentValidator:
         lokalita: str,
         cas_zaciatku: Any = None,
         hodiny: Any = 0.0,
+        cesta_od: Any = None,
+        cesta_do: Any = None,
     ) -> list[str]:
-        """Navrhne zreťazenie výjazdov a upozorní na časový prekryv v ten istý deň."""
+        """Navrhne zreťazenie výjazdov a upozorní na časový prekryv alebo neskorý návrat/skorý odchod."""
         navrhy: list[str] = []
         den = _to_date(datum_obj)
         lok_txt = str(lokalita or "").strip()
         lok_low = lok_txt.lower()
         dalsie_miesta: list[str] = [lok_txt] if lok_txt else []
+
+        t_cesta_od = _to_time(cesta_od)
+        t_cesta_do = _to_time(cesta_do)
+        if t_cesta_od is not None and t_cesta_od < dt.time(6, 30):
+            navrhy.append(
+                f"Skorý ranný odchod cesty ({t_cesta_od.strftime('%H:%M')}) – zvážte ubytovanie deň vopred alebo posun začiatku služby."
+            )
+        if t_cesta_do is not None and (t_cesta_do >= dt.time(19, 30) or t_cesta_do < dt.time(6, 0)):
+            navrhy.append(
+                f"Neskorý návrat cesty ({t_cesta_do.strftime('%H:%M')}) – skontrolujte únavu a regeneráciu po výjazde."
+            )
 
         try:
             w_start = (den - dt.timedelta(days=den.weekday())).strftime("%Y-%m-%d")
@@ -676,7 +716,7 @@ class EtienAsistentValidator:
                 ).fetchall()
 
                 miesta_rovnaky_den: list[str] = []
-                novy_cas = ako_cas(cas_zaciatku)
+                novy_cas = _to_time(cas_zaciatku)
                 novy_hod = max(0.0, _num(hodiny, 0.0))
 
                 for r in riadky:
@@ -687,7 +727,7 @@ class EtienAsistentValidator:
                         miesta_rovnaky_den.append(m_txt)
                         dalsie_miesta.append(m_txt)
                         if novy_cas is not None and novy_hod > 0 and has_cas:
-                            ex_cas = ako_cas(r["cas_zaciatku"])
+                            ex_cas = _to_time(r["cas_zaciatku"])
                             ex_hod = max(1.0, _num(r["hodiny"] if has_hod else 2.0, 2.0))
                             if ex_cas is not None:
                                 _, s_new, e_new = odchod_a_koniec(den, novy_cas, novy_hod, 0)
@@ -743,7 +783,7 @@ class EtienAsistentValidator:
         }
 
     def over_datovu_integritu(self) -> dict[str, Any]:
-        """Overí integritu záznamov naprieč tabuľkami dopyty, vnutorne_faktury a partneri."""
+        """Overí integritu záznamov naprieč tabuľkami dopyty, vnutorne_faktury, partneri a kniha_jazd."""
         upozornenia: list[str] = []
         ok = True
         try:
@@ -770,6 +810,26 @@ class EtienAsistentValidator:
                             upozornenia.append(
                                 f"🟠 [Dozor]: {zaseknute} rozpracovaných dopytov bez hodinovej dotácie."
                             )
+                    if "kniha_jazd" in tabulky and {"id", "km"}.issubset(stlpce_dopyty):
+                        stlpce_kj = {r[1] for r in cur.execute("PRAGMA table_info(kniha_jazd)")}
+                        if {"dopyt_id", "km_spolu"}.issubset(stlpce_kj):
+                            chybajuce_jazdy = int(
+                                cur.execute(
+                                    """
+                                    SELECT COUNT(*) FROM dopyty d
+                                    WHERE COALESCE(d.km, 0) > 0
+                                      AND d.id IS NOT NULL
+                                      AND NOT EXISTS (
+                                          SELECT 1 FROM kniha_jazd k WHERE k.dopyt_id = d.id
+                                      )
+                                    """
+                                ).fetchone()[0]
+                                or 0
+                            )
+                            if chybajuce_jazdy > 0:
+                                upozornenia.append(
+                                    f"🟠 [Kniha jázd]: {chybajuce_jazdy} terénnych dopytov s km bez nadväzného záznamu v `kniha_jazd`."
+                                )
         except Exception as e:
             ok = False
             self.last_db_error = f"{type(e).__name__}: {e}"
@@ -899,12 +959,20 @@ class EtienAsistentValidator:
         odmena_eur: float = 0.0,
         min_hod_vynos: float | None = None,
         sadzba_cesta_eur: float | None = None,
-        ulozit_log: bool = True,
+        ulozit_log: bool = False,
         vynimka_potvrdena: bool = False,
         komplet_spracovane: bool = False,
         partner_nazov: str = "",
         ma_datum: bool = True,
         cas_zaciatku: Any = None,
+        sluzba_od: Any = None,
+        sluzba_do: Any = None,
+        cesta_od: Any = None,
+        cesta_do: Any = None,
+        tam_a_spat: bool = False,
+        spotreba_l_100km: float = 0.0,
+        cena_paliva: float = 0.0,
+        polozky_sluzieb: list[tuple[str, float, float]] | None = None,
     ) -> dict[str, Any]:
         den = _to_date(datum_obj)
         prahy = self._aktualne_prahy()
@@ -912,11 +980,27 @@ class EtienAsistentValidator:
         serv_lower = str(service_type or "").lower()
         kombinovany_text = f"{t_lower} {serv_lower}".strip()
 
-        hod = max(0.0, _num(hodiny, 0.0))
+        # Viacriadkové položky služieb (ak sú zadané), inak hlavná služba + hodiny
+        ciste_polozky: list[tuple[str, float, float]] = []
+        if isinstance(polozky_sluzieb, list) and polozky_sluzieb:
+            for naz_p, hod_p, sz_p in polozky_sluzieb:
+                naz_c = str(naz_p or "").strip()
+                hod_c = max(0.0, _num(hod_p, 0.0))
+                sz_c = max(0.0, _num(sz_p, 0.0))
+                if naz_c:
+                    ciste_polozky.append((naz_c, hod_c, sz_c))
+
+        hod_z_poloziek = round(sum(h for _, h, _ in ciste_polozky), 2) if ciste_polozky else 0.0
+        suma_z_poloziek = round(sum(h * s for _, h, s in ciste_polozky), 2) if ciste_polozky else 0.0
+
+        hod = max(0.0, hod_z_poloziek if ciste_polozky else _num(hodiny, 0.0))
         hod_cesta = max(0.0, _num(hodiny_cesta, 0.0))
-        km_val = max(0.0, _num(km, 0.0))
+        km_raw = max(0.0, _num(km, 0.0))
+        km_val = round(km_raw * 2.0 if tam_a_spat else km_raw, 2)
         ubyt_val = max(0.0, _num(ubytovanie_eur, 0.0))
-        odmena_val = max(0.0, _num(odmena_eur, 0.0))
+        odmena_val = max(0.0, suma_z_poloziek if ciste_polozky else _num(odmena_eur, 0.0))
+        spotreba_val = max(0.0, _num(spotreba_l_100km, 0.0))
+        cena_paliva_val = max(0.0, _num(cena_paliva, 0.0))
 
         kod_kraj = kod_krajiny(krajina or kombinovany_text)
         hlavicka_idok = zostav_hlavicku_idoklady(kod_kraj)
@@ -966,6 +1050,18 @@ class EtienAsistentValidator:
             chybajuce_udaje.append("rozsah hodín alebo suma")
         elif hod <= 0.0:
             chybajuce_udaje.append("rozsah hodín")
+
+        # Kontrola časového okna služby (ak je zadané Od - Do)
+        t_sl_od = _to_time(sluzba_od)
+        t_sl_do = _to_time(sluzba_do)
+        trvanie_okna_sluzby = _trvanie_hodin_medzi_casmi(t_sl_od, t_sl_do)
+        if trvanie_okna_sluzby is not None and hod > 0.0 and abs(trvanie_okna_sluzby - hod) > 0.55:
+            warnings.append(
+                f"Časové okno služby ({t_sl_od.strftime('%H:%M')}–{t_sl_do.strftime('%H:%M')} = {trvanie_okna_sluzby:g} h) sa líši od súčtu hodín ({hod:g} h)."
+            )
+
+        t_cesta_od = _to_time(cesta_od)
+        t_cesta_do = _to_time(cesta_do)
 
         modalita = self.rozpoznaj_modalitu_supervizie(kombinovany_text)
         if ("supervízi" in kombinovany_text or "supervizi" in kombinovany_text) and not any(
@@ -1038,7 +1134,13 @@ class EtienAsistentValidator:
                 warnings.append(msg_kriza)
             requires_override = True
 
-        naklady_km = round(km_val * float(info_kraj["nahrada_za_km"]), 2)
+        # Náklady na km: ak je zadaná spotreba a cena paliva, počítame reálne palivo; inak legislatívnu náhradu za km
+        naklady_palivo = (
+            round((km_val / 100.0) * spotreba_val * cena_paliva_val, 2)
+            if (km_val > 0.0 and spotreba_val > 0.0 and cena_paliva_val > 0.0)
+            else 0.0
+        )
+        naklady_km = naklady_palivo if naklady_palivo > 0.0 else round(km_val * float(info_kraj["nahrada_za_km"]), 2)
         naklady_ubytovanie = round(ubyt_val, 2)
         hodnota_casu_cesta = round(hod_cesta * sadzba_cesta, 2)
         naklady_spolu = round(naklady_km + naklady_ubytovanie + _num(naklady_pravidla.get("stravne"), 0.0), 2)
@@ -1059,8 +1161,10 @@ class EtienAsistentValidator:
         spojenia = self.navrhni_spajanie_vyjazdov(
             den,
             partner_cisty or surovy_text,
-            cas_zaciatku=cas_zaciatku,
+            cas_zaciatku=cas_zaciatku or t_sl_od,
             hodiny=hod,
+            cesta_od=t_cesta_od,
+            cesta_do=t_cesta_do,
         )
 
         kluc_kontextu = f"{den.isoformat()}|{partner_cisty or surovy_text}|{service_type}|{kod_kraj}"
@@ -1075,12 +1179,20 @@ class EtienAsistentValidator:
             komplet_spracovane=bool(komplet_spracovane),
         )
 
-        sadzba_sluzby = HODINOVE_SADZBY[kod_kraj].get(
-            service_type, 55.0 if kod_kraj == "SR" else 1400.0
+        sadzba_sluzby = (
+            round(sum(s for _, _, s in ciste_polozky) / len(ciste_polozky), 2)
+            if ciste_polozky
+            else HODINOVE_SADZBY[kod_kraj].get(service_type, 55.0 if kod_kraj == "SR" else 1400.0)
         )
+        cas_okno_info = ""
+        if t_sl_od and t_sl_do:
+            cas_okno_info += f" | Služba: {t_sl_od.strftime('%H:%M')}–{t_sl_do.strftime('%H:%M')}"
+        if t_cesta_od and t_cesta_do:
+            cas_okno_info += f" | Cesta: {t_cesta_od.strftime('%H:%M')}–{t_cesta_do.strftime('%H:%M')}"
+
         role_reports: dict[str, list[str]] = {
             "manazer": [
-                f"Režim dňa ({den.isoformat()}): denný strop {max_den_h:g} h (UT–ŠT min {min_den_h:g} h, ideál {ideal_min_h:g}–{ideal_max_h:g} h)."
+                f"Režim dňa ({den.isoformat()}): denný strop {max_den_h:g} h (UT–ŠT min {min_den_h:g} h, ideál {ideal_min_h:g}–{ideal_max_h:g} h){cas_okno_info}."
             ],
             "psycholog_socialny": [
                 f"Týždenné zaťaženie: {kapacita_info['tyzden_hodiny']:g} / {max_tyzden_h:g} h"
@@ -1090,7 +1202,7 @@ class EtienAsistentValidator:
                 spojenia if spojenia else ["Žiadna kolízia trás; možno naplánovať samostatne alebo zreťaziť."]
             ),
             "ekonom": [
-                f"iDoklady okruh: {hlavicka_idok['idoklady_okruh']} ({mena}) | Sadzba služby: {peniaze(sadzba_sluzby, mena)}/h | Cieľ výnosu: {peniaze(min_vynos, mena)}/h."
+                f"iDoklady okruh: {hlavicka_idok['idoklady_okruh']} ({mena}) | Sadzba: {peniaze(sadzba_sluzby, mena)}/h | Km: {km_val:g} km | Cieľ výnosu: {peniaze(min_vynos, mena)}/h."
             ],
             "etik_pravnik": [
                 f"Entita: {jurisdikcia_nazov} | Posledné slovo pri výnimkách má super boss."
@@ -1104,16 +1216,15 @@ class EtienAsistentValidator:
                 pravny_status=hlavicka_idok["idoklady_okruh"],
                 ekonomicky_status=f"Čistý: {peniaze(cisty_vynos, mena)} | Doplatok: +{peniaze(odporucany_doplatok, mena)}",
                 psychologicky_status="KRÍZA / VÝNIMKA" if efektivna_vynimka else semafor["zona"],
-                detaily=f"Zóna: {semafor['zona']} | Dátum: {den} | Služba: {service_type} | Hod: {hod}h | Km: {km_val}",
+                detaily=f"Zóna: {semafor['zona']} | Dátum: {den} | Služba: {service_type} | Hod: {hod}h | Km: {km_val}{cas_okno_info}",
             )
-
-        if semafor["zona"] == ZONA_CERVENA or (je_kriza and not efektivne_potvrdenie):
-            self._zapis_notifikaciu(
-                zona=semafor["zona"],
-                typ_udalosti="VALIDÁTOR – VÝNIMKA / KRÍZA",
-                titulok=f"{semafor['odznak']} {partner_cisty or service_type or 'Podnet'} ({kod_kraj})",
-                sprava=" ; ".join(warnings) if warnings else "Vyžaduje potvrdenie výnimky.",
-            )
+            if semafor["zona"] == ZONA_CERVENA or (je_kriza and not efektivne_potvrdenie):
+                self._zapis_notifikaciu(
+                    zona=semafor["zona"],
+                    typ_udalosti="VALIDÁTOR – VÝNIMKA / KRÍZA",
+                    titulok=f"{semafor['odznak']} {partner_cisty or service_type or 'Podnet'} ({kod_kraj})",
+                    sprava=" ; ".join(warnings) if warnings else "Vyžaduje potvrdenie výnimky.",
+                )
 
         return {
             "zona": semafor["zona"],
@@ -1142,6 +1253,8 @@ class EtienAsistentValidator:
             "tyzden_hodiny": kapacita_info["tyzden_hodiny"],
             "mozna_duplicita": kapacita_info["mozna_duplicita"],
             "paralelna_sluzba": kapacita_info["paralelna_sluzba"],
+            "km_efektivne": km_val,
+            "naklady_palivo": naklady_palivo,
             "naklady_km": naklady_km,
             "naklady_ubytovanie": naklady_ubytovanie,
             "hodnota_casu_cesta": hodnota_casu_cesta,
@@ -1192,12 +1305,20 @@ class EtienAsistentValidator:
             km=km,
             ubytovanie_eur=ubyt,
             odmena_eur=odmena,
-            ulozit_log=False,
+            ulozit_log=bool(d.get("ulozit_log", False)),
             vynimka_potvrdena=bool(d.get("vynimka_potvrdena")),
             komplet_spracovane=bool(d.get("komplet_spracovane")),
             partner_nazov=partner,
             ma_datum=ma_datum,
-            cas_zaciatku=d.get("cas_zaciatku") or d.get("zaciatok"),
+            cas_zaciatku=d.get("cas_zaciatku") or d.get("zaciatok") or d.get("sluzba_od"),
+            sluzba_od=d.get("sluzba_od"),
+            sluzba_do=d.get("sluzba_do"),
+            cesta_od=d.get("cesta_od"),
+            cesta_do=d.get("cesta_do"),
+            tam_a_spat=bool(d.get("tam_a_spat", False)),
+            spotreba_l_100km=_num(d.get("spotreba_l_100km"), 0.0),
+            cena_paliva=_num(d.get("cena_paliva"), 0.0),
+            polozky_sluzieb=d.get("polozky_sluzieb"),
         )
 
     def balicek_pre_dirigenta(self, zaznamy: list[dict[str, Any]] | None = None) -> dict[str, Any]:
