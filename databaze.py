@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import sqlite3
 from datetime import datetime
+from typing import Any
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "asistent.db")
@@ -57,11 +58,27 @@ POVOLENE_POLIA = {
     *NOVE_STLPCE_DOPYTOV.keys(),
 }
 
+POVOLENE_POLIA_FAKTURY = {
+    "dopyt_id",
+    "datum_generovania",
+    "entita",
+    "odberatel",
+    "popis_sluzieb",
+    "suma_celkom",
+    "mena",
+    "stav_podkladu",
+    "json_payload",
+}
+
 
 def get_connection() -> sqlite3.Connection:
-    """Vráti pripojenie do SQLite databázy."""
+    """Vráti pripojenie do SQLite databázy s bezpečnostným timeoutom."""
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout = 10000")
+    except sqlite3.Error:
+        pass
     return conn
 
 
@@ -76,114 +93,182 @@ def _dopln_stlpce(conn: sqlite3.Connection, tabulka: str, stlpce: dict[str, str]
             conn.execute(f"ALTER TABLE {tabulka} ADD COLUMN {nazov} {typ}")
 
 
+def normalizuj_menu(mena: Any, krajina: Any = "") -> str:
+    """Zjednotí formát meny na 'EUR' alebo 'CZK'."""
+    hodnota = str(mena or "").strip().upper()
+    if hodnota in {"CZK", "KČ", "KC"}:
+        return "CZK"
+    if hodnota in {"EUR", "€", "E"}:
+        return "EUR"
+    kraj = str(krajina or "").strip().upper()
+    if "ČR" in kraj or "CR" in kraj or "CZ" in kraj:
+        return "CZK"
+    return "EUR"
+
+
+def _bezpecne_cislo(hodnota: Any, default: float = 0.0) -> float:
+    if hodnota is None or isinstance(hodnota, bool):
+        return default
+    if isinstance(hodnota, (int, float)):
+        if hodnota != hodnota:  # NaN check
+            return default
+        return float(hodnota)
+    text = str(hodnota).strip().replace(",", ".")
+    if not text or text.lower() in {"nan", "none", "null"}:
+        return default
+    try:
+        val = float(text)
+        return default if val != val else val
+    except ValueError:
+        return default
+
+
+def oprav_prazdne_id_dopytov(conn: sqlite3.Connection | None = None) -> int:
+    """Priradí platné kladné ID riadkom v tabuľke dopyty, ktoré majú id IS NULL alebo id <= 0."""
+    vlastne_spojenie = conn is None
+    spoj = conn if conn is not None else get_connection()
+    opravenych = 0
+    try:
+        cursor = spoj.cursor()
+        max_row = cursor.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM dopyty WHERE id IS NOT NULL AND id > 0"
+        ).fetchone()
+        dalsie_id = int((max_row[0] if max_row else 0) or 0) + 1
+
+        chybne_riadky = cursor.execute(
+            "SELECT rowid FROM dopyty WHERE id IS NULL OR id <= 0 ORDER BY rowid ASC"
+        ).fetchall()
+
+        for (rid,) in chybne_riadky:
+            cursor.execute(
+                "UPDATE dopyty SET id = ? WHERE rowid = ?",
+                (dalsie_id, rid),
+            )
+            if cursor.rowcount > 0:
+                opravenych += 1
+                dalsie_id += 1
+
+        if vlastne_spojenie:
+            spoj.commit()
+    except sqlite3.Error:
+        return opravenych
+    finally:
+        if vlastne_spojenie:
+            spoj.close()
+    return opravenych
+
+
 def init_db() -> None:
     """Inicializuje všetky potrebné tabuľky a automaticky doplní chýbajúce stĺpce."""
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-        CREATE TABLE IF NOT EXISTS dopyty (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            message_id TEXT UNIQUE,
-            thread_subject TEXT,
-            datum_vytvorenia TEXT,
-            odosielatel TEXT,
-            predmet TEXT,
-            text TEXT,
-            org TEXT,
-            sluzby TEXT,
-            hodiny REAL,
-            miesto TEXT,
-            krajina TEXT,
-            datum_akcie TEXT,
-            cas TEXT,
-            cestovny_cas REAL,
-            odchod TEXT,
-            cena_sluzby REAL,
-            cena_cestovne REAL,
-            ubytovanie REAL,
-            strava REAL,
-            km INTEGER,
-            stav TEXT DEFAULT 'ROZPRACOVANÉ',
-            poznamka TEXT,
-            mena TEXT DEFAULT '€',
-            celkova_suma REAL DEFAULT 0.0
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS dopyty (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id TEXT UNIQUE,
+                thread_subject TEXT,
+                datum_vytvorenia TEXT,
+                odosielatel TEXT,
+                predmet TEXT,
+                text TEXT,
+                org TEXT,
+                sluzby TEXT,
+                hodiny REAL DEFAULT 0.0,
+                miesto TEXT,
+                krajina TEXT,
+                datum_akcie TEXT,
+                cas TEXT,
+                cestovny_cas REAL,
+                odchod TEXT,
+                cena_sluzby REAL,
+                cena_cestovne REAL,
+                ubytovanie REAL,
+                strava REAL,
+                km REAL DEFAULT 0.0,
+                stav TEXT DEFAULT 'ROZPRACOVANÉ',
+                poznamka TEXT,
+                mena TEXT DEFAULT 'EUR',
+                celkova_suma REAL DEFAULT 0.0
+            )
+            """
         )
-        """
-    )
-    cursor.execute(
-        """
-        CREATE TABLE IF NOT EXISTS vnutorne_faktury (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            dopyt_id INTEGER,
-            datum_generovania TEXT,
-            entita TEXT,
-            odberatel TEXT,
-            popis_sluzieb TEXT,
-            suma_celkom REAL,
-            mena TEXT,
-            stav_podkladu TEXT,
-            json_payload TEXT
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS vnutorne_faktury (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                dopyt_id INTEGER,
+                datum_generovania TEXT,
+                entita TEXT,
+                odberatel TEXT,
+                popis_sluzieb TEXT,
+                suma_celkom REAL DEFAULT 0.0,
+                mena TEXT DEFAULT 'EUR',
+                stav_podkladu TEXT DEFAULT 'PRIPRAVENÉ',
+                json_payload TEXT
+            )
+            """
         )
-        """
-    )
-    cursor.execute(
-        """
-        CREATE TABLE IF NOT EXISTS partneri (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            ico TEXT,
-            dic TEXT,
-            nazov TEXT,
-            adresa TEXT,
-            krajina TEXT,
-            zdroj TEXT,
-            datum_pridania TEXT
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS partneri (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ico TEXT,
+                dic TEXT,
+                nazov TEXT,
+                adresa TEXT,
+                krajina TEXT,
+                zdroj TEXT,
+                datum_pridania TEXT
+            )
+            """
         )
-        """
-    )
-    cursor.execute(
-        """
-        CREATE TABLE IF NOT EXISTS sondar_history (
-            message_id TEXT PRIMARY KEY,
-            sender TEXT,
-            timestamp TEXT,
-            status TEXT,
-            dopyt_id INTEGER
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sondar_history (
+                message_id TEXT PRIMARY KEY,
+                sender TEXT,
+                timestamp TEXT,
+                status TEXT,
+                dopyt_id INTEGER
+            )
+            """
         )
-        """
-    )
-    cursor.execute(
-        """
-        CREATE TABLE IF NOT EXISTS agent_kroky (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            dopyt_id INTEGER,
-            cas TEXT,
-            agent TEXT,
-            sprava TEXT
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_kroky (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                dopyt_id INTEGER,
+                cas TEXT,
+                agent TEXT,
+                sprava TEXT
+            )
+            """
         )
-        """
-    )
-    cursor.execute(
-        """
-        CREATE TABLE IF NOT EXISTS ai_alias_map (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            klucove_slovo TEXT UNIQUE,
-            partner_nazov TEXT,
-            typ_sluzby TEXT,
-            avg_hodiny REAL,
-            krajina TEXT
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ai_alias_map (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                klucove_slovo TEXT UNIQUE,
+                partner_nazov TEXT,
+                typ_sluzby TEXT,
+                avg_hodiny REAL,
+                krajina TEXT
+            )
+            """
         )
-        """
-    )
-    _dopln_stlpce(conn, "dopyty", NOVE_STLPCE_DOPYTOV)
-    _dopln_stlpce(conn, "sondar_history", {"dopyt_id": "INTEGER"})
-    _dopln_stlpce(
-        conn,
-        "ai_alias_map",
-        {"pocet_interakcii": "INTEGER DEFAULT 1", "posledna_interakcia": "TEXT"},
-    )
-    conn.commit()
-    conn.close()
+        _dopln_stlpce(conn, "dopyty", NOVE_STLPCE_DOPYTOV)
+        _dopln_stlpce(conn, "sondar_history", {"dopyt_id": "INTEGER"})
+        _dopln_stlpce(
+            conn,
+            "ai_alias_map",
+            {"pocet_interakcii": "INTEGER DEFAULT 1", "posledna_interakcia": "TEXT"},
+        )
+        oprav_prazdne_id_dopytov(conn)
+        conn.commit()
+    finally:
+        conn.close()
     importuj_partnerov_z_csv()
 
 
@@ -199,47 +284,51 @@ def importuj_partnerov_z_csv() -> None:
         return
 
     conn = get_connection()
-    cursor = conn.cursor()
-    for subor, krajina in (("partneri_sr.csv", "SR"), ("partneri_cz.csv", "ČR")):
-        cesta = os.path.join(BASE_DIR, subor)
-        if not os.path.exists(cesta) or os.path.getsize(cesta) < 10:
-            continue
-        try:
-            df = pd.read_csv(cesta)
-        except Exception:
-            continue
-        for _, row in df.iterrows():
-            nazov = _csv_bunka(row, "Nazov", "Název", "Názov", "Firma")
-            if not nazov:
+    try:
+        cursor = conn.cursor()
+        for subor, krajina in (("partneri_sr.csv", "SR"), ("partneri_cz.csv", "ČR")):
+            cesta = os.path.join(BASE_DIR, subor)
+            if not os.path.exists(cesta) or os.path.getsize(cesta) < 10:
                 continue
-            uz_je = cursor.execute(
-                "SELECT 1 FROM partneri WHERE nazov = ? AND krajina = ?",
-                (nazov, krajina),
-            ).fetchone()
-            if uz_je:
+            try:
+                df = pd.read_csv(cesta)
+            except Exception:
                 continue
-            adresa = _csv_bunka(row, "Adresa")
-            if not adresa:
-                ulica = _csv_bunka(row, "Ulice", "Ulica")
-                mesto = _csv_bunka(row, "Město", "Mesto")
-                adresa = ", ".join(cast for cast in (ulica, mesto) if cast)
-            cursor.execute(
-                """
-                INSERT INTO partneri (ico, dic, nazov, adresa, krajina, zdroj, datum_pridania)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    _csv_bunka(row, "ICO", "IČO"),
-                    _csv_bunka(row, "DIC", "DIČ"),
-                    nazov,
-                    adresa,
-                    krajina,
-                    subor,
-                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                ),
-            )
-    conn.commit()
-    conn.close()
+            if df is None or df.empty:
+                continue
+            for _, row in df.iterrows():
+                nazov = _csv_bunka(row, "Nazov", "Název", "Názov", "Firma")
+                if not nazov:
+                    continue
+                uz_je = cursor.execute(
+                    "SELECT 1 FROM partneri WHERE nazov = ? AND krajina = ?",
+                    (nazov, krajina),
+                ).fetchone()
+                if uz_je:
+                    continue
+                adresa = _csv_bunka(row, "Adresa")
+                if not adresa:
+                    ulica = _csv_bunka(row, "Ulice", "Ulica")
+                    mesto = _csv_bunka(row, "Město", "Mesto")
+                    adresa = ", ".join(cast for cast in (ulica, mesto) if cast)
+                cursor.execute(
+                    """
+                    INSERT INTO partneri (ico, dic, nazov, adresa, krajina, zdroj, datum_pridania)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        _csv_bunka(row, "ICO", "IČO"),
+                        _csv_bunka(row, "DIC", "DIČ"),
+                        nazov,
+                        adresa,
+                        krajina,
+                        subor,
+                        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    ),
+                )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _csv_bunka(row, *nazvy: str) -> str:
@@ -258,43 +347,100 @@ def _csv_bunka(row, *nazvy: str) -> str:
 
 
 def pridaj_krok(dopyt_id: int, agent: str, sprava: str) -> None:
+    if not sprava:
+        return
     conn = get_connection()
-    conn.execute(
-        "INSERT INTO agent_kroky (dopyt_id, cas, agent, sprava) VALUES (?, ?, ?, ?)",
-        (dopyt_id, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), agent, sprava),
-    )
-    conn.commit()
-    conn.close()
+    try:
+        conn.execute(
+            "INSERT INTO agent_kroky (dopyt_id, cas, agent, sprava) VALUES (?, ?, ?, ?)",
+            (int(dopyt_id or 0), datetime.now().strftime("%Y-%m-%d %H:%M:%S"), str(agent or "SYSTÉM"), str(sprava)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def kroky_dopytu(dopyt_id: int) -> list[dict]:
     conn = get_connection()
-    riadky = conn.execute(
-        "SELECT * FROM agent_kroky WHERE dopyt_id = ? ORDER BY id",
-        (dopyt_id,),
-    ).fetchall()
-    conn.close()
-    return [dict(r) for r in riadky]
+    try:
+        riadky = conn.execute(
+            "SELECT * FROM agent_kroky WHERE dopyt_id = ? ORDER BY id",
+            (int(dopyt_id),),
+        ).fetchall()
+        return [dict(r) for r in riadky]
+    finally:
+        conn.close()
 
 
 def posledne_kroky(limit: int = 12) -> list[dict]:
     conn = get_connection()
-    riadky = conn.execute(
-        "SELECT * FROM agent_kroky ORDER BY id DESC LIMIT ?",
-        (limit,),
-    ).fetchall()
-    conn.close()
-    return [dict(r) for r in riadky]
+    try:
+        riadky = conn.execute(
+            "SELECT * FROM agent_kroky ORDER BY id DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+        return [dict(r) for r in riadky]
+    finally:
+        conn.close()
+
+
+def najdi_dopyt_podla_textu(text: str) -> int | None:
+    """Nájde existujúci dopyt podľa zhodného zdrojového textu alebo textu dopytu."""
+    cisty = str(text or "").strip()
+    if not cisty:
+        return None
+    conn = get_connection()
+    try:
+        riadok = conn.execute(
+            "SELECT id FROM dopyty WHERE zdrojovy_text = ? OR text = ? ORDER BY id DESC LIMIT 1",
+            (cisty, cisty),
+        ).fetchone()
+        return int(riadok["id"]) if riadok else None
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def zapis_historiu_spravy(
+    message_id: str,
+    sender: str,
+    dopyt_id: int | None,
+    status: str,
+    timestamp: str | None = None,
+) -> None:
+    """Zapíše alebo aktualizuje záznam o spracovanej správe v sondar_history."""
+    mid = str(message_id or "").strip()
+    if not mid:
+        return
+    cas = timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_connection()
+    try:
+        conn.execute(
+            """
+            INSERT INTO sondar_history (message_id, sender, timestamp, status, dopyt_id)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(message_id) DO UPDATE SET
+                sender = excluded.sender,
+                timestamp = excluded.timestamp,
+                status = excluded.status,
+                dopyt_id = COALESCE(excluded.dopyt_id, sondar_history.dopyt_id)
+            """,
+            (mid, str(sender or ""), cas, str(status or "SPRACOVANÉ"), dopyt_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def vloz_dopyt(*args, **kwargs) -> int:
     """
     Univerzálne vloženie dopytu:
-    Podporuje volanie cez slovník vloz_dopyt({'org': ...}) 
+    Podporuje volanie cez slovník vloz_dopyt({'org': ...})
     aj priame volanie s 10 parametrami vloz_dopyt(message_id, thread_subject, ...).
     """
     if len(args) == 1 and isinstance(args[0], dict):
-        polia = args[0]
+        polia = dict(args[0])
     elif len(args) >= 10:
         polia = {
             "message_id": args[0],
@@ -309,94 +455,236 @@ def vloz_dopyt(*args, **kwargs) -> int:
             "celkova_suma": args[9],
         }
     else:
-        polia = kwargs
+        polia = dict(kwargs)
 
-    ciste = {k: v for k, v in polia.items() if k in POVOLENE_POLIA}
+    ciste = {k: v for k, v in polia.items() if k in POVOLENE_POLIA and k != "id"}
+    if not ciste:
+        return 0
+
+    if not ciste.get("datum_vytvorenia"):
+        ciste["datum_vytvorenia"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if not ciste.get("stav"):
+        ciste["stav"] = "ROZPRACOVANÉ"
+    if "mena" in ciste or "krajina" in ciste:
+        ciste["mena"] = normalizuj_menu(ciste.get("mena"), ciste.get("krajina"))
+    if "hodiny" in ciste:
+        ciste["hodiny"] = _bezpecne_cislo(ciste.get("hodiny"), 0.0)
+    if "celkova_suma" in ciste:
+        ciste["celkova_suma"] = _bezpecne_cislo(ciste.get("celkova_suma"), 0.0)
+    if "km" in ciste:
+        ciste["km"] = _bezpecne_cislo(ciste.get("km"), 0.0)
+
     stlpce = ", ".join(ciste.keys())
     zastupky = ", ".join("?" for _ in ciste)
     conn = get_connection()
-    cursor = conn.execute(
-        f"INSERT OR IGNORE INTO dopyty ({stlpce}) VALUES ({zastupky})",
-        tuple(ciste.values()),
-    )
-    dopyt_id = int(cursor.lastrowid or 0)
-    conn.commit()
-    conn.close()
-    return dopyt_id
+    try:
+        cursor = conn.execute(
+            f"INSERT OR IGNORE INTO dopyty ({stlpce}) VALUES ({zastupky})",
+            tuple(ciste.values()),
+        )
+        dopyt_id = int(cursor.lastrowid or 0)
+        if dopyt_id == 0 and ciste.get("message_id"):
+            riadok = conn.execute(
+                "SELECT id FROM dopyty WHERE message_id = ?",
+                (ciste["message_id"],),
+            ).fetchone()
+            if riadok and riadok["id"] is not None:
+                dopyt_id = int(riadok["id"])
+        conn.commit()
+        return dopyt_id
+    finally:
+        conn.close()
 
 
 def aktualizuj_dopyt(dopyt_id: int, polia: dict) -> None:
-    ciste = {k: v for k, v in polia.items() if k in POVOLENE_POLIA}
+    try:
+        zaznam_id = int(dopyt_id)
+    except (TypeError, ValueError):
+        return
+    if zaznam_id <= 0 or not isinstance(polia, dict):
+        return
+
+    ciste = {k: v for k, v in polia.items() if k in POVOLENE_POLIA and k != "id"}
     if not ciste:
         return
+
+    if "mena" in ciste:
+        ciste["mena"] = normalizuj_menu(ciste.get("mena"), ciste.get("krajina"))
+    for ciselne_pole in ("hodiny", "celkova_suma", "km", "cena_sluzby", "cena_cestovne", "ubytovanie", "strava"):
+        if ciselne_pole in ciste:
+            ciste[ciselne_pole] = _bezpecne_cislo(ciste.get(ciselne_pole), 0.0)
+
     priradenie = ", ".join(f"{k} = ?" for k in ciste)
     conn = get_connection()
-    conn.execute(
-        f"UPDATE dopyty SET {priradenie} WHERE id = ?",
-        (*ciste.values(), dopyt_id),
-    )
-    conn.commit()
-    conn.close()
+    try:
+        conn.execute(
+            f"UPDATE dopyty SET {priradenie} WHERE id = ?",
+            (*ciste.values(), zaznam_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def nacitaj_dopyt(dopyt_id: int) -> dict | None:
+    try:
+        zaznam_id = int(dopyt_id)
+    except (TypeError, ValueError):
+        return None
+    if zaznam_id <= 0:
+        return None
     conn = get_connection()
-    riadok = conn.execute("SELECT * FROM dopyty WHERE id = ?", (dopyt_id,)).fetchone()
-    conn.close()
-    return dict(riadok) if riadok else None
+    try:
+        riadok = conn.execute("SELECT * FROM dopyty WHERE id = ?", (zaznam_id,)).fetchone()
+        return dict(riadok) if riadok else None
+    finally:
+        conn.close()
 
 
 def vsetky_dopyty() -> list[dict]:
     conn = get_connection()
-    riadky = conn.execute("SELECT * FROM dopyty ORDER BY id DESC").fetchall()
-    conn.close()
-    return [dict(r) for r in riadky]
+    try:
+        riadky = conn.execute("SELECT * FROM dopyty ORDER BY id DESC").fetchall()
+        return [dict(r) for r in riadky]
+    finally:
+        conn.close()
+
+
+def uloz_fakturu(dopyt_id: int, polia: dict) -> int:
+    """Vloží alebo aktualizuje účtovný podklad v tabuľke vnutorne_faktury."""
+    try:
+        zaznam_id = int(dopyt_id)
+    except (TypeError, ValueError):
+        zaznam_id = 0
+
+    ciste = {k: v for k, v in dict(polia or {}).items() if k in POVOLENE_POLIA_FAKTURY}
+    ciste["dopyt_id"] = zaznam_id
+    if not ciste.get("datum_generovania"):
+        ciste["datum_generovania"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ciste["mena"] = normalizuj_menu(ciste.get("mena"), ciste.get("entita"))
+    ciste["suma_celkom"] = _bezpecne_cislo(ciste.get("suma_celkom"), 0.0)
+
+    conn = get_connection()
+    try:
+        existujuca = (
+            conn.execute(
+                "SELECT id FROM vnutorne_faktury WHERE dopyt_id = ? ORDER BY id DESC LIMIT 1",
+                (zaznam_id,),
+            ).fetchone()
+            if zaznam_id > 0
+            else None
+        )
+        if existujuca:
+            faktura_id = int(existujuca["id"])
+            priradenie = ", ".join(f"{k} = ?" for k in ciste)
+            conn.execute(
+                f"UPDATE vnutorne_faktury SET {priradenie} WHERE id = ?",
+                (*ciste.values(), faktura_id),
+            )
+        else:
+            stlpce = ", ".join(ciste.keys())
+            zastupky = ", ".join("?" for _ in ciste)
+            cursor = conn.execute(
+                f"INSERT INTO vnutorne_faktury ({stlpce}) VALUES ({zastupky})",
+                tuple(ciste.values()),
+            )
+            faktura_id = int(cursor.lastrowid or 0)
+        conn.commit()
+        return faktura_id
+    finally:
+        conn.close()
+
+
+def vsetky_vnutorne_faktury(dopyt_id: int | None = None) -> list[dict]:
+    """Vráti záznamy z tabuľky vnutorne_faktury (voliteľne filtrované podľa dopyt_id)."""
+    conn = get_connection()
+    try:
+        if dopyt_id is not None:
+            zaznam_id = int(dopyt_id)
+            riadky = conn.execute(
+                "SELECT * FROM vnutorne_faktury WHERE dopyt_id = ? ORDER BY id DESC",
+                (zaznam_id,),
+            ).fetchall()
+        else:
+            riadky = conn.execute(
+                "SELECT * FROM vnutorne_faktury ORDER BY id DESC"
+            ).fetchall()
+        return [dict(r) for r in riadky]
+    except (sqlite3.Error, TypeError, ValueError):
+        return []
+    finally:
+        conn.close()
+
+
+def vsetci_partneri(krajina: str | None = None) -> list[dict]:
+    """Vráti partnerov z tabuľky partneri (voliteľne filtrovaných podľa krajiny, napr. 'SR' alebo 'ČR')."""
+    conn = get_connection()
+    try:
+        if krajina and str(krajina).strip():
+            riadky = conn.execute(
+                "SELECT * FROM partneri WHERE krajina = ? ORDER BY nazov ASC, id DESC",
+                (str(krajina).strip(),),
+            ).fetchall()
+        else:
+            riadky = conn.execute(
+                "SELECT * FROM partneri ORDER BY nazov ASC, id DESC"
+            ).fetchall()
+        return [dict(r) for r in riadky]
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
 
 
 def zapamataj_partnera(organizacia: str, sluzba: str, hodiny: float, krajina: str) -> None:
     if not organizacia:
         return
-    kluc = organizacia.strip().lower()[:80]
+    kluc = str(organizacia).strip().lower()[:80]
+    if not kluc:
+        return
+    hod = _bezpecne_cislo(hodiny, 0.0)
     conn = get_connection()
-    teraz = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    existujuci = conn.execute(
-        "SELECT id, avg_hodiny, pocet_interakcii FROM ai_alias_map WHERE klucove_slovo = ?",
-        (kluc,),
-    ).fetchone()
-    if existujuci and "pocet_interakcii" in existujuci.keys() and existujuci["pocet_interakcii"]:
-        pocet = int(existujuci["pocet_interakcii"]) + 1
-        priemer = round(((float(existujuci["avg_hodiny"] or 0) * (pocet - 1)) + hodiny) / pocet, 2)
-        conn.execute(
-            """
-            UPDATE ai_alias_map
-            SET partner_nazov = ?, typ_sluzby = ?, avg_hodiny = ?, krajina = ?,
-                pocet_interakcii = ?, posledna_interakcia = ?
-            WHERE id = ?
-            """,
-            (organizacia, sluzba, priemer, krajina, pocet, teraz, existujuci["id"]),
-        )
-    elif existujuci:
-        conn.execute(
-            """
-            UPDATE ai_alias_map
-            SET partner_nazov = ?, typ_sluzby = ?, avg_hodiny = ?, krajina = ?,
-                pocet_interakcii = 1, posledna_interakcia = ?
-            WHERE id = ?
-            """,
-            (organizacia, sluzba, hodiny, krajina, teraz, existujuci["id"]),
-        )
-    else:
-        conn.execute(
-            """
-            INSERT INTO ai_alias_map (
-                klucove_slovo, partner_nazov, typ_sluzby, avg_hodiny, krajina,
-                pocet_interakcii, posledna_interakcia
-            ) VALUES (?, ?, ?, ?, ?, 1, ?)
-            """,
-            (kluc, organizacia, sluzba, hodiny, krajina, teraz),
-        )
-    conn.commit()
-    conn.close()
+    try:
+        teraz = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        existujuci = conn.execute(
+            "SELECT id, avg_hodiny, pocet_interakcii FROM ai_alias_map WHERE klucove_slovo = ?",
+            (kluc,),
+        ).fetchone()
+        if existujuci and "pocet_interakcii" in existujuci.keys() and existujuci["pocet_interakcii"]:
+            pocet = int(existujuci["pocet_interakcii"]) + 1
+            priemer = round(((_bezpecne_cislo(existujuci["avg_hodiny"], 0.0) * (pocet - 1)) + hod) / pocet, 2)
+            conn.execute(
+                """
+                UPDATE ai_alias_map
+                SET partner_nazov = ?, typ_sluzby = ?, avg_hodiny = ?, krajina = ?,
+                    pocet_interakcii = ?, posledna_interakcia = ?
+                WHERE id = ?
+                """,
+                (organizacia, sluzba, priemer, krajina, pocet, teraz, existujuci["id"]),
+            )
+        elif existujuci:
+            conn.execute(
+                """
+                UPDATE ai_alias_map
+                SET partner_nazov = ?, typ_sluzby = ?, avg_hodiny = ?, krajina = ?,
+                    pocet_interakcii = 1, posledna_interakcia = ?
+                WHERE id = ?
+                """,
+                (organizacia, sluzba, hod, krajina, teraz, existujuci["id"]),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO ai_alias_map (
+                    klucove_slovo, partner_nazov, typ_sluzby, avg_hodiny, krajina,
+                    pocet_interakcii, posledna_interakcia
+                ) VALUES (?, ?, ?, ?, ?, 1, ?)
+                """,
+                (kluc, organizacia, sluzba, hod, krajina, teraz),
+            )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 if __name__ == "__main__":

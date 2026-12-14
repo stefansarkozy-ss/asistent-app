@@ -264,6 +264,18 @@ class EtienNeurosytemConductor:
         self.gcal_modul, self.gcal_modul_err = bezpecne_nacitaj_modul("moduly.gcal_sync_modul")
         self.partner_memory = self._nacitaj_partner_pamet()
 
+    @staticmethod
+    def _platne_id(val: Any) -> int | None:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+                return None
+            iv = int(float(str(val).strip()))
+            return iv if iv > 0 else None
+        except Exception:
+            return None
+
     def _nacitaj_partner_pamet(self) -> dict:
         if os.path.exists(PARTNER_MEMORY_FILE):
             try:
@@ -568,12 +580,16 @@ class EtienNeurosytemConductor:
 
     def self_heal_and_optimize(self) -> dict:
         """Synchronizuje schválené dopyty bez fakturačného podkladu a čistí prázdne stavy."""
-        fixes_report: dict[str, Any] = {"invoices_fixed": 0, "status": "OPTIMAL"}
+        fixes_report: dict[str, Any] = {"invoices_fixed": 0, "null_ids_repaired": 0, "status": "OPTIMAL"}
         try:
             init_all_tables()
+            repaired_cnt = self.repair_null_ids_db()
+            fixes_report["null_ids_repaired"] = repaired_cnt
+
             with db_spojenie() as conn:
                 cursor = conn.cursor()
                 cursor.execute("UPDATE dopyty SET stav = 'NOVÝ' WHERE stav IS NULL OR TRIM(stav) = ''")
+
                 missing = pd.read_sql(
                     """
                     SELECT d.* FROM dopyty d
@@ -585,23 +601,33 @@ class EtienNeurosytemConductor:
                 )
 
                 for _, r in missing.iterrows():
+                    d_id = self._platne_id(r.get("id"))
                     kraj = kod_krajiny(r.get("krajina") or r.get("mena") or r.get("miesto"))
                     hlav = zostav_hlavicku_idoklady(kraj)
                     mena = r.get("mena") if r.get("mena") else hlav["mena"]
                     entita = hlav["entita"]
-                    odberatel = r.get("miesto") if r.get("miesto") else "Klient"
+                    odberatel = str(r.get("miesto") or "").strip() or "Klient"
                     suma = _bezpecne_cislo(r.get("celkova_suma"), 0.0)
                     hodiny_v = _bezpecne_cislo(r.get("hodiny"), 6.0)
-                    sluzba_t = r.get("sluzby") if r.get("sluzby") else "Supervízia"
+                    sluzba_t = str(r.get("sluzby") or "").strip() or "Supervízia"
                     datum_akcie_v = (
                         str(r.get("datum_akcie"))[:10] if r.get("datum_akcie") else datetime.now().strftime("%Y-%m-%d")
                     )
                     km_v = _bezpecne_cislo(r.get("km"), 0.0)
                     poznamka_v = str(r.get("poznamka") or "").strip() or "Zosynchronizované Etien AI."
 
+                    if d_id is not None:
+                        existing_f = cursor.execute(
+                            "SELECT id FROM vnutorne_faktury WHERE dopyt_id = ? LIMIT 1",
+                            (d_id,),
+                        ).fetchone()
+                        if existing_f:
+                            continue
+
                     popis = f"• {sluzba_t} ({datum_akcie_v}): {hodiny_v:g} hod."
                     payload = json.dumps(
                         {
+                            "DopytId": d_id,
                             "OdberatelNazov": odberatel,
                             "OdberatelMiesto": odberatel,
                             "DatumAkcie": datum_akcie_v,
@@ -623,7 +649,7 @@ class EtienNeurosytemConductor:
                         VALUES (?, ?, ?, ?, ?, ?, ?, 'SCHVÁLENÉ (ETIEN-SYNC)', ?)
                         """,
                         (
-                            r.get("id"),
+                            d_id,
                             datetime.now().strftime("%Y-%m-%d %H:%M"),
                             entita,
                             odberatel,
@@ -732,11 +758,15 @@ class EtienNeurosytemConductor:
                     """,
                     conn,
                 )
-            for _, r in missing.iterrows():
+            for idx, r in missing.iterrows():
+                d_id = self._platne_id(r.get("id"))
+                oznacenie = f"#{d_id}" if d_id is not None else f"(bez ID #{int(idx) + 1})"
+                miesto_txt = str(r.get("miesto") or "").strip() or "Klient"
+                datum_txt = str(r.get("datum_akcie") or "").strip() or "neznámy dátum"
                 anomalies.append(
                     {
                         "typ": "CHÝBAJÚCA FAKTURÁCIA",
-                        "popis": f"Výjazd #{r.get('id')} ({r.get('miesto') or 'Klient'}) zo dňa {r.get('datum_akcie')} je schválený, ale chýba fakturačný podklad!",
+                        "popis": f"Výjazd {oznacenie} ({miesto_txt}) zo dňa {datum_txt} je schválený, ale chýba fakturačný podklad!",
                     }
                 )
         except Exception:
