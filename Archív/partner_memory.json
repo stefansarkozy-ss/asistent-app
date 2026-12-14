@@ -20,5 +20,37 @@
         "odmena": 337.54
       }
     ]
+  },
+  "Trnava": {
+    "pocet": 2,
+    "krajina": "SR",
+    "sluzba": "Individuálna supervízia (SI) + Skupinová supervízia (SS)",
+    "avg_hodiny": 6.0,
+    "avg_km": 90.0,
+    "avg_cas_cesta_h": 1.3,
+    "avg_ubytovanie_eur": 0.0,
+    "avg_odmena": 377.46,
+    "historia": [
+      {
+        "datum": "2026-12-14",
+        "krajina": "SR",
+        "sluzba": "Individuálna supervízia (SI) + Skupinová supervízia (SS)",
+        "hodiny": 6.0,
+        "km": 90.0,
+        "cesta_h": 1.3,
+        "ubytovanie_eur": 0.0,
+        "odmena": 377.46
+      },
+      {
+        "datum": "2026-12-14",
+        "krajina": "SR",
+        "sluzba": "Individuálna supervízia (SI) + Skupinová supervízia (SS)",
+        "hodiny": 6.0,
+        "km": 90.0,
+        "cesta_h": 1.3,
+        "ubytovanie_eur": 0.0,
+        "odmena": 377.46
+      }
+    ]
   }
 }

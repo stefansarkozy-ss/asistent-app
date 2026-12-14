@@ -11,5 +11,31 @@
         "Reálny hodinový výnos (38,31 €/h) je pod cieľovou hranicou 50,00 €/h – odporúčaná úprava/doplatok: +135,04 €."
       ]
     }
+  },
+  {
+    "cas": "2026-12-14 22:03:07",
+    "typ": "VYNIMKA_SCHVALENA",
+    "detail": {
+      "dopyt_id": 1,
+      "miesto": "Trnava",
+      "sluzba": "Individuálna supervízia (SI) + Skupinová supervízia (SS)",
+      "datum": "2026-12-23",
+      "dovody": [
+        "Reálny hodinový výnos (46,78 €/h) je pod cieľovou hranicou 50,00 €/h – odporúčaná úprava/doplatok: +23,51 €."
+      ]
+    }
+  },
+  {
+    "cas": "2026-12-14 22:05:22",
+    "typ": "VYNIMKA_SCHVALENA",
+    "detail": {
+      "dopyt_id": 1,
+      "miesto": "Trnava",
+      "sluzba": "Individuálna supervízia (SI) + Skupinová supervízia (SS)",
+      "datum": "2026-12-23",
+      "dovody": [
+        "Reálny hodinový výnos (46,78 €/h) je pod cieľovou hranicou 50,00 €/h – odporúčaná úprava/doplatok: +23,51 €."
+      ]
+    }
   }
 ]
