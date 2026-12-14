@@ -70,6 +70,27 @@ POVOLENE_POLIA_FAKTURY = {
     "json_payload",
 }
 
+STLPCE_KNIHA_JAZD = {
+    "dopyt_id": "INTEGER",
+    "datum_jazdy": "TEXT",
+    "cas_odchodu": "TEXT",
+    "cas_prichodu": "TEXT",
+    "vychodisko": "TEXT",
+    "ciel": "TEXT",
+    "krajina": "TEXT",
+    "ucel": "TEXT",
+    "km": "REAL DEFAULT 0.0",
+    "spatocna": "INTEGER DEFAULT 1",
+    "spotreba": "REAL DEFAULT 7.5",
+    "palivo": "TEXT DEFAULT 'benzin'",
+    "cena_paliva": "REAL DEFAULT 0.0",
+    "naklad_palivo": "REAL DEFAULT 0.0",
+    "nahrada_km": "REAL DEFAULT 0.0",
+    "mena": "TEXT DEFAULT 'EUR'",
+    "stav": "TEXT DEFAULT 'AUTOMATICKY'",
+    "poznamka": "TEXT",
+}
+
 
 def get_connection() -> sqlite3.Connection:
     """Vráti pripojenie do SQLite databázy s bezpečnostným timeoutom."""
@@ -158,6 +179,119 @@ def oprav_prazdne_id_dopytov(conn: sqlite3.Connection | None = None) -> int:
     return opravenych
 
 
+def synchronizuj_knihu_jazd(conn: sqlite3.Connection | None = None) -> int:
+    """Doplní do tabuľky kniha_jazd chýbajúce záznamy pre terénne dopyty s nenulovými km."""
+    vlastne_spojenie = conn is None
+    spoj = conn if conn is not None else get_connection()
+    doplnenych = 0
+    try:
+        cursor = spoj.cursor()
+        oprav_prazdne_id_dopytov(spoj)
+
+        stlpce_dopyty = _existujuce_stlpce(spoj, "dopyty")
+        km_expr = "COALESCE(km, 0)"
+        if "km_tam" in stlpce_dopyty:
+            km_expr = "CASE WHEN COALESCE(km, 0) > 0 THEN COALESCE(km, 0) ELSE COALESCE(km_tam, 0) END"
+
+        spatocna_expr = "COALESCE(spatocna, 1)" if "spatocna" in stlpce_dopyty else "1"
+        spotreba_expr = "COALESCE(spotreba, 7.5)" if "spotreba" in stlpce_dopyty else "7.5"
+        palivo_expr = "COALESCE(NULLIF(TRIM(palivo), ''), 'benzin')" if "palivo" in stlpce_dopyty else "'benzin'"
+        cena_cest_expr = "COALESCE(cena_cestovne, 0.0)" if "cena_cestovne" in stlpce_dopyty else "0.0"
+        odchod_expr = "COALESCE(odchod, cas, '07:30')" if "odchod" in stlpce_dopyty else "COALESCE(cas, '07:30')"
+
+        dopyty_bez_jazdy = cursor.execute(
+            f"""
+            SELECT
+                d.id,
+                d.datum_akcie,
+                d.datum_vytvorenia,
+                {odchod_expr} AS cas_odchodu,
+                d.miesto,
+                d.krajina,
+                d.sluzby,
+                d.mena,
+                d.poznamka,
+                {km_expr} AS efektivne_km,
+                {spatocna_expr} AS efektivna_spatocna,
+                {spotreba_expr} AS efektivna_spotreba,
+                {palivo_expr} AS efektivne_palivo,
+                {cena_cest_expr} AS efektivna_cena_cestovne
+            FROM dopyty d
+            WHERE UPPER(COALESCE(d.stav, '')) NOT LIKE '%ZAMIETN%'
+              AND ({km_expr}) > 0
+              AND NOT EXISTS (
+                  SELECT 1 FROM kniha_jazd k
+                  WHERE k.dopyt_id = d.id
+                     OR (
+                         COALESCE(k.datum_jazdy, '') = COALESCE(NULLIF(TRIM(d.datum_akcie), ''), SUBSTR(COALESCE(d.datum_vytvorenia, ''), 1, 10))
+                         AND LOWER(TRIM(COALESCE(k.ciel, ''))) = LOWER(TRIM(COALESCE(d.miesto, '')))
+                         AND ABS(COALESCE(k.km, 0) - ({km_expr})) < 0.01
+                     )
+              )
+            ORDER BY d.id ASC
+            """
+        ).fetchall()
+
+        for r in dopyty_bez_jazdy:
+            d_id = int(r["id"]) if r["id"] is not None else None
+            datum_raw = str(r["datum_akcie"] or "").strip()
+            if not datum_raw:
+                datum_raw = str(r["datum_vytvorenia"] or "")[:10].strip()
+            if not datum_raw:
+                datum_raw = datetime.now().strftime("%Y-%m-%d")
+
+            mena = normalizuj_menu(r["mena"], r["krajina"])
+            km_val = _bezpecne_cislo(r["efektivne_km"], 0.0)
+            spatocna_val = int(_bezpecne_cislo(r["efektivna_spatocna"], 1))
+            spotreba_val = _bezpecne_cislo(r["efektivna_spotreba"], 7.5)
+            palivo_val = str(r["efektivne_palivo"] or "benzin").strip().lower()
+            nahrada_val = _bezpecne_cislo(r["efektivna_cena_cestovne"], 0.0)
+
+            celkove_km = km_val * (2 if spatocna_val == 2 else 1)
+            cena_phm = (41.80 if palivo_val == "benzin" else 44.50) if mena == "CZK" else (1.65 if palivo_val == "benzin" else 1.58)
+            naklad_palivo = round((celkove_km / 100.0) * spotreba_val * cena_phm, 2)
+
+            cursor.execute(
+                """
+                INSERT INTO kniha_jazd (
+                    dopyt_id, datum_jazdy, cas_odchodu, cas_prichodu, vychodisko, ciel,
+                    krajina, ucel, km, spatocna, spotreba, palivo, cena_paliva,
+                    naklad_palivo, nahrada_km, mena, stav, poznamka
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'AUTOMATICKY', ?)
+                """,
+                (
+                    d_id,
+                    datum_raw[:10],
+                    str(r["cas_odchodu"] or "07:30"),
+                    "",
+                    "Bratislava a okolie",
+                    str(r["miesto"] or "Klient").strip(),
+                    str(r["krajina"] or ("ČR" if mena == "CZK" else "SR")).strip(),
+                    str(r["sluzby"] or "Terénny výjazd").strip(),
+                    km_val,
+                    spatocna_val,
+                    spotreba_val,
+                    palivo_val,
+                    cena_phm,
+                    naklad_palivo,
+                    nahrada_val,
+                    mena,
+                    str(r["poznamka"] or "Automaticky doplnené pre terénny dopyt."),
+                ),
+            )
+            doplnenych += 1
+
+        if vlastne_spojenie:
+            spoj.commit()
+    except sqlite3.Error:
+        return doplnenych
+    finally:
+        if vlastne_spojenie:
+            spoj.close()
+    return doplnenych
+
+
 def init_db() -> None:
     """Inicializuje všetky potrebné tabuľky a automaticky doplní chýbajúce stĺpce."""
     conn = get_connection()
@@ -212,6 +346,31 @@ def init_db() -> None:
         )
         cursor.execute(
             """
+            CREATE TABLE IF NOT EXISTS kniha_jazd (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                dopyt_id INTEGER,
+                datum_jazdy TEXT,
+                cas_odchodu TEXT,
+                cas_prichodu TEXT,
+                vychodisko TEXT,
+                ciel TEXT,
+                krajina TEXT,
+                ucel TEXT,
+                km REAL DEFAULT 0.0,
+                spatocna INTEGER DEFAULT 1,
+                spotreba REAL DEFAULT 7.5,
+                palivo TEXT DEFAULT 'benzin',
+                cena_paliva REAL DEFAULT 0.0,
+                naklad_palivo REAL DEFAULT 0.0,
+                nahrada_km REAL DEFAULT 0.0,
+                mena TEXT DEFAULT 'EUR',
+                stav TEXT DEFAULT 'AUTOMATICKY',
+                poznamka TEXT
+            )
+            """
+        )
+        cursor.execute(
+            """
             CREATE TABLE IF NOT EXISTS partneri (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ico TEXT,
@@ -259,6 +418,7 @@ def init_db() -> None:
             """
         )
         _dopln_stlpce(conn, "dopyty", NOVE_STLPCE_DOPYTOV)
+        _dopln_stlpce(conn, "kniha_jazd", STLPCE_KNIHA_JAZD)
         _dopln_stlpce(conn, "sondar_history", {"dopyt_id": "INTEGER"})
         _dopln_stlpce(
             conn,
@@ -266,6 +426,7 @@ def init_db() -> None:
             {"pocet_interakcii": "INTEGER DEFAULT 1", "posledna_interakcia": "TEXT"},
         )
         oprav_prazdne_id_dopytov(conn)
+        synchronizuj_knihu_jazd(conn)
         conn.commit()
     finally:
         conn.close()
@@ -490,6 +651,7 @@ def vloz_dopyt(*args, **kwargs) -> int:
             ).fetchone()
             if riadok and riadok["id"] is not None:
                 dopyt_id = int(riadok["id"])
+        synchronizuj_knihu_jazd(conn)
         conn.commit()
         return dopyt_id
     finally:
@@ -521,6 +683,7 @@ def aktualizuj_dopyt(dopyt_id: int, polia: dict) -> None:
             f"UPDATE dopyty SET {priradenie} WHERE id = ?",
             (*ciste.values(), zaznam_id),
         )
+        synchronizuj_knihu_jazd(conn)
         conn.commit()
     finally:
         conn.close()
