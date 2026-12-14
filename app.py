@@ -44,6 +44,8 @@ LAST_AUTO_PARTNER_INFO_KEY = "etien_last_auto_partner_info"
 CUSTOM_SERVICES_KEY = "etien_custom_services_list"
 MISSING_TARGET_ATTEMPT_KEY = "etien_missing_target_attempt"
 
+PRAZDNE_SLUZBY = {"", "—", "-", "Žiadna", "Nie"}
+
 ZAKLADNE_SLUZBY: list[str] = [
     "Individuálna supervízia (SI)",
     "Skupinová supervízia (SS)",
@@ -308,11 +310,10 @@ def _rozparsuj_datum_z_textu(text: str):
 
 
 def _zloz_kombinovanu_sluzbu_z_troch(s1: str, s2: str, s3: str) -> str:
-    prazdne = {"", "—", "-", "Žiadna", "Nie"}
     polozky: list[str] = []
     for val in (s1, s2, s3):
         txt = str(val or "").strip()
-        if txt and txt not in prazdne and txt not in polozky:
+        if txt and txt not in PRAZDNE_SLUZBY and txt not in polozky:
             polozky.append(txt)
     if not polozky:
         return "Individuálna supervízia (SI)"
@@ -335,17 +336,40 @@ def _zakladna_sluzba_pre_cennik(sluzba_text: str) -> str:
     return "Supervízia"
 
 
+def _vypocitaj_cennikovu_odmenu_za_polozku(sluzba_nazov: str, hodiny: float, krajina_kod: str) -> float:
+    hod_c = max(0.0, _cislo(hodiny, 0.0))
+    if hod_c <= 0.0:
+        return 0.0
+    sadzba = sadzba_za_hodinu(_zakladna_sluzba_pre_cennik(sluzba_nazov), krajina_kod)
+    return round(hod_c * sadzba, 2)
+
+
 def _vypocitaj_cennikovu_odmenu(sluzba_text: str, hodiny: float, krajina_kod: str) -> float:
     hod_c = max(0.0, _cislo(hodiny, 0.0))
     if hod_c <= 0.0:
         return 0.0
     if "+" in str(sluzba_text or ""):
         casti = [c.strip() for c in str(sluzba_text).split("+") if c.strip()]
-        sadzby = [sadzba_za_hodinu(_zakladna_sluzba_pre_cennik(c), krajina_kod) for c in casti]
-        sadzba = max(sadzby) if sadzby else sadzba_za_hodinu(_zakladna_sluzba_pre_cennik(sluzba_text), krajina_kod)
-    else:
-        sadzba = sadzba_za_hodinu(_zakladna_sluzba_pre_cennik(sluzba_text), krajina_kod)
-    return round(hod_c * sadzba, 2)
+        if casti:
+            hod_na_cast = hod_c / len(casti)
+            return round(
+                sum(_vypocitaj_cennikovu_odmenu_za_polozku(c, hod_na_cast, krajina_kod) for c in casti),
+                2,
+            )
+    return _vypocitaj_cennikovu_odmenu_za_polozku(sluzba_text, hod_c, krajina_kod)
+
+
+def _vypocitaj_odmenu_z_rozpisu_sluzieb(
+    polozky_s_hodinami: list[tuple[str, float]],
+    krajina_kod: str,
+) -> float:
+    total = 0.0
+    for nazov_sl, hod_sl in polozky_s_hodinami:
+        txt = str(nazov_sl or "").strip()
+        if not txt or txt in PRAZDNE_SLUZBY:
+            continue
+        total += _vypocitaj_cennikovu_odmenu_za_polozku(txt, max(0.0, _cislo(hod_sl, 0.0)), krajina_kod)
+    return round(total, 2)
 
 
 def _aktualna_krajina_kod() -> str:
@@ -364,6 +388,7 @@ def _vypocitaj_kompletny_balík_sum(
     ubytovanie: float,
     krajina_kod: str,
     odmena_override: float | None = None,
+    polozky_s_hodinami: list[tuple[str, float]] | None = None,
 ) -> dict[str, Any]:
     kraj = kod_krajiny(krajina_kod or "SR")
     mena = LEGISLATIVA.get(kraj, LEGISLATIVA["SR"])["mena"]
@@ -374,6 +399,8 @@ def _vypocitaj_kompletny_balík_sum(
 
     if odmena_override is not None and _cislo(odmena_override, -1.0) >= 0.0:
         suma_sluzba = round(_cislo(odmena_override, 0.0), 2)
+    elif polozky_s_hodinami:
+        suma_sluzba = _vypocitaj_odmenu_z_rozpisu_sluzieb(polozky_s_hodinami, kraj)
     else:
         suma_sluzba = _vypocitaj_cennikovu_odmenu(sluzba_kombi, hod_c, kraj)
 
@@ -533,6 +560,20 @@ def _zostav_prediktivny_navrh(
     }
 
 
+def _nastav_hodiny_pre_sluzby(sluzby_zoz: list[str], celkove_hodiny: float) -> None:
+    hod_spolu = max(0.0, min(24.0, round(_cislo(celkove_hodiny, 6.0), 1)))
+    aktivne = [s for s in sluzby_zoz[:3] if s and s not in PRAZDNE_SLUZBY]
+    pocet_akt = max(1, len(aktivne))
+    podiel = round(hod_spolu / pocet_akt, 1)
+    h1 = podiel if len(aktivne) >= 1 else hod_spolu
+    h2 = podiel if len(aktivne) >= 2 else 0.0
+    h3 = round(max(0.0, hod_spolu - h1 - h2), 1) if len(aktivne) >= 3 else 0.0
+    st.session_state["form_hodiny_s1"] = h1
+    st.session_state["form_hodiny_s2"] = h2
+    st.session_state["form_hodiny_s3"] = h3
+    st.session_state["form_hodiny"] = round(h1 + h2 + h3, 1)
+
+
 def _aplikuj_navrh_do_policok_karty(
     navrh: dict[str, Any],
     sluzby_moznosti: list[str],
@@ -563,8 +604,15 @@ def _aplikuj_navrh_do_policok_karty(
     st.session_state["form_sluzba"] = _zloz_kombinovanu_sluzbu_z_troch(s1_val, s2_val, s3_val)
     if aktualizuj_miesto and navrh.get("partner"):
         st.session_state["form_miesto"] = str(navrh["partner"]).strip()
-    st.session_state["form_odmena"] = max(0.0, _cislo(navrh.get("odmena"), 330.0))
-    st.session_state["form_hodiny"] = max(0.0, min(24.0, _cislo(navrh.get("hodiny"), 6.0)))
+
+    hod_v = max(0.0, min(24.0, _cislo(navrh.get("hodiny"), 6.0)))
+    _nastav_hodiny_pre_sluzby([s1_val, s2_val, s3_val], hod_v)
+    polozky_h = [
+        (s1_val, _cislo(st.session_state.get("form_hodiny_s1"), 0.0)),
+        (s2_val, _cislo(st.session_state.get("form_hodiny_s2"), 0.0)),
+        (s3_val, _cislo(st.session_state.get("form_hodiny_s3"), 0.0)),
+    ]
+    st.session_state["form_odmena"] = _vypocitaj_odmenu_z_rozpisu_sluzieb(polozky_h, kraj_v)
     st.session_state["form_cesta"] = max(0.0, min(24.0, _cislo(navrh.get("cas_cesta_h"), 1.5)))
     st.session_state["form_km"] = max(0.0, _cislo(navrh.get("km"), 0.0))
     st.session_state["form_ubyt"] = max(0.0, _cislo(navrh.get("ubytovanie_eur"), 0.0))
@@ -651,7 +699,6 @@ def _aplikuj_predvyplnenie_etien_command(sluzby_moznosti: list[str]) -> None:
     cesta_val = max(0.0, min(24.0, _cislo(prefill.get("cas_cesta_h"), 1.5)))
     km_val = max(0.0, _cislo(prefill.get("km"), 0.0))
     ubyt_val = max(0.0, _cislo(prefill.get("ubytovanie_eur"), 0.0))
-    odmena_val = max(0.0, _cislo(prefill.get("odmena"), _vypocitaj_cennikovu_odmenu(sluzba_val, hod_val, kraj_val)))
     vynimka_val = bool(prefill.get("vynimka_potvrdena", False))
 
     st.session_state["cmd_dotaz_in"] = partner_val
@@ -662,8 +709,14 @@ def _aplikuj_predvyplnenie_etien_command(sluzby_moznosti: list[str]) -> None:
     st.session_state["form_s3"] = s3_val
     st.session_state["form_sluzba"] = sluzba_val
     st.session_state["form_miesto"] = partner_val
+    _nastav_hodiny_pre_sluzby([s1_val, s2_val, s3_val], hod_val)
+    polozky_h = [
+        (s1_val, _cislo(st.session_state.get("form_hodiny_s1"), 0.0)),
+        (s2_val, _cislo(st.session_state.get("form_hodiny_s2"), 0.0)),
+        (s3_val, _cislo(st.session_state.get("form_hodiny_s3"), 0.0)),
+    ]
+    odmena_val = max(0.0, _cislo(prefill.get("odmena"), _vypocitaj_odmenu_z_rozpisu_sluzieb(polozky_h, kraj_val)))
     st.session_state["form_odmena"] = odmena_val
-    st.session_state["form_hodiny"] = hod_val
     st.session_state["form_cesta"] = cesta_val
     st.session_state["form_km"] = km_val
     st.session_state["form_ubyt"] = ubyt_val
@@ -731,40 +784,55 @@ def _on_cmd_partner_change() -> None:
         )
 
 
-def _on_trojica_sluzieb_change() -> None:
-    kombi = _zloz_kombinovanu_sluzbu_z_troch(
-        str(st.session_state.get("form_s1") or "Individuálna supervízia (SI)"),
-        str(st.session_state.get("form_s2") or "—"),
-        str(st.session_state.get("form_s3") or "—"),
-    )
+def _prepocitaj_z_ciastkovych_hodin() -> None:
+    s1_txt = str(st.session_state.get("form_s1") or "Individuálna supervízia (SI)")
+    s2_txt = str(st.session_state.get("form_s2") or "—")
+    s3_txt = str(st.session_state.get("form_s3") or "—")
+    h1 = max(0.0, _cislo(st.session_state.get("form_hodiny_s1"), 0.0))
+    h2 = max(0.0, _cislo(st.session_state.get("form_hodiny_s2"), 0.0)) if s2_txt not in PRAZDNE_SLUZBY else 0.0
+    h3 = max(0.0, _cislo(st.session_state.get("form_hodiny_s3"), 0.0)) if s3_txt not in PRAZDNE_SLUZBY else 0.0
+
+    spolu_h = round(h1 + h2 + h3, 1)
+    st.session_state["form_hodiny"] = spolu_h
+    kombi = _zloz_kombinovanu_sluzbu_z_troch(s1_txt, s2_txt, s3_txt)
     st.session_state["form_sluzba"] = kombi
-    hod_v = max(0.0, _cislo(st.session_state.get("form_hodiny"), 6.0))
     kraj_v = _aktualna_krajina_kod()
-    if hod_v > 0.0:
-        st.session_state["form_odmena"] = _vypocitaj_cennikovu_odmenu(kombi, hod_v, kraj_v)
+    st.session_state["form_odmena"] = _vypocitaj_odmenu_z_rozpisu_sluzieb(
+        [(s1_txt, h1), (s2_txt, h2), (s3_txt, h3)],
+        kraj_v,
+    )
+
+
+def _on_trojica_sluzieb_change() -> None:
+    s1_txt = str(st.session_state.get("form_s1") or "Individuálna supervízia (SI)")
+    s2_txt = str(st.session_state.get("form_s2") or "—")
+    s3_txt = str(st.session_state.get("form_s3") or "—")
+    if s2_txt in PRAZDNE_SLUZBY:
+        st.session_state["form_hodiny_s2"] = 0.0
+    elif _cislo(st.session_state.get("form_hodiny_s2"), 0.0) <= 0.0:
+        st.session_state["form_hodiny_s2"] = 2.0
+    if s3_txt in PRAZDNE_SLUZBY:
+        st.session_state["form_hodiny_s3"] = 0.0
+    elif _cislo(st.session_state.get("form_hodiny_s3"), 0.0) <= 0.0:
+        st.session_state["form_hodiny_s3"] = 2.0
+    _prepocitaj_z_ciastkovych_hodin()
+
+
+def _on_ciastkove_hodiny_change() -> None:
+    _prepocitaj_z_ciastkovych_hodin()
 
 
 def _on_form_hodiny_change() -> None:
-    sluzba_v = _zloz_kombinovanu_sluzbu_z_troch(
-        str(st.session_state.get("form_s1") or "Individuálna supervízia (SI)"),
-        str(st.session_state.get("form_s2") or "—"),
-        str(st.session_state.get("form_s3") or "—"),
-    )
+    s1_txt = str(st.session_state.get("form_s1") or "Individuálna supervízia (SI)")
+    s2_txt = str(st.session_state.get("form_s2") or "—")
+    s3_txt = str(st.session_state.get("form_s3") or "—")
     hod_v = max(0.0, _cislo(st.session_state.get("form_hodiny"), 0.0))
-    kraj_v = _aktualna_krajina_kod()
-    st.session_state["form_odmena"] = _vypocitaj_cennikovu_odmenu(sluzba_v, hod_v, kraj_v)
+    _nastav_hodiny_pre_sluzby([s1_txt, s2_txt, s3_txt], hod_v)
+    _prepocitaj_z_ciastkovych_hodin()
 
 
 def _on_form_krajina_change() -> None:
-    sluzba_v = _zloz_kombinovanu_sluzbu_z_troch(
-        str(st.session_state.get("form_s1") or "Individuálna supervízia (SI)"),
-        str(st.session_state.get("form_s2") or "—"),
-        str(st.session_state.get("form_s3") or "—"),
-    )
-    hod_v = max(0.0, _cislo(st.session_state.get("form_hodiny"), 6.0))
-    kraj_v = str(st.session_state.get("form_krajina_sel") or "SR")
-    if hod_v > 0.0:
-        st.session_state["form_odmena"] = _vypocitaj_cennikovu_odmenu(sluzba_v, hod_v, kraj_v)
+    _prepocitaj_z_ciastkovych_hodin()
 
 
 def _on_form_miesto_change() -> None:
@@ -804,8 +872,11 @@ st.session_state.setdefault("form_s2", "—")
 st.session_state.setdefault("form_s3", "—")
 st.session_state.setdefault("form_sluzba", sluzby_moznosti[0])
 st.session_state.setdefault("form_miesto", "")
-st.session_state.setdefault("form_odmena", 330.0)
+st.session_state.setdefault("form_hodiny_s1", 6.0)
+st.session_state.setdefault("form_hodiny_s2", 0.0)
+st.session_state.setdefault("form_hodiny_s3", 0.0)
 st.session_state.setdefault("form_hodiny", 6.0)
+st.session_state.setdefault("form_odmena", 330.0)
 st.session_state.setdefault("form_cesta", 1.5)
 st.session_state.setdefault("form_km", 0.0)
 st.session_state.setdefault("form_ubyt", 0.0)
@@ -1184,10 +1255,59 @@ if "Veliteľský mostík" in menu:
         )
         sluzba_kombi = _zloz_kombinovanu_sluzbu_z_troch(form_s1, form_s2, form_s3)
 
-        # 4. riadok: Odpracované hodiny | Čas na ceste tam+späť (h) | Kilometer (km) | Ubytovanie
+        # 4. riadok: Hodiny ku každej zvolenej službe (Služba 1 vždy, Služba 2 a 3 len ak sú zvolené)
+        ma_s2 = str(form_s2 or "").strip() not in PRAZDNE_SLUZBY
+        ma_s3 = str(form_s3 or "").strip() not in PRAZDNE_SLUZBY
+        pocet_hod_policok = 1 + (1 if ma_s2 else 0) + (1 if ma_s3 else 0)
+        h_cols = st.columns(max(1, pocet_hod_policok))
+
+        hod_s1 = h_cols[0].number_input(
+            f"Hodiny – {form_s1}",
+            min_value=0.0,
+            max_value=24.0,
+            step=0.5,
+            key="form_hodiny_s1",
+            on_change=_on_ciastkove_hodiny_change,
+        )
+        col_idx = 1
+        if ma_s2:
+            hod_s2 = h_cols[col_idx].number_input(
+                f"Hodiny – {form_s2}",
+                min_value=0.0,
+                max_value=24.0,
+                step=0.5,
+                key="form_hodiny_s2",
+                on_change=_on_ciastkove_hodiny_change,
+            )
+            col_idx += 1
+        else:
+            hod_s2 = 0.0
+
+        if ma_s3:
+            hod_s3 = h_cols[col_idx].number_input(
+                f"Hodiny – {form_s3}",
+                min_value=0.0,
+                max_value=24.0,
+                step=0.5,
+                key="form_hodiny_s3",
+                on_change=_on_ciastkove_hodiny_change,
+            )
+        else:
+            hod_s3 = 0.0
+
+        polozky_s_hodinami: list[tuple[str, float]] = [(form_s1, max(0.0, _cislo(hod_s1, 0.0)))]
+        if ma_s2:
+            polozky_s_hodinami.append((form_s2, max(0.0, _cislo(hod_s2, 0.0))))
+        if ma_s3:
+            polozky_s_hodinami.append((form_s3, max(0.0, _cislo(hod_s3, 0.0))))
+
+        spolu_hodiny_sluzieb = round(sum(h for _, h in polozky_s_hodinami), 1)
+        st.session_state["form_hodiny"] = spolu_hodiny_sluzieb
+
+        # 5. riadok: Odpracované hodiny (spolu) | Čas na ceste tam+späť (h) | Kilometer (km) | Ubytovanie
         n1, n2, n3, n4 = st.columns(4)
         form_hodiny = n1.number_input(
-            "Odpracované hodiny",
+            "Odpracované hodiny (spolu)",
             min_value=0.0,
             max_value=24.0,
             step=0.5,
@@ -1215,9 +1335,8 @@ if "Veliteľský mostík" in menu:
         )
 
         # Predposledný súhrnný riadok: Služba + Cesta + Km + Ubytovanie -> Spolu
-        odmena_aktualna = _cislo(st.session_state.get("form_odmena"), 0.0)
-        if odmena_aktualna <= 0.0 and _cislo(form_hodiny, 0.0) > 0.0:
-            odmena_aktualna = _vypocitaj_cennikovu_odmenu(sluzba_kombi, form_hodiny, kraj_kod)
+        vypocitana_odmena = _vypocitaj_odmenu_z_rozpisu_sluzieb(polozky_s_hodinami, kraj_kod)
+        st.session_state["form_odmena"] = vypocitana_odmena
 
         balík = _vypocitaj_kompletny_balík_sum(
             sluzba_kombi=sluzba_kombi,
@@ -1226,15 +1345,17 @@ if "Veliteľský mostík" in menu:
             kilometre=form_km,
             ubytovanie=form_ubyt,
             krajina_kod=kraj_kod,
-            odmena_override=odmena_aktualna,
+            odmena_override=vypocitana_odmena,
+            polozky_s_hodinami=polozky_s_hodinami,
         )
         celkova_suma_balika = balík["celkova_suma"]
+        rozpis_sluzieb_txt = " + ".join(f"{naz} ({hd:g}h)" for naz, hd in polozky_s_hodinami)
 
         st.markdown(
             f"""
             <div class="etien-summary-bar">
                 <div class="etien-summary-grid">
-                    <span><strong>Služba ({sluzba_kombi}):</strong> {peniaze(balík["suma_sluzba"], mena_kod)}</span>
+                    <span><strong>Služba ({rozpis_sluzieb_txt}):</strong> {peniaze(balík["suma_sluzba"], mena_kod)}</span>
                     <span><strong>Cesta:</strong> {peniaze(balík["suma_cesta"], mena_kod)}</span>
                     <span><strong>Km:</strong> {peniaze(balík["suma_km"], mena_kod)}</span>
                     <span><strong>Ubytovanie:</strong> {peniaze(balík["suma_ubytovanie"], mena_kod)}</span>
@@ -1378,7 +1499,7 @@ if "Veliteľský mostík" in menu:
                         "mena": mena_kod,
                         "celkova_suma": float(odmena_v_mene),
                         "km": float(form_km),
-                        "poznamka": f"Cesta: {form_cesta:.1f}h | Buffer: {buffer_min}min | Ubytovanie: {ubyt_v_mene:.2f} {sym_kod}",
+                        "poznamka": f"Rozpis: {rozpis_sluzieb_txt} | Cesta: {form_cesta:.1f}h | Buffer: {buffer_min}min | Ubytovanie: {ubyt_v_mene:.2f} {sym_kod}",
                     }
                 )
                 neuro.learn_partner_pattern(
