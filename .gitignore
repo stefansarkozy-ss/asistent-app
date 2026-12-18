@@ -1,2 +1,6 @@
 .env
 __pycache__/
+Archív/
+*.db
+*.zip
+moduly/__pycache__/
