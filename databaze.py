@@ -81,8 +81,8 @@ STLPCE_KNIHA_JAZD = {
     "ucel": "TEXT",
     "km": "REAL DEFAULT 0.0",
     "spatocna": "INTEGER DEFAULT 1",
-    "spotreba": "REAL DEFAULT 7.5",
-    "palivo": "TEXT DEFAULT 'benzin'",
+    "spotreba": "REAL DEFAULT 8.3",
+    "palivo": "TEXT DEFAULT 'nafta'",
     "cena_paliva": "REAL DEFAULT 0.0",
     "naklad_palivo": "REAL DEFAULT 0.0",
     "nahrada_km": "REAL DEFAULT 0.0",
@@ -194,8 +194,8 @@ def synchronizuj_knihu_jazd(conn: sqlite3.Connection | None = None) -> int:
             km_expr = "CASE WHEN COALESCE(km, 0) > 0 THEN COALESCE(km, 0) ELSE COALESCE(km_tam, 0) END"
 
         spatocna_expr = "COALESCE(spatocna, 1)" if "spatocna" in stlpce_dopyty else "1"
-        spotreba_expr = "COALESCE(spotreba, 7.5)" if "spotreba" in stlpce_dopyty else "7.5"
-        palivo_expr = "COALESCE(NULLIF(TRIM(palivo), ''), 'benzin')" if "palivo" in stlpce_dopyty else "'benzin'"
+        spotreba_expr = "COALESCE(spotreba, 8.3)" if "spotreba" in stlpce_dopyty else "8.3"
+        palivo_expr = "COALESCE(NULLIF(TRIM(palivo), ''), 'nafta')" if "palivo" in stlpce_dopyty else "'nafta'"
         cena_cest_expr = "COALESCE(cena_cestovne, 0.0)" if "cena_cestovne" in stlpce_dopyty else "0.0"
         odchod_expr = "COALESCE(odchod, cas, '07:30')" if "odchod" in stlpce_dopyty else "COALESCE(cas, '07:30')"
 
@@ -225,7 +225,7 @@ def synchronizuj_knihu_jazd(conn: sqlite3.Connection | None = None) -> int:
                      OR (
                          COALESCE(k.datum_jazdy, '') = COALESCE(NULLIF(TRIM(d.datum_akcie), ''), SUBSTR(COALESCE(d.datum_vytvorenia, ''), 1, 10))
                          AND LOWER(TRIM(COALESCE(k.ciel, ''))) = LOWER(TRIM(COALESCE(d.miesto, '')))
-                         AND ABS(COALESCE(k.km, 0) - ({km_expr})) < 0.01
+                         AND ABS(COALESCE(NULLIF(k.km_spolu, 0), k.km, 0) - ({km_expr})) < 0.01
                      )
               )
             ORDER BY d.id ASC
@@ -243,12 +243,18 @@ def synchronizuj_knihu_jazd(conn: sqlite3.Connection | None = None) -> int:
             mena = normalizuj_menu(r["mena"], r["krajina"])
             km_val = _bezpecne_cislo(r["efektivne_km"], 0.0)
             spatocna_val = int(_bezpecne_cislo(r["efektivna_spatocna"], 1))
-            spotreba_val = _bezpecne_cislo(r["efektivna_spotreba"], 7.5)
-            palivo_val = str(r["efektivne_palivo"] or "benzin").strip().lower()
+            spotreba_val = _bezpecne_cislo(r["efektivna_spotreba"], 8.3)
+            palivo_val = str(r["efektivne_palivo"] or "nafta").strip().lower()
             nahrada_val = _bezpecne_cislo(r["efektivna_cena_cestovne"], 0.0)
 
+            if km_val <= 0:
+                continue
             celkove_km = km_val * (2 if spatocna_val == 2 else 1)
-            cena_phm = (41.80 if palivo_val == "benzin" else 44.50) if mena == "CZK" else (1.65 if palivo_val == "benzin" else 1.58)
+            je_nafta = "naft" in palivo_val or "dies" in palivo_val
+            if mena == "CZK":
+                cena_phm = 41.80 if not je_nafta else 45.00
+            else:
+                cena_phm = 1.65 if not je_nafta else 1.80
             naklad_palivo = round((celkove_km / 100.0) * spotreba_val * cena_phm, 2)
 
             cursor.execute(

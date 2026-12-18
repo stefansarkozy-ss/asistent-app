@@ -138,21 +138,41 @@ def dopln_validaciu(validacia: dict[str, Any] | None, obj: dict[str, Any] | None
     return vysledok
 
 
-def _km_pre_miesto(obj: dict[str, Any]) -> float:
+def _km_pre_miesto(obj: dict[str, Any]) -> tuple[float, str]:
     try:
-        km = float(obj.get("vzdialenost_km") or obj.get("km") or 0)
+        km = float(obj.get("km_tam") or obj.get("vzdialenost_km") or obj.get("km") or 0)
     except (TypeError, ValueError):
         km = 0.0
     if km > 0:
-        return km
+        return km, "ZADANE"
     trasa = najdi_trasu(str(obj.get("miesto") or obj.get("partner") or ""))
-    return float(trasa[1]) if trasa else 0.0
+    if trasa:
+        return float(trasa[1]), "ODHAD_Z_MIESTA"
+    return 0.0, "CHYBA_TRASY"
 
 
 def odhad_cestovneho(obj: dict[str, Any] | None) -> dict[str, Any]:
     data = obj if isinstance(obj, dict) else {}
     krajina = kod_krajiny(data.get("krajina") or data.get("miesto") or "SR")
-    km = _km_pre_miesto(data)
+    km, km_zdroj = _km_pre_miesto(data)
+    info = LEGISLATIVA.get(krajina, LEGISLATIVA["SR"])
+    if km <= 0:
+        return {
+            "krajina": krajina,
+            "mena": info["mena"],
+            "km_tam": 0.0,
+            "uctovane_km": 0.0,
+            "cestovne": None,
+            "phm": None,
+            "stravne": None,
+            "priame_naklady": None,
+            "hodiny_cesty": None,
+            "km_chyba": True,
+            "km_zdroj": km_zdroj,
+            "upozornenie": "Chýba trasa alebo kilometre. Čas cesty a náklady sa nepočítajú z časového okna.",
+            "len_navrh": True,
+            "zapis_do_db": False,
+        }
     naklady = vypocitaj_naklady(
         krajina,
         str(data.get("sluzba") or "Supervízia"),
@@ -160,7 +180,6 @@ def odhad_cestovneho(obj: dict[str, Any] | None) -> dict[str, Any]:
         km,
         spatocna=True,
     )
-    info = LEGISLATIVA.get(krajina, LEGISLATIVA["SR"])
     return {
         "krajina": krajina,
         "mena": info["mena"],
@@ -170,6 +189,9 @@ def odhad_cestovneho(obj: dict[str, Any] | None) -> dict[str, Any]:
         "phm": naklady.get("naklad_phm"),
         "stravne": naklady.get("stravne"),
         "priame_naklady": naklady.get("priame_naklady"),
+        "hodiny_cesty": naklady.get("hodiny_cesty"),
+        "km_chyba": False,
+        "km_zdroj": km_zdroj,
         "len_navrh": True,
         "zapis_do_db": False,
     }

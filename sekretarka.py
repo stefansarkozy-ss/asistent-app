@@ -246,6 +246,69 @@ def _parsuj_json_objekt(text: str) -> dict[str, Any]:
     return data
 
 
+RYCHLE_SABLONY: dict[str, dict[str, Any]] = {
+    "SR Trnava SI": {
+        "partner": "Trnava",
+        "miesto": "Trnava",
+        "sluzba": "Individuálna supervízia (SI)",
+        "cas": "09:00",
+        "hodiny": 6,
+        "vzdialenost_km": 90,
+        "tam_a_spat": True,
+        "krajina": "SK",
+    },
+    "SR Piešťany SS": {
+        "partner": "Piešťany",
+        "miesto": "Piešťany",
+        "sluzba": "Skupinová supervízia (SS)",
+        "cas": "09:00",
+        "hodiny": 6,
+        "vzdialenost_km": 160,
+        "tam_a_spat": True,
+        "krajina": "SK",
+    },
+    "CZ Brno SI": {
+        "partner": "Brno",
+        "miesto": "Brno",
+        "sluzba": "Individuálna supervízia (SI)",
+        "cas": "09:00",
+        "hodiny": 6,
+        "vzdialenost_km": 130,
+        "tam_a_spat": True,
+        "krajina": "CZ",
+    },
+    "CZ Praha SS": {
+        "partner": "Praha",
+        "miesto": "Praha",
+        "sluzba": "Skupinová supervízia (SS)",
+        "cas": "09:00",
+        "hodiny": 6,
+        "vzdialenost_km": 330,
+        "tam_a_spat": True,
+        "krajina": "CZ",
+    },
+}
+
+
+def simuluj_zo_sablony(nazov: str, datum: str = "2026-12-22") -> dict[str, Any]:
+    """Rýchla šablóna bez API kľúča. Výstup ostáva v režime simulácie / DRY-RUN."""
+    data = dict(RYCHLE_SABLONY.get(str(nazov or "").strip()) or RYCHLE_SABLONY["SR Trnava SI"])
+    data["datum"] = str(datum or "2026-12-22")
+    data["poznamka"] = f"SABLONA: {nazov}"
+    text = (
+        f"SABLONA {nazov}: {data['sluzba']} v {data['miesto']}, "
+        f"{data['hodiny']} hodín, {data['datum']}."
+    )
+    vysledok = _normalizuj_vystup(text, data)
+    vysledok["objednavka"]["tam_a_spat"] = True
+    vysledok["tam_a_spat"] = True
+    vysledok["simulacia"] = True
+    vysledok["sablona"] = True
+    vysledok["rezim"] = "[SIMULÁCIA]"
+    vysledok["sprava"] = "Rýchla šablóna. API kľúč sa nepoužil. Ostáva DRY-RUN."
+    return vysledok
+
+
 def simuluj_objednavku(krajina: str = "SK", scenar: str = "ok") -> dict[str, Any]:
     """Vráti označenú simuláciu objednávky bez API kľúča a bez volania služby."""
     kod = str(krajina or "SK").strip().upper().replace("Č", "C")

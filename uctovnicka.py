@@ -109,12 +109,12 @@ def vypocitaj_vyuctovanie(obj: dict[str, Any] | None) -> dict[str, Any]:
 
     sluzba = str(_prve_neprazdne(obj, "sluzba", "sluzby", "typ_sluzby") or "Supervízia").strip()
     hodiny = max(0.0, _cislo(_prve_neprazdne(obj, "hodiny"), 0.0))
-    km = max(
-        0.0,
-        _cislo(_prve_neprazdne(obj, "vzdialenost_km", "km", "km_tam"), 0.0),
-    )
-    if obj.get("tam_a_spat") is True:
-        km = round(km * 2.0, 1)
+    km_vstup = _prve_neprazdne(obj, "vzdialenost_km", "km", "km_tam")
+    km_tam = max(0.0, _cislo(km_vstup, 0.0))
+    km_chyba = km_vstup is None or km_tam <= 0.0
+    km = km_tam
+    if obj.get("tam_a_spat") is True and not km_chyba:
+        km = round(km_tam * 2.0, 1)
 
     sadzba = _cislo(_prve_neprazdne(obj, "hodinova_sadzba", "sadzba"), 0.0)
     if sadzba <= 0.0:
@@ -127,9 +127,16 @@ def vypocitaj_vyuctovanie(obj: dict[str, Any] | None) -> dict[str, Any]:
         cena_sluzby = round(max(0.0, _cislo(cena_sluzby_vstup, 0.0)), 2)
 
     sadzba_km = _cislo(info.get("nahrada_za_km"), 0.0)
-    cestovne_naklady = round(km * sadzba_km, 2)
-
-    hodiny_cesty = round(minuty_jazdy(km) / 60.0, 2)
+    if km_chyba:
+        cestovne_naklady = 0.0
+        hodiny_cesty = 0.0
+        upozornenia_km = _zabezpec_validaciu(obj)
+        sprava_km = "Chýbajú kilometre alebo trasa. Cestovné a čas cesty sa nepočítajú z časového okna."
+        if sprava_km not in upozornenia_km:
+            upozornenia_km.append(sprava_km)
+    else:
+        cestovne_naklady = round(km * sadzba_km, 2)
+        hodiny_cesty = round(minuty_jazdy(km) / 60.0, 2)
     hodiny_pre_diety = max(0.0, _cislo(_prve_neprazdne(obj, "hodiny_mimo", "hodiny_diety"), 0.0))
     if hodiny_pre_diety <= 0.0:
         hodiny_pre_diety = round(hodiny + hodiny_cesty, 2)
@@ -155,10 +162,13 @@ def vypocitaj_vyuctovanie(obj: dict[str, Any] | None) -> dict[str, Any]:
         "sluzba": sluzba,
         "hodiny": hodiny,
         "hodinova_sadzba": round(sadzba, 2),
-        "vzdialenost_km": km,
+        "vzdialenost_km": km_tam,
+        "uctovane_km": km,
         "sadzba_km": sadzba_km,
         "cena_sluzby": cena_sluzby,
         "cestovne_naklady": cestovne_naklady,
+        "hodiny_cesty": None if km_chyba else hodiny_cesty,
+        "km_chyba": km_chyba,
         "diety": diety,
         "celkom": celkom,
         "hodinovy_vynos": hodinovy_vynos,
@@ -169,7 +179,8 @@ def vypocitaj_vyuctovanie(obj: dict[str, Any] | None) -> dict[str, Any]:
 
     obj["krajina"] = vyuctovanie["krajina"]
     obj["mena"] = mena
-    obj["vzdialenost_km"] = km
+    obj["vzdialenost_km"] = km_tam
+    obj["uctovane_km"] = km
     obj["vyuctovanie"] = vyuctovanie
     return obj
 

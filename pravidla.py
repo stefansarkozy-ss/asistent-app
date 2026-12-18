@@ -95,7 +95,7 @@ LEGISLATIVA: dict[str, dict[str, Any]] = {
         "symbol": "€",
         "nahrada_za_km": 0.313,
         "phm_benzin": 1.65,
-        "phm_nafta": 1.58,
+        "phm_nafta": 1.80,
         "stravne": ((5, 12, 7.80), (12, 18, 11.60), (18, 10_000, 17.40)),
         "entita": "PhDr. Štefan Šarközy (SR)",
         "idoklady_okruh": "SR_EUR",
@@ -107,7 +107,7 @@ LEGISLATIVA: dict[str, dict[str, Any]] = {
         "symbol": "Kč",
         "nahrada_za_km": 5.90,
         "phm_benzin": 41.80,
-        "phm_nafta": 44.50,
+        "phm_nafta": 45.00,
         "stravne": ((5, 12, 155.0), (12, 18, 236.0), (18, 10_000, 370.0)),
         "entita": "Etien Institut s.r.o. (ČR)",
         "idoklady_okruh": "CR_CZK",
@@ -117,8 +117,9 @@ LEGISLATIVA: dict[str, dict[str, Any]] = {
 }
 
 KURZ_EUR_CZK: float = 25.0
-PREDVOLENA_SPOTREBA: float = 7.5
-PREDVOLENE_PALIVO: str = "benzin"
+PREDVOLENA_SPOTREBA: float = 8.3
+PREDVOLENE_PALIVO: str = "nafta"
+PREDVOLENA_CENA_NAFTY_EUR: float = 1.80
 MAX_DENNY_LIMIT_HODIN: float = 10.0
 MIN_HODINOVY_VYNOS_EUR: float = 50.0
 SADZBA_CAS_CESTY_EUR: float = 25.0

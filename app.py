@@ -34,7 +34,7 @@ from pravidla import (
     sadzba_za_hodinu,
     vypocitaj_naklady,
 )
-from sekretarka import extrahuj_objednavku, simuluj_objednavku
+from sekretarka import RYCHLE_SABLONY, extrahuj_objednavku, simuluj_objednavku, simuluj_zo_sablony
 from validator import skontroluj_objednavku
 from uctovnicka import vypocitaj_vyuctovanie
 from dispecer import naplanuj_a_zapis
@@ -82,18 +82,22 @@ ZAKLADNE_SLUZBY: list[str] = [
 # Orientačné referenčné ceny palív podľa oficiálnych štatistík (ŠÚ SR / ČSÚ) – plne upraviteľné
 REFERENCNE_CENY_PALIV: dict[str, dict[str, float]] = {
     "SR": {
+        "Nafta (ŠÚ SR ref.)": 1.80,
         "Benzín 95 (ŠÚ SR ref.)": 1.58,
-        "Nafta (ŠÚ SR ref.)": 1.54,
         "LPG (ŠÚ SR ref.)": 0.72,
     },
     "ČR": {
+        "Motorová nafta (ČSÚ ref.)": 45.00,
         "Natural 95 (ČSÚ ref.)": 38.50,
-        "Motorová nafta (ČSÚ ref.)": 37.80,
         "LPG (ČSÚ ref.)": 17.50,
     },
 }
 
-DEFAULT_SPOTREBA_L_100KM = 6.5
+DEFAULT_SPOTREBA_L_100KM = 8.3
+DEFAULT_PALIVO_TYP = {
+    "SR": "Nafta (ŠÚ SR ref.)",
+    "ČR": "Motorová nafta (ČSÚ ref.)",
+}
 
 st.set_page_config(
     page_title="Etien AI Dirigent | Autonómny Sprievodca Praxe",
@@ -324,6 +328,14 @@ def vloz_zaznam_knihy_jazd(zaznam: dict[str, Any]) -> int | None:
     try:
         with get_connection() as conn:
             cur = conn.cursor()
+            dopyt_id = zaznam.get("dopyt_id")
+            if dopyt_id not in (None, "", 0, "0"):
+                existujuci = cur.execute(
+                    "SELECT id FROM kniha_jazd WHERE dopyt_id = ? ORDER BY id DESC LIMIT 1",
+                    (dopyt_id,),
+                ).fetchone()
+                if existujuci:
+                    return int(existujuci[0])
             cur.execute(
                 """
                 INSERT INTO kniha_jazd (
@@ -884,6 +896,14 @@ def _on_cesta_hodiny_change() -> None:
     _prepocitaj_casy_sluzby_a_cesty(_aktualny_sucet_hodin_z_riadkov())
 
 
+def _predvolene_palivo(kraj_kod: str) -> tuple[str, float]:
+    paliva = REFERENCNE_CENY_PALIV.get(kraj_kod, REFERENCNE_CENY_PALIV["SR"])
+    nazov = DEFAULT_PALIVO_TYP.get(kraj_kod, DEFAULT_PALIVO_TYP["SR"])
+    if nazov not in paliva:
+        nazov = next(iter(paliva.keys()))
+    return nazov, float(paliva[nazov])
+
+
 def _on_krajina_alebo_palivo_change() -> None:
     kraj_kod = _aktualna_krajina_kod()
     rows = st.session_state.get(SERVICE_ROWS_KEY)
@@ -894,10 +914,9 @@ def _on_krajina_alebo_palivo_change() -> None:
                 sl_val = str(st.session_state.get(f"row_sluzba_{rid}") or r.get("sluzba") or "Individuálna supervízia (SI)")
                 st.session_state[f"row_sadzba_{rid}"] = _predvolena_sadzba_pre_sluzbu(sl_val, kraj_kod)
 
-    paliva = REFERENCNE_CENY_PALIV.get(kraj_kod, REFERENCNE_CENY_PALIV["SR"])
-    prvy_kluc = next(iter(paliva.keys()))
-    st.session_state["form_palivo_typ"] = prvy_kluc
-    st.session_state["form_cena_paliva"] = float(paliva[prvy_kluc])
+    nazov, cena = _predvolene_palivo(kraj_kod)
+    st.session_state["form_palivo_typ"] = nazov
+    st.session_state["form_cena_paliva"] = cena
 
 
 def _on_typ_paliva_change() -> None:
@@ -911,8 +930,7 @@ def _on_typ_paliva_change() -> None:
 def _vycisti_kartu_dopytu() -> None:
     ponuka = _ziskaj_sluzby_moznosti()
     kraj_default = "SR"
-    paliva = REFERENCNE_CENY_PALIV[kraj_default]
-    prvy_p = next(iter(paliva.keys()))
+    prvy_p, predvolena_cena = _predvolene_palivo(kraj_default)
     st.session_state["cmd_dotaz_in"] = ""
     st.session_state["form_datum_akcie"] = datetime.now().date()
     st.session_state["form_krajina_sel"] = kraj_default
@@ -925,7 +943,7 @@ def _vycisti_kartu_dopytu() -> None:
     st.session_state["form_cesta"] = 0.0
     st.session_state["form_spotreba_100km"] = DEFAULT_SPOTREBA_L_100KM
     st.session_state["form_palivo_typ"] = prvy_p
-    st.session_state["form_cena_paliva"] = float(paliva[prvy_p])
+    st.session_state["form_cena_paliva"] = predvolena_cena
     st.session_state["form_ubyt"] = 0.0
     st.session_state["chk_potvrd_vynimku"] = False
     st.session_state[MISSING_TARGET_ATTEMPT_KEY] = False
@@ -1106,6 +1124,8 @@ def _spusti_retazec_objednavky(
     schvalene_clovekom: bool = False,
     simulacia_krajina: str | None = None,
     simulacia_scenar: str = "ok",
+    sablona_nazov: str | None = None,
+    sablona_datum: str | None = None,
     pamet: EvolvePamet | None = None,
 ) -> dict[str, Any]:
     """Spustí sekretárka → validátor → účtovníčka → dispečer iba raz pri odoslaní formulára."""
@@ -1116,11 +1136,17 @@ def _spusti_retazec_objednavky(
         _krok_retazca("Vyúčtovanie", "caka", "Čaká na validáciu."),
         _krok_retazca("Dispečing", "caka", "Čaká na vyúčtovanie."),
     ]
-    simulacia = bool(simulacia_krajina)
-    vstup_pre_hash = f"SIMULACIA:{simulacia_krajina}:{simulacia_scenar}" if simulacia else text
+    simulacia = bool(simulacia_krajina) or bool(sablona_nazov)
+    if sablona_nazov:
+        vstup_pre_hash = f"SABLONA:{sablona_nazov}:{sablona_datum or ''}"
+    elif simulacia:
+        vstup_pre_hash = f"SIMULACIA:{simulacia_krajina}:{simulacia_scenar}"
+    else:
+        vstup_pre_hash = text
     vstup_hash = hash_vstupu(vstup_pre_hash)
     ulozisko = pamet if isinstance(pamet, EvolvePamet) else None
-    duplicita = bool(ulozisko and ulozisko.je_duplicita(vstup_hash))
+    # Simulácia a šablóna sa môžu spustiť znova; duplicitu hlásime len pri živom texte.
+    duplicita = bool((not simulacia) and ulozisko and ulozisko.je_duplicita(vstup_hash))
     if duplicita and ulozisko and isinstance(ulozisko.posledny_packet, dict):
         posledny = dict(ulozisko.posledny_packet)
         posledny["duplicita"] = True
@@ -1139,9 +1165,12 @@ def _spusti_retazec_objednavky(
             "simulacia": False,
         }
 
-    sekretarka_vysledok = (
-        simuluj_objednavku(simulacia_krajina or "SK", simulacia_scenar) if simulacia else extrahuj_objednavku(text)
-    )
+    if sablona_nazov:
+        sekretarka_vysledok = simuluj_zo_sablony(sablona_nazov, sablona_datum or "2026-12-22")
+    elif simulacia:
+        sekretarka_vysledok = simuluj_objednavku(simulacia_krajina or "SK", simulacia_scenar)
+    else:
+        sekretarka_vysledok = extrahuj_objednavku(text)
     if not isinstance(sekretarka_vysledok, dict) or sekretarka_vysledok.get("ok") is not True:
         sek = sekretarka_vysledok if isinstance(sekretarka_vysledok, dict) else {}
         kroky[0] = _krok_retazca(
@@ -1167,6 +1196,8 @@ def _spusti_retazec_objednavky(
         "Simulácia bez API kľúča." if simulacia else "Text objednávky je prečítaný.",
     )
     obj = dict(sekretarka_vysledok.get("objednavka") or sekretarka_vysledok)
+    if sekretarka_vysledok.get("tam_a_spat") is True or obj.get("tam_a_spat") is True:
+        obj["tam_a_spat"] = True
     obj["schvalene_clovekom"] = False
     validacia = skontroluj_objednavku(obj)
     zona = str(validacia.get("zona") or "ORANŽOVÁ")
@@ -1285,7 +1316,6 @@ def _vykresli_navrhy_rieseni(packet: dict[str, Any] | None) -> None:
 
 
 def _vykresli_evolve_kartu(pamet: EvolvePamet) -> None:
-    st.subheader("Návrhy na vylepšenie")
     korekcia_typ = st.selectbox(
         "Typ korekcie",
         options=["MENA_KRAJINA", "CHYBAJUCI_UDAJ", "TERMIN", "INE"],
@@ -1556,12 +1586,12 @@ st.session_state.setdefault("form_sluzba_od", time(9, 0))
 st.session_state.setdefault("form_sluzba_do", time(15, 0))
 st.session_state.setdefault("form_cesta_od", time(8, 0))
 st.session_state.setdefault("form_cesta_do", time(16, 0))
-st.session_state.setdefault("form_cesta", 1.5)
+st.session_state.setdefault("form_cesta", 0.0)
 st.session_state.setdefault("form_km", 0.0)
 st.session_state.setdefault("form_km_tam_a_spat", False)
 st.session_state.setdefault("form_spotreba_100km", DEFAULT_SPOTREBA_L_100KM)
-st.session_state.setdefault("form_palivo_typ", "Benzín 95 (ŠÚ SR ref.)")
-st.session_state.setdefault("form_cena_paliva", 1.58)
+st.session_state.setdefault("form_palivo_typ", DEFAULT_PALIVO_TYP["SR"])
+st.session_state.setdefault("form_cena_paliva", 1.80)
 st.session_state.setdefault("form_ubyt", 0.0)
 st.session_state.setdefault("chk_potvrd_vynimku", False)
 st.session_state.setdefault(MISSING_TARGET_ATTEMPT_KEY, False)
@@ -1671,6 +1701,42 @@ with st.sidebar.expander("ℹ️ Pravidlá, režim, cenník & skratky", expanded
         "V = Vzdelávanie, K = Konzultácia, Iné"
     )
 
+with st.sidebar.expander("Nastavenia výpočtu", expanded=False):
+    st.caption("Predvolené palivo je nafta, 8,3 l/100 km, 1,80 €/l. Polia ostávajú mimo hlavnej stránky.")
+    kraj_sidebar = str(st.session_state.get("form_krajina_sel") or "SR")
+    paliva_sidebar = REFERENCNE_CENY_PALIV.get(kraj_sidebar, REFERENCNE_CENY_PALIV["SR"])
+    if str(st.session_state.get("form_palivo_typ") or "") not in paliva_sidebar:
+        nazov_p, cena_p = _predvolene_palivo(kraj_sidebar)
+        st.session_state["form_palivo_typ"] = nazov_p
+        st.session_state["form_cena_paliva"] = cena_p
+    st.number_input(
+        "Spotreba (l/100 km)",
+        min_value=0.0,
+        max_value=50.0,
+        step=0.1,
+        key="form_spotreba_100km",
+    )
+    st.selectbox(
+        "Palivo",
+        list(paliva_sidebar.keys()),
+        key="form_palivo_typ",
+        on_change=_on_typ_paliva_change,
+    )
+    st.number_input(
+        "Cena paliva za liter",
+        min_value=0.0,
+        step=0.02,
+        key="form_cena_paliva",
+    )
+    st.selectbox(
+        "Scenár simulácie",
+        options=["ok", "piatok", "vikend", "hold", "mena"],
+        key="etien_retazec_vzor_scenar",
+    )
+
+with st.sidebar.expander("Návrhy na vylepšenie", expanded=False):
+    _vykresli_evolve_kartu(_evolve_pamet())
+
 zvuk_vynimky = st.sidebar.checkbox("🔊 Zvuk pri výnimkách / kríze", value=True)
 
 if not MODULY_OK:
@@ -1712,26 +1778,33 @@ if "Veliteľský mostík" in menu:
             horizontal=True,
             key="etien_retazec_vzor_krajina",
         )
-        vzor_scenar = st.selectbox(
-            "Scenár simulácie",
-            options=["ok", "piatok", "vikend", "hold", "mena"],
-            key="etien_retazec_vzor_scenar",
-        )
         c_run, c_vzor = st.columns(2)
         retazec_odoslane = c_run.form_submit_button("Spustiť reťazec")
         vzor_odoslany = c_vzor.form_submit_button("Vzorový dopyt (SR/CZ)")
-        st.caption("Tlačidlo Vzorový dopyt (SR/CZ) je [SIMULÁCIA]. Živý text ide ako [LIVE_DRY_RUN].")
-    if retazec_odoslane or vzor_odoslany:
+        st.caption("Textový dopyt ide ako [LIVE_DRY_RUN]. Vzor aj šablóna ostávajú [SIMULÁCIA] / DRY-RUN.")
+    st.caption("Rýchle šablóny: menej polí ako textový dopyt, bez API kľúča, stále len návrh.")
+    s1, s2, s3, s4 = st.columns(4)
+    sablona_klik = None
+    if s1.button("SR Trnava SI", key="btn_sablona_trnava", use_container_width=True):
+        sablona_klik = "SR Trnava SI"
+    if s2.button("SR Piešťany SS", key="btn_sablona_piestany", use_container_width=True):
+        sablona_klik = "SR Piešťany SS"
+    if s3.button("CZ Brno SI", key="btn_sablona_brno", use_container_width=True):
+        sablona_klik = "CZ Brno SI"
+    if s4.button("CZ Praha SS", key="btn_sablona_praha", use_container_width=True):
+        sablona_klik = "CZ Praha SS"
+    if retazec_odoslane or vzor_odoslany or sablona_klik:
         st.session_state[RETAZEC_NAVRH_KEY] = False
         st.session_state[RETAZEC_VYSLEDOK_KEY] = _spusti_retazec_objednavky(
             retazec_text,
             schvalene_clovekom=False,
             simulacia_krajina=("CZ" if vzor_krajina == "CZ" else "SK") if vzor_odoslany else None,
-            simulacia_scenar=vzor_scenar if vzor_odoslany else "ok",
+            simulacia_scenar=str(st.session_state.get("etien_retazec_vzor_scenar") or "ok") if vzor_odoslany else "ok",
+            sablona_nazov=sablona_klik,
+            sablona_datum="2026-12-22",
             pamet=_evolve_pamet(),
         )
     _vykresli_retazec_vysledok(st.session_state.get(RETAZEC_VYSLEDOK_KEY))
-    _vykresli_evolve_kartu(_evolve_pamet())
 
     if je_problem_na_pozadi:
         with st.container(border=True):
@@ -2046,12 +2119,12 @@ if "Veliteľský mostík" in menu:
 
         paliva_kraj = REFERENCNE_CENY_PALIV.get(kraj_kod, REFERENCNE_CENY_PALIV["SR"])
         if str(st.session_state.get("form_palivo_typ") or "") not in paliva_kraj:
-            prvy_p = next(iter(paliva_kraj.keys()))
+            prvy_p, predvolena_cena = _predvolene_palivo(kraj_kod)
             st.session_state["form_palivo_typ"] = prvy_p
-            st.session_state["form_cena_paliva"] = float(paliva_kraj[prvy_p])
+            st.session_state["form_cena_paliva"] = predvolena_cena
 
         st.markdown('<div class="etien-section-box">', unsafe_allow_html=True)
-        k1, k2, k3, k4, k5, k6 = st.columns([1.0, 0.95, 0.95, 1.35, 0.95, 1.0])
+        k1, k2, k6 = st.columns([1.2, 1.0, 1.0])
         form_km = k1.number_input(
             "Kilometre (km)",
             min_value=0.0,
@@ -2065,34 +2138,21 @@ if "Veliteľský mostík" in menu:
             key="form_km_tam_a_spat",
             on_change=_on_km_alebo_rezim_change,
         )
-        form_spotreba = k3.number_input(
-            "Spotreba (l/100 km)",
-            min_value=0.0,
-            max_value=50.0,
-            step=0.1,
-            key="form_spotreba_100km",
-        )
-        palivo_typ_sel = k4.selectbox(
-            "Palivo (ŠÚ SR / ČSÚ ref.)",
-            list(paliva_kraj.keys()),
-            key="form_palivo_typ",
-            on_change=_on_typ_paliva_change,
-        )
-        form_cena_paliva = k5.number_input(
-            f"Cena ({sym_kod}/l)",
-            min_value=0.0,
-            step=0.02,
-            key="form_cena_paliva",
-        )
         form_ubyt = k6.number_input(
             f"Ubytovanie ({sym_kod})",
             min_value=0.0,
             step=5.0,
             key="form_ubyt",
         )
+        form_spotreba = max(0.0, _cislo(st.session_state.get("form_spotreba_100km"), DEFAULT_SPOTREBA_L_100KM))
+        palivo_typ_sel = str(st.session_state.get("form_palivo_typ") or DEFAULT_PALIVO_TYP.get(kraj_kod, DEFAULT_PALIVO_TYP["SR"]))
+        form_cena_paliva = max(0.0, _cislo(st.session_state.get("form_cena_paliva"), 1.80))
+        if form_km <= 0.0:
+            st.warning("Chýbajú kilometre alebo trasa. Čas cesty a náklady sa nepočítajú z časového okna.")
         st.markdown("</div>", unsafe_allow_html=True)
 
         km_spolu_efektivne = _aktualne_km_spolu()
+        form_cesta_pre_vypocet = 0.0 if km_spolu_efektivne <= 0.0 else form_cesta
         spolu_hodiny = round(sum(hd for _, hd, _ in polozky_s_hodinami_a_sadzbou), 1)
         sluzba_kombi = " + ".join(naz for naz, _, _ in polozky_s_hodinami_a_sadzbou if naz) or sluzby_moznosti[0]
         rozpis_sluzieb_txt = " + ".join(
@@ -2101,7 +2161,7 @@ if "Veliteľský mostík" in menu:
 
         balík = _vypocitaj_kompletny_balík_sum(
             polozky_s_hodinami_a_sadzbou=polozky_s_hodinami_a_sadzbou,
-            cas_cesta_h=form_cesta,
+            cas_cesta_h=form_cesta_pre_vypocet,
             kilometre_spolu=km_spolu_efektivne,
             spotreba_l_100km=form_spotreba,
             cena_paliva=form_cena_paliva,
@@ -2141,7 +2201,7 @@ if "Veliteľský mostík" in menu:
             sluzba_typ=_zakladna_sluzba_pre_cennik(sluzba_kombi),
             suma_eur=celkova_suma_balika,
             hodiny_sluzba=spolu_hodiny,
-            hodiny_cesta=form_cesta,
+            hodiny_cesta=form_cesta_pre_vypocet,
             km=km_spolu_efektivne,
             ubytovanie_eur=form_ubyt,
             krajina=kraj_kod,
@@ -2231,7 +2291,7 @@ if "Veliteľský mostík" in menu:
             predstartove_chyby = _spusti_tichy_predstartovy_audit(
                 ciel=form_miesto,
                 hodiny=spolu_hodiny,
-                cas_cesta_h=form_cesta,
+                cas_cesta_h=form_cesta_pre_vypocet,
                 kilometre_spolu=km_spolu_efektivne,
                 ubytovanie=form_ubyt,
                 celkova_suma=celkova_suma_balika,
@@ -2283,7 +2343,7 @@ if "Veliteľský mostík" in menu:
                 )
 
                 kj_id = None
-                if km_spolu_efektivne > 0.0 or form_cesta > 0.0:
+                if km_spolu_efektivne > 0.0:
                     kj_id = vloz_zaznam_knihy_jazd(
                         {
                             "dopyt_id": novy_id,
@@ -2340,7 +2400,7 @@ if "Veliteľský mostík" in menu:
                     sluzba=sluzba_na_zapis,
                     hodiny=float(spolu_hodiny),
                     km=float(km_spolu_efektivne),
-                    cas_cesta_h=float(form_cesta),
+                    cas_cesta_h=float(form_cesta_pre_vypocet),
                     ubytovanie_eur=na_eur(float(ubyt_v_mene), mena_kod),
                     odmena=na_eur(float(odmena_v_mene), mena_kod),
                 )
