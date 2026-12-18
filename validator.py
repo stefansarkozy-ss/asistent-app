@@ -1393,6 +1393,185 @@ class EtienAsistentValidator:
         return True, "Údaje sú v poriadku."
 
 
+def _prve_neprazdne(data: dict[str, Any], *kluce: str) -> Any:
+    for kluc in kluce:
+        if kluc not in data:
+            continue
+        hodnota = data.get(kluc)
+        if hodnota is None:
+            continue
+        if isinstance(hodnota, str) and not hodnota.strip():
+            continue
+        return hodnota
+    return None
+
+
+def _ako_bool_true(hodnota: Any) -> bool:
+    """Schválenie platí iba pri striktnom True (Streamlit checkbox / explicitný príznak)."""
+    return hodnota is True
+
+
+def normalizuj_objednavku(obj: dict[str, Any] | None) -> dict[str, Any]:
+    """Zjednotí vstupné kľúče na zdieľaný slovník objednávka."""
+    data = obj if isinstance(obj, dict) else {}
+    partner = str(
+        _prve_neprazdne(data, "partner", "organizacia", "org", "odberatel", "miesto") or ""
+    ).strip()
+    miesto = str(_prve_neprazdne(data, "miesto", "partner", "organizacia", "org") or partner).strip()
+    sluzba = str(
+        _prve_neprazdne(data, "sluzba", "sluzby", "typ_sluzby", "service_type") or ""
+    ).strip()
+    datum_raw = _prve_neprazdne(data, "datum", "datum_akcie", "datum_zisteny")
+    datum_obj = ako_datum(datum_raw)
+    krajina_zdroj = _prve_neprazdne(data, "krajina", "entita", "miesto", "partner") or partner or miesto
+    krajina = kod_krajiny(krajina_zdroj)
+    mena_raw = str(_prve_neprazdne(data, "mena") or "").strip().upper()
+    if mena_raw in {"CZK", "KČ", "KC"}:
+        mena = "CZK"
+    elif mena_raw in {"EUR", "€"}:
+        mena = "EUR"
+    else:
+        mena = "CZK" if krajina == "ČR" else "EUR"
+    hodiny = _num(_prve_neprazdne(data, "hodiny"), 0.0)
+    km = _num(_prve_neprazdne(data, "km", "km_tam"), 0.0)
+    surovy_text = str(
+        _prve_neprazdne(data, "surovy_text", "text", "predmet", "popis", "poznamka") or ""
+    ).strip()
+    cas = _prve_neprazdne(data, "cas", "cas_zaciatku", "zaciatok", "sluzba_od")
+    schvalene = _ako_bool_true(data.get("schvalene_clovekom"))
+    return {
+        "partner": partner,
+        "miesto": miesto,
+        "sluzba": sluzba,
+        "datum": datum_obj.isoformat() if datum_obj is not None else "",
+        "datum_raw": datum_raw,
+        "hodiny": hodiny,
+        "km": km,
+        "krajina": krajina,
+        "mena": mena,
+        "cas": str(cas).strip() if cas is not None else "",
+        "surovy_text": surovy_text,
+        "schvalene_clovekom": schvalene,
+        "poznamka": str(data.get("poznamka") or "").strip(),
+    }
+
+
+def skontroluj_objednavku(obj: dict[str, Any] | None) -> dict[str, Any]:
+    """
+    Deterministická kontrola objednávky bez LLM a bez zápisu do databázy.
+
+    Kontroluje chýbajúce polia, pravidlo piatok Home Office / víkend
+    a vyžaduje ručné schválenie (schvalene_clovekom is True), keď je výnimka.
+    Streamlit má zobraziť checkbox, keď vyzaduje_rucne_schvalenie je True.
+    """
+    objednavka = normalizuj_objednavku(obj)
+    chybajuce: list[str] = []
+    varovania: list[str] = []
+
+    if not objednavka["partner"]:
+        chybajuce.append("partner")
+    if not objednavka["sluzba"]:
+        chybajuce.append("sluzba")
+    if not objednavka["datum"]:
+        chybajuce.append("datum")
+    if objednavka["hodiny"] <= 0.0:
+        chybajuce.append("hodiny")
+
+    datum_obj = ako_datum(objednavka["datum"]) if objednavka["datum"] else None
+    je_piatok_home_office = False
+    je_pondelok_home_office = False
+    je_vikend = False
+    vyzaduje_vynimku = False
+    pravidla_dna: dict[str, Any] = {
+        "vyzaduje_vynimku": False,
+        "varovania": [],
+        "den_tyzdna": None,
+        "den_nazov": "",
+    }
+
+    if datum_obj is not None:
+        den_tyzdna = datum_obj.weekday()
+        dni = ("pondelok", "utorok", "streda", "štvrtok", "piatok", "sobota", "nedeľa")
+        je_piatok_home_office = den_tyzdna == 4
+        je_pondelok_home_office = den_tyzdna == 0
+        je_vikend = den_tyzdna in {5, 6}
+        pravidla_dna["den_tyzdna"] = den_tyzdna
+        pravidla_dna["den_nazov"] = dni[den_tyzdna]
+        harm = vyhodnot_harmonogram(
+            datum_obj,
+            objednavka["hodiny"],
+            objednavka["sluzba"],
+            km_tam=objednavka["km"],
+            krajina=objednavka["krajina"],
+        )
+        for v in harm.get("varovania") or []:
+            v_str = str(v).strip()
+            if v_str and v_str not in varovania:
+                varovania.append(v_str)
+        vyzaduje_vynimku = bool(harm.get("vyzaduje_vynimku"))
+        pravidla_dna["vyzaduje_vynimku"] = vyzaduje_vynimku
+        pravidla_dna["varovania"] = list(harm.get("varovania") or [])
+
+        if je_piatok_home_office:
+            msg_piatok = "Piatok je vyhradený na Home Office. Výjazd alebo odchýlka vyžaduje ručné schválenie v Streamlit."
+            if msg_piatok not in varovania:
+                varovania.append(msg_piatok)
+            vyzaduje_vynimku = True
+        if je_vikend:
+            text_sluzby = f"{objednavka['sluzba']} {objednavka['surovy_text']}".lower()
+            povolene_vikend = any(
+                k in text_sluzby for k in ("supervíz", "superviz", "vzdeláv", "vzdelav", "kurz", "kríz", "kriz")
+            )
+            if not povolene_vikend:
+                msg_vikend = "Víkend je otvorený len pre vzdelávanie, supervíziu alebo krízu. Iná služba vyžaduje ručné schválenie."
+                if msg_vikend not in varovania:
+                    varovania.append(msg_vikend)
+                vyzaduje_vynimku = True
+
+    schvalene = bool(objednavka["schvalene_clovekom"])
+    vyzaduje_rucne_schvalenie = bool(vyzaduje_vynimku and not schvalene)
+    kompletna = len(chybajuce) == 0
+    ok = bool(kompletna and not vyzaduje_rucne_schvalenie)
+
+    if not kompletna:
+        zona = ZONA_ORANZOVA
+    elif vyzaduje_rucne_schvalenie:
+        zona = ZONA_CERVENA
+    elif vyzaduje_vynimku and schvalene:
+        zona = ZONA_ZLTA
+    else:
+        zona = ZONA_ZELENA
+
+    return {
+        "ok": ok,
+        "kompletna": kompletna,
+        "chybajuce": chybajuce,
+        "chybajuce_udaje": list(chybajuce),
+        "varovania": varovania,
+        "warnings": list(varovania),
+        "vyzaduje_vynimku": vyzaduje_vynimku,
+        "vyzaduje_rucne_schvalenie": vyzaduje_rucne_schvalenie,
+        "schvalene_clovekom": schvalene,
+        "ui_rucne_schvalenie": {
+            "zobrazit_checkbox": vyzaduje_rucne_schvalenie,
+            "kluc": "schvalene_clovekom",
+            "popis": "Potvrdzujem objednávku ručne (posledné slovo mám ja).",
+        },
+        "je_piatok_home_office": je_piatok_home_office,
+        "je_pondelok_home_office": je_pondelok_home_office,
+        "je_vikend": je_vikend,
+        "pravidla_dna": pravidla_dna,
+        "zona": zona,
+        "odznak": ZONA_ODZNAK.get(zona, ""),
+        "objednavka": objednavka,
+    }
+
+
+def skontroluj_zaznam(zaznam: dict[str, Any] | None) -> dict[str, Any]:
+    """Spätná kompatibilita pre moduly, ktoré importujú skontroluj_zaznam."""
+    return skontroluj_objednavku(zaznam)
+
+
 __all__ = [
     "EtienAsistentValidator",
     "PRAHY_VALIDATORA",
@@ -1404,4 +1583,7 @@ __all__ = [
     "ZONA_ODZNAK",
     "ZONA_POPIS",
     "ZONA_PORADIE",
+    "normalizuj_objednavku",
+    "skontroluj_objednavku",
+    "skontroluj_zaznam",
 ]
