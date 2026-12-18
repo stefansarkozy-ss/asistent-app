@@ -28,7 +28,7 @@ def _nacitaj_lokalne_env(cesta: str | None = None) -> None:
     if not os.path.isfile(cesta):
         return
     try:
-        with open(cesta, encoding="utf-8") as subor:
+        with open(cesta, encoding="utf-8-sig") as subor:
             riadky = subor.readlines()
     except OSError:
         return
@@ -191,7 +191,7 @@ def _volaj_gemini(api_key: str, surovy_text: str) -> dict[str, Any]:
 
     url = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
-        "gemini-2.0-flash:generateContent"
+        "gemini-3.5-flash-lite:generateContent"
     )
     odpoved = requests.post(
         url,
