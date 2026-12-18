@@ -117,25 +117,25 @@ def naplanuj_a_zapis(obj: dict[str, Any] | None, dry_run: bool = True) -> dict[s
     }
 
     if not plan["datum"] or not plan["partner"]:
-        vysledok["dovod"] = "Chýba dátum alebo partner; plán nie je kompletný."
+        vysledok["dovod"] = "Chýba dátum alebo partner, preto sa termín ešte nedá naplánovať."
         obj["dispecing"] = vysledok
         return obj
 
     if dry_run_aktivny:
         vysledok["ok"] = True
-        vysledok["dovod"] = "dry_run=True: udalosť je iba naplánovaná, do Google Kalendára sa nezapisuje."
+        vysledok["dovod"] = "Termín je iba navrhnutý. Do kalendára sa nič nezapisuje."
         obj["dispecing"] = vysledok
         return obj
 
     if not schvalene:
-        vysledok["dovod"] = "Zápis do Google Kalendára je zablokovaný: schvalene_clovekom nie je True."
+        vysledok["dovod"] = "Do kalendára sa zapisuje len po vašom ručnom schválení."
         obj["dispecing"] = vysledok
         return obj
 
     # Izolovaný modul nesmie volať gcal_sync_modul, lebo ten zapisuje do asistent.db.
     vysledok["dovod"] = (
-        "Schválenie je True a dry_run=False, ale tento izolovaný Dispečer "
-        "nezapisuje do Google Kalendára, kým nie je povolené napojenie bez zásahu do asistent.db."
+        "Aj po schválení ostáva zápis do kalendára vypnutý, "
+        "aby sa nemenila lokálna databáza ani archív."
     )
     obj["dispecing"] = vysledok
     return obj

@@ -1473,15 +1473,35 @@ def skontroluj_objednavku(obj: dict[str, Any] | None) -> dict[str, Any]:
     if not objednavka["sluzba"]:
         chybajuce.append("sluzba")
     if not objednavka["datum"]:
-        chybajuce.append("datum")
+        if objednavka.get("datum_raw"):
+            chybajuce.append("datum")
+            varovania.append("Dátum nie je zrozumiteľný. Použite napríklad 22.12.2026.")
+        else:
+            chybajuce.append("datum")
     if objednavka["hodiny"] <= 0.0:
         chybajuce.append("hodiny")
+    if objednavka["hodiny"] < 0.0 or objednavka["km"] < 0.0:
+        varovania.append("Hodiny ani kilometre nesmú byť záporné.")
+        if "hodiny" not in chybajuce:
+            chybajuce.append("hodiny")
+
+    ocakavana_mena = "CZK" if objednavka["krajina"] == "ČR" else "EUR"
+    zadana_mena = str((obj or {}).get("mena") or "").strip().upper()
+    if zadana_mena in {"KČ", "KC"}:
+        zadana_mena = "CZK"
+    if zadana_mena in {"€"}:
+        zadana_mena = "EUR"
+    mena_nesedi = bool(zadana_mena and zadana_mena != ocakavana_mena)
+    if mena_nesedi:
+        varovania.append(
+            f"Mena nesedí s krajinou: pre {objednavka['krajina']} má byť {ocakavana_mena}, zadané je {zadana_mena}."
+        )
 
     datum_obj = ako_datum(objednavka["datum"]) if objednavka["datum"] else None
     je_piatok_home_office = False
     je_pondelok_home_office = False
     je_vikend = False
-    vyzaduje_vynimku = False
+    vyzaduje_vynimku = bool(mena_nesedi)
     pravidla_dna: dict[str, Any] = {
         "vyzaduje_vynimku": False,
         "varovania": [],
@@ -1513,7 +1533,7 @@ def skontroluj_objednavku(obj: dict[str, Any] | None) -> dict[str, Any]:
         pravidla_dna["varovania"] = list(harm.get("varovania") or [])
 
         if je_piatok_home_office:
-            msg_piatok = "Piatok je vyhradený na Home Office. Výjazd alebo odchýlka vyžaduje ručné schválenie v Streamlit."
+            msg_piatok = "Piatok je vyhradený na prácu z domu. Výjazd alebo odchýlka vyžaduje vaše ručné schválenie."
             if msg_piatok not in varovania:
                 varovania.append(msg_piatok)
             vyzaduje_vynimku = True
@@ -1528,10 +1548,14 @@ def skontroluj_objednavku(obj: dict[str, Any] | None) -> dict[str, Any]:
                     varovania.append(msg_vikend)
                 vyzaduje_vynimku = True
 
+    if mena_nesedi:
+        vyzaduje_vynimku = True
+
     schvalene = bool(objednavka["schvalene_clovekom"])
     vyzaduje_rucne_schvalenie = bool(vyzaduje_vynimku and not schvalene)
     kompletna = len(chybajuce) == 0
-    ok = bool(kompletna and not vyzaduje_rucne_schvalenie)
+    mena_nesedi = any("Mena nesedí" in v for v in varovania)
+    ok = bool(kompletna and not vyzaduje_rucne_schvalenie and not mena_nesedi)
 
     if not kompletna:
         zona = ZONA_ORANZOVA
@@ -1555,7 +1579,14 @@ def skontroluj_objednavku(obj: dict[str, Any] | None) -> dict[str, Any]:
         "ui_rucne_schvalenie": {
             "zobrazit_checkbox": vyzaduje_rucne_schvalenie,
             "kluc": "schvalene_clovekom",
-            "popis": "Potvrdzujem objednávku ručne (posledné slovo mám ja).",
+            "popis": "Potvrdzujem objednávku ručne. Posledné slovo mám ja.",
+        },
+        "mena_ocakavana": ocakavana_mena,
+        "popisy_chybajucich": {
+            "partner": "partner alebo miesto",
+            "sluzba": "typ služby",
+            "datum": "dátum",
+            "hodiny": "počet hodín",
         },
         "je_piatok_home_office": je_piatok_home_office,
         "je_pondelok_home_office": je_pondelok_home_office,

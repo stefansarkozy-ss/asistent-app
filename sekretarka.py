@@ -70,19 +70,46 @@ def _prazdna_objednavka(surovy_text: str) -> dict[str, Any]:
     }
 
 
-def _chyba_kluca(surovy_text: str) -> dict[str, Any]:
+def _chyba(
+    surovy_text: str,
+    *,
+    chyba: str,
+    sprava: str,
+    chyba_premenna: str = "",
+) -> dict[str, Any]:
     objednavka = _prazdna_objednavka(surovy_text)
-    return {
+    vysledok: dict[str, Any] = {
         "ok": False,
-        "chyba": "CHYBAJUCI_API_KLUC",
-        "chyba_premenna": "GEMINI_API_KEY",
-        "akceptovane_premenne": list(AKCEPTOVANE_PREMENNE),
-        "sprava": (
-            "Chýba API kľúč. Doplňte GEMINI_API_KEY alebo OPENAI_API_KEY "
-            "do lokálneho súboru .env alebo do premenných prostredia."
-        ),
+        "chyba": chyba,
+        "sprava": sprava,
         "objednavka": objednavka,
     }
+    if chyba_premenna:
+        vysledok["chyba_premenna"] = chyba_premenna
+        vysledok["akceptovane_premenne"] = list(AKCEPTOVANE_PREMENNE)
+    return vysledok
+
+
+def _chyba_kluca(surovy_text: str) -> dict[str, Any]:
+    return _chyba(
+        surovy_text,
+        chyba="CHYBAJUCI_API_KLUC",
+        chyba_premenna="GEMINI_API_KEY",
+        sprava=(
+            "Chýba prístupový kľúč k službe na čítanie objednávky. "
+            "Doplňte GEMINI_API_KEY do lokálneho súboru .env alebo do nastavení počítača."
+        ),
+    )
+
+
+def _kluc_vyzera_neplatne(hodnota: str) -> bool:
+    text = str(hodnota or "").strip()
+    if len(text) < 12:
+        return True
+    if " " in text:
+        return True
+    nizke = text.lower()
+    return nizke in {"your_api_key", "changeme", "placeholder", "xxx", "gemini_api_key"}
 
 
 def _cislo(hodnota: Any, default: float = 0.0) -> float:
@@ -197,12 +224,29 @@ def _parsuj_json_objekt(text: str) -> dict[str, Any]:
 def extrahuj_objednavku(surovy_text: str) -> dict[str, Any]:
     """
     Z textu vytiahne zdieľaný slovník objednávka.
-    Ak API kľúč chýba, nespadne a vráti štruktúrovanú chybu s názvom premennej.
+    Ak vstup alebo kľúč chýba, nespadne a vráti zrozumiteľnú slovenskú hlášku.
     """
     text = str(surovy_text or "").strip()
+    if not text:
+        return _chyba(
+            text,
+            chyba="PRAZDNY_VSTUP",
+            sprava="Najprv vložte text objednávky. Prázdny formulár sa nespracúva.",
+        )
+
     nazov, kluc = _najdi_api_kluc()
     if not kluc:
         return _chyba_kluca(text)
+    if _kluc_vyzera_neplatne(kluc):
+        return _chyba(
+            text,
+            chyba="NEPLATNY_API_KLUC",
+            chyba_premenna=nazov or "GEMINI_API_KEY",
+            sprava=(
+                "Prístupový kľúč vyzerá neplatne. Skontrolujte GEMINI_API_KEY "
+                "v lokálnom súbore .env. Kľúč sa nikam neukladá ani nevypisuje."
+            ),
+        )
 
     try:
         if nazov in {"GEMINI_API_KEY", "GOOGLE_API_KEY"}:
@@ -217,15 +261,35 @@ def extrahuj_objednavku(surovy_text: str) -> dict[str, Any]:
             )
         return _normalizuj_vystup(text, data)
     except Exception as exc:
-        objednavka = _prazdna_objednavka(text)
-        return {
-            "ok": False,
-            "chyba": "CHYBA_EXTRAKCIE",
-            "chyba_premenna": nazov,
-            "sprava": f"Extrakcia zlyhala: {type(exc).__name__}: {exc}",
-            "objednavka": objednavka,
-            **objednavka,
-        }
+        nazov_chyby = type(exc).__name__
+        text_chyby = str(exc).lower()
+        if "timeout" in nazov_chyby.lower() or "timed out" in text_chyby:
+            return _chyba(
+                text,
+                chyba="TIMEOUT",
+                chyba_premenna=nazov,
+                sprava="Služba na čítanie objednávky neodpovedala včas. Skúste to o chvíľu znova.",
+            )
+        if "401" in text_chyby or "403" in text_chyby or "unauthorized" in text_chyby or "invalid" in text_chyby:
+            return _chyba(
+                text,
+                chyba="NEPLATNY_API_KLUC",
+                chyba_premenna=nazov or "GEMINI_API_KEY",
+                sprava="Prístupový kľúč služba odmietla. Skontrolujte GEMINI_API_KEY v lokálnom súbore .env.",
+            )
+        if isinstance(exc, (json.JSONDecodeError, ValueError, KeyError, IndexError, TypeError)):
+            return _chyba(
+                text,
+                chyba="NEVALIDNE_DATA",
+                chyba_premenna=nazov,
+                sprava="Z odpovede sa nepodarilo prečítať objednávku. Skúste text upraviť a odoslať znova.",
+            )
+        return _chyba(
+            text,
+            chyba="CHYBA_EXTRAKCIE",
+            chyba_premenna=nazov,
+            sprava="Objednávku sa teraz nepodarilo prečítať. Skúste to znova neskôr.",
+        )
 
 
 if __name__ == "__main__":
