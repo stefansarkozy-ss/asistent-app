@@ -221,6 +221,41 @@ def _parsuj_json_objekt(text: str) -> dict[str, Any]:
     return data
 
 
+def simuluj_objednavku(krajina: str = "SK") -> dict[str, Any]:
+    """Vráti označenú simuláciu objednávky bez API kľúča a bez volania služby."""
+    kod = str(krajina or "SK").strip().upper().replace("Č", "C")
+    if kod in {"CZ", "CR", "CZE", "CZK"}:
+        data = {
+            "partner": "Simulovaný partner Brno",
+            "miesto": "Brno",
+            "sluzba": "Individuálna supervízia (SI)",
+            "datum": "2026-12-22",
+            "cas": "09:00",
+            "hodiny": 6,
+            "vzdialenost_km": 130,
+            "krajina": "CZ",
+            "poznamka": "SIMULACIA: vzorový dopyt CZ, bez API kľúča.",
+        }
+        text = "SIMULÁCIA CZ: utorok, individuálna supervízia v Brne, 6 hodín."
+    else:
+        data = {
+            "partner": "Simulovaný partner Trnava",
+            "miesto": "Trnava",
+            "sluzba": "Individuálna supervízia (SI)",
+            "datum": "2026-12-22",
+            "cas": "09:00",
+            "hodiny": 6,
+            "vzdialenost_km": 90,
+            "krajina": "SK",
+            "poznamka": "SIMULACIA: vzorový dopyt SR, bez API kľúča.",
+        }
+        text = "SIMULÁCIA SR: utorok, individuálna supervízia v Trnave, 6 hodín."
+    vysledok = _normalizuj_vystup(text, data)
+    vysledok["simulacia"] = True
+    vysledok["sprava"] = "Toto je simulácia. API kľúč sa nepoužil."
+    return vysledok
+
+
 def extrahuj_objednavku(surovy_text: str) -> dict[str, Any]:
     """
     Z textu vytiahne zdieľaný slovník objednávka.
