@@ -95,6 +95,14 @@ def vypocitaj_vyuctovanie(obj: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(obj, dict):
         obj = {}
 
+    if _cislo(_prve_neprazdne(obj, "hodiny"), 0.0) < 0.0 or _cislo(
+        _prve_neprazdne(obj, "vzdialenost_km", "km", "km_tam"), 0.0
+    ) < 0.0:
+        upozornenia = _zabezpec_validaciu(obj)
+        sprava = "Hodiny ani kilometre nesmú byť záporné. Do výpočtu idú ako nula."
+        if sprava not in upozornenia:
+            upozornenia.append(sprava)
+
     kod = _kod_krajiny_objednavky(obj)
     mena = _mena_pre_krajinu(kod)
     info = LEGISLATIVA.get(kod, LEGISLATIVA["SR"])
@@ -135,8 +143,8 @@ def vypocitaj_vyuctovanie(obj: dict[str, Any] | None) -> dict[str, Any]:
     upozornenia = _zabezpec_validaciu(obj)
     if hodiny > 0.0 and hodinovy_vynos_eur < min_vynos_eur:
         sprava = (
-            f"Minimálny hodinový výnos je {min_vynos_eur:g} €/h; "
-            f"aktuálne {hodinovy_vynos_eur:.2f} €/h."
+            f"Hodinový výnos je pod cieľom {min_vynos_eur:g} €/h "
+            f"(teraz {hodinovy_vynos_eur:.2f} €/h)."
         )
         if sprava not in upozornenia:
             upozornenia.append(sprava)
