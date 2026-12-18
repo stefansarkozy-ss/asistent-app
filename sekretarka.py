@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from typing import Any
@@ -149,7 +150,31 @@ def _normalizuj_vystup(surovy_text: str, data: dict[str, Any] | None) -> dict[st
         "schvalene_clovekom": False,
         "poznamka": str(zdroj.get("poznamka") or "").strip(),
     }
-    return {"ok": True, "objednavka": objednavka, **objednavka}
+    missing: list[str] = []
+    if not objednavka["partner"]:
+        missing.append("partner")
+    if not objednavka["sluzba"]:
+        missing.append("sluzba")
+    if not objednavka["datum"]:
+        missing.append("datum")
+    if objednavka["hodiny"] <= 0:
+        missing.append("hodiny")
+    flags: list[str] = []
+    if not objednavka["krajina"]:
+        flags.append("CHYBA_KRAJINA")
+    text = str(surovy_text or "").lower()
+    if ("trnava" in text or "bratislava" in text) and ("brno" in text or "praha" in text):
+        flags.append("NEJASNA_LOKALITA_SR_CZ")
+    vstup_hash = hashlib.sha256(" ".join(text.split()).encode("utf-8")).hexdigest()
+    return {
+        "ok": True,
+        "objednavka": objednavka,
+        **objednavka,
+        "missing_fields": missing,
+        "ambiguity_flags": flags,
+        "vstup_hash": vstup_hash,
+        "hold": bool(missing),
+    }
 
 
 def _prompt(surovy_text: str) -> str:
@@ -221,9 +246,10 @@ def _parsuj_json_objekt(text: str) -> dict[str, Any]:
     return data
 
 
-def simuluj_objednavku(krajina: str = "SK") -> dict[str, Any]:
+def simuluj_objednavku(krajina: str = "SK", scenar: str = "ok") -> dict[str, Any]:
     """Vráti označenú simuláciu objednávky bez API kľúča a bez volania služby."""
     kod = str(krajina or "SK").strip().upper().replace("Č", "C")
+    typ = str(scenar or "ok").strip().lower()
     if kod in {"CZ", "CR", "CZE", "CZK"}:
         data = {
             "partner": "Simulovaný partner Brno",
@@ -250,8 +276,28 @@ def simuluj_objednavku(krajina: str = "SK") -> dict[str, Any]:
             "poznamka": "SIMULACIA: vzorový dopyt SR, bez API kľúča.",
         }
         text = "SIMULÁCIA SR: utorok, individuálna supervízia v Trnave, 6 hodín."
+    if typ == "piatok":
+        data["datum"] = "2026-12-18"
+        text = text.replace("utorok", "piatok")
+    elif typ == "vikend":
+        data["datum"] = "2026-12-19"
+        data["sluzba"] = "Konzultácia"
+        text = "SIMULÁCIA: sobota, konzultácia, návrh náhradného termínu."
+    elif typ == "hold":
+        data["partner"] = ""
+        data["miesto"] = ""
+        data["datum"] = ""
+        data["hodiny"] = 0
+        text = "SIMULÁCIA HOLD: neúplný dopyt bez partnera, dátumu a hodín."
+    elif typ == "mena":
+        data["mena"] = "CZK" if data.get("krajina") == "SK" else "EUR"
+        text = text + " mena nesedí s krajinou."
     vysledok = _normalizuj_vystup(text, data)
+    if typ == "mena":
+        vysledok["mena"] = data["mena"]
+        vysledok["objednavka"]["mena"] = data["mena"]
     vysledok["simulacia"] = True
+    vysledok["rezim"] = "[SIMULÁCIA]"
     vysledok["sprava"] = "Toto je simulácia. API kľúč sa nepoužil."
     return vysledok
 
@@ -294,7 +340,10 @@ def extrahuj_objednavku(surovy_text: str) -> dict[str, Any]:
             data = _volaj_openai_kompatibilne(
                 kluc, text, "https://api.openai.com/v1/chat/completions", "gpt-4o-mini"
             )
-        return _normalizuj_vystup(text, data)
+        vysledok = _normalizuj_vystup(text, data)
+        vysledok["simulacia"] = False
+        vysledok["rezim"] = "[LIVE_DRY_RUN]"
+        return vysledok
     except Exception as exc:
         nazov_chyby = type(exc).__name__
         text_chyby = str(exc).lower()

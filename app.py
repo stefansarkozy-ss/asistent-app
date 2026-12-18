@@ -38,9 +38,24 @@ from sekretarka import extrahuj_objednavku, simuluj_objednavku
 from validator import skontroluj_objednavku
 from uctovnicka import vypocitaj_vyuctovanie
 from dispecer import naplanuj_a_zapis
+from evolve import (
+    EvolvePamet,
+    STAV_APPROVED,
+    STAV_ARCHIVED,
+    STAV_DRAFT,
+    STAV_HOLD,
+    STAV_REVIEW,
+    hash_vstupu,
+    packet_json,
+    posun_stav,
+    rezim_behu,
+    zostav_action_packet,
+)
 
 RETAZEC_VYSLEDOK_KEY = "etien_retazec_vysledok"
 RETAZEC_NAVRH_KEY = "etien_retazec_navrh_pripraveny"
+EVOLVE_PAMET_KEY = "etien_evolve_pamet"
+EVOLVE_KOREKCIA_KEY = "etien_evolve_korekcia"
 ETIEN_COMMAND_PREFILL_KEY = "etien_command_prefill"
 ETIEN_COMMAND_PREFILL_APPLIED_KEY = "etien_command_prefill_applied_sig"
 NAV_MENU_KEY = "etien_nav_menu"
@@ -1078,10 +1093,20 @@ def _copy_ready_riadok(vysledok: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _evolve_pamet() -> EvolvePamet:
+    pamet = st.session_state.get(EVOLVE_PAMET_KEY)
+    if not isinstance(pamet, EvolvePamet):
+        pamet = EvolvePamet()
+        st.session_state[EVOLVE_PAMET_KEY] = pamet
+    return pamet
+
+
 def _spusti_retazec_objednavky(
     surovy_text: str,
     schvalene_clovekom: bool = False,
     simulacia_krajina: str | None = None,
+    simulacia_scenar: str = "ok",
+    pamet: EvolvePamet | None = None,
 ) -> dict[str, Any]:
     """Spustí sekretárka → validátor → účtovníčka → dispečer iba raz pri odoslaní formulára."""
     text = str(surovy_text or "").strip()
@@ -1092,6 +1117,16 @@ def _spusti_retazec_objednavky(
         _krok_retazca("Dispečing", "caka", "Čaká na vyúčtovanie."),
     ]
     simulacia = bool(simulacia_krajina)
+    vstup_pre_hash = f"SIMULACIA:{simulacia_krajina}:{simulacia_scenar}" if simulacia else text
+    vstup_hash = hash_vstupu(vstup_pre_hash)
+    ulozisko = pamet if isinstance(pamet, EvolvePamet) else None
+    duplicita = bool(ulozisko and ulozisko.je_duplicita(vstup_hash))
+    if duplicita and ulozisko and isinstance(ulozisko.posledny_packet, dict):
+        posledny = dict(ulozisko.posledny_packet)
+        posledny["duplicita"] = True
+        posledny["sprava"] = "Duplicitný vstup: rovnaký SHA-256 odtlačok už bol spracovaný."
+        posledny["vstup_hash"] = vstup_hash
+        return posledny
     if not text and not simulacia:
         kroky[0] = _krok_retazca("Extrakcia", "chyba", "Najprv vložte text objednávky.")
         return {
@@ -1105,7 +1140,7 @@ def _spusti_retazec_objednavky(
         }
 
     sekretarka_vysledok = (
-        simuluj_objednavku(simulacia_krajina or "SK") if simulacia else extrahuj_objednavku(text)
+        simuluj_objednavku(simulacia_krajina or "SK", simulacia_scenar) if simulacia else extrahuj_objednavku(text)
     )
     if not isinstance(sekretarka_vysledok, dict) or sekretarka_vysledok.get("ok") is not True:
         sek = sekretarka_vysledok if isinstance(sekretarka_vysledok, dict) else {}
@@ -1122,6 +1157,8 @@ def _spusti_retazec_objednavky(
             "sekretarka": sek,
             "kroky": kroky,
             "simulacia": simulacia,
+            "rezim": rezim_behu(simulacia),
+            "vstup_hash": vstup_hash,
         }
 
     kroky[0] = _krok_retazca(
@@ -1130,7 +1167,7 @@ def _spusti_retazec_objednavky(
         "Simulácia bez API kľúča." if simulacia else "Text objednávky je prečítaný.",
     )
     obj = dict(sekretarka_vysledok.get("objednavka") or sekretarka_vysledok)
-    obj["schvalene_clovekom"] = schvalene_clovekom is True
+    obj["schvalene_clovekom"] = False
     validacia = skontroluj_objednavku(obj)
     zona = str(validacia.get("zona") or "ORANŽOVÁ")
     if validacia.get("kompletna") is not True:
@@ -1165,29 +1202,123 @@ def _spusti_retazec_objednavky(
             "pozor",
             str(dispecing.get("dovod") or "Termín sa nepodarilo kompletne naplánovať."),
         )
-    return {
+    kolizia = bool(ulozisko and ulozisko.kolizia_terminu(str(obj.get("datum") or "")))
+    packet = zostav_action_packet(
+        objednavka=obj,
+        validacia=validacia,
+        simulacia=simulacia,
+        vstup_hash=vstup_hash,
+        duplicita=False,
+        kolizia=kolizia,
+        stav_automat=STAV_DRAFT,
+    )
+    vysledok = {
         "ok": True,
         "krok": "hotovo",
         "zona": zona,
         "sekretarka": sekretarka_vysledok,
-        "validacia": validacia,
+        "validacia": packet.get("validacia") or validacia,
         "objednavka": obj,
         "kroky": kroky,
         "simulacia": simulacia,
         "pravidlo_dna": _pravidlo_dna(validacia),
+        "rezim": rezim_behu(simulacia),
+        "vstup_hash": vstup_hash,
+        "duplicita": False,
         "sprava": (
             "Najprv treba vyriešiť výnimku."
             if zona == "ČERVENÁ"
             else ("Najprv skontrolujte upozornenia." if zona != "ZELENÁ" else "")
         ),
+        "action_packet": packet,
+        "stav_automat": packet.get("stav_automat"),
+        "hold": packet.get("hold"),
     }
+    if ulozisko:
+        ulozisko.zapamataj_hash(vstup_hash)
+        ulozisko.zapamataj_datum(str(obj.get("datum") or ""))
+        ulozisko.posledny_packet = vysledok
+    return vysledok
 
 
 def _vykresli_stavovy_pas() -> None:
     st.markdown(
-        "**feat/product-polish-v3**  ·  **DRY-RUN**  ·  kalendár chránený  ·  "
+        "**feat/dispatch-evolve-v4-v5**  ·  **DRY-RUN**  ·  kalendár chránený  ·  "
         "`schvalene_clovekom=False`"
     )
+
+
+def _vykresli_navrhy_rieseni(packet: dict[str, Any] | None) -> None:
+    data = packet if isinstance(packet, dict) else {}
+    navrhy = data.get("navrhy_rieseni") if isinstance(data.get("navrhy_rieseni"), list) else []
+    if not navrhy:
+        return
+    st.markdown("**Návrhy riešení**")
+    for navrh in navrhy:
+        if not isinstance(navrh, dict):
+            continue
+        st.caption(str(navrh.get("nadpis") or navrh.get("typ") or "Návrh"))
+        if navrh.get("terminy"):
+            for termin in navrh.get("terminy") or []:
+                if isinstance(termin, dict):
+                    st.write(f"- {termin.get('datum')} ({termin.get('den')}) — {termin.get('dovod')}")
+        cestovne = navrh.get("cestovne") if isinstance(navrh.get("cestovne"), dict) else {}
+        if cestovne:
+            st.write(
+                f"Odhad cestovného: {cestovne.get('cestovne')} {cestovne.get('mena')} "
+                f"({cestovne.get('uctovane_km')} km, len návrh, bez zápisu do DB)."
+            )
+        prekryv = navrh.get("prekryv_tras") if isinstance(navrh.get("prekryv_tras"), dict) else {}
+        if prekryv.get("upozornenie"):
+            st.caption(str(prekryv.get("upozornenie")))
+        for otazka in navrh.get("otazky") or []:
+            st.write(f"- {otazka}")
+        if navrh.get("sablona"):
+            st.text_area(
+                "Šablóna na doplnenie",
+                value=str(navrh.get("sablona")),
+                height=120,
+                key=f"etien_hold_sablona_{navrh.get('typ')}",
+            )
+        if navrh.get("upozornenie"):
+            st.warning(str(navrh.get("upozornenie")))
+
+
+def _vykresli_evolve_kartu(pamet: EvolvePamet) -> None:
+    st.subheader("Návrhy na vylepšenie")
+    korekcia_typ = st.selectbox(
+        "Typ korekcie",
+        options=["MENA_KRAJINA", "CHYBAJUCI_UDAJ", "TERMIN", "INE"],
+        key="etien_evolve_korekcia_typ",
+    )
+    korekcia_text = st.text_input("Poznámka ku korekcii", key="etien_evolve_korekcia_text")
+    if st.button("Zaznamenať korekciu", key="etien_evolve_korekcia_btn"):
+        pamet.zaznamenaj_korekciu(korekcia_typ, "povodne", "opravene", korekcia_text)
+        st.session_state[EVOLVE_PAMET_KEY] = pamet
+    navrhy = pamet.generuj_systemove_navrhy()
+    for navrh in navrhy:
+        if not isinstance(navrh, dict):
+            continue
+        with st.container(border=True):
+            st.markdown(f"**{navrh.get('nadpis')}**")
+            st.caption(str(navrh.get("popis") or ""))
+            st.caption(f"Stav návrhu: {navrh.get('stav')}")
+            test = navrh.get("tienovy_test") if isinstance(navrh.get("tienovy_test"), dict) else None
+            c1, c2, c3 = st.columns(3)
+            if c1.button("Tieňový test", key=f"etien_evolve_shadow_{navrh.get('id')}"):
+                pamet.tienovy_test(str(navrh.get("id")))
+                st.session_state[EVOLVE_PAMET_KEY] = pamet
+                st.rerun()
+            if c2.button("Schváliť do návrhu", key=f"etien_evolve_ok_{navrh.get('id')}"):
+                pamet.rozhodni_navrh(str(navrh.get("id")), True)
+                st.session_state[EVOLVE_PAMET_KEY] = pamet
+                st.rerun()
+            if c3.button("Zamietnuť", key=f"etien_evolve_no_{navrh.get('id')}"):
+                pamet.rozhodni_navrh(str(navrh.get("id")), False)
+                st.session_state[EVOLVE_PAMET_KEY] = pamet
+                st.rerun()
+            if test:
+                st.caption("Tieňový test prebehol na vzorkách, bez zápisu do DB.")
 
 
 def _vykresli_retazec_vysledok(vysledok: dict[str, Any] | None) -> None:
@@ -1201,8 +1332,12 @@ def _vykresli_retazec_vysledok(vysledok: dict[str, Any] | None) -> None:
         if isinstance(krok, dict) and str(krok.get("stav")) in {"pozor", "chyba"}
     ]
 
-    if vysledok.get("simulacia") is True:
-        st.info("SIMULÁCIA: vzorový dopyt bez GEMINI_API_KEY. Nejde o živé čítanie objednávky.")
+    rezim = str(vysledok.get("rezim") or rezim_behu(vysledok.get("simulacia") is True))
+    st.info(f"{rezim}  ·  SHA-256 {str(vysledok.get('vstup_hash') or '')[:12]}")
+    if vysledok.get("duplicita") is True:
+        st.warning(str(vysledok.get("sprava") or "Duplicitný vstup."))
+    if vysledok.get("hold") is True:
+        st.warning("HOLD: najprv treba doplniť chýbajúce údaje.")
 
     if zona == "ČERVENÁ" or vysledok.get("ok") is not True:
         st.error(str(vysledok.get("sprava") or "Najprv treba vyriešiť výnimku."))
@@ -1250,16 +1385,40 @@ def _vykresli_retazec_vysledok(vysledok: dict[str, Any] | None) -> None:
     for varovanie in validacia.get("varovania") or []:
         st.caption(str(varovanie))
 
-    if st.button("Schváliť návrh na odoslanie", key="etien_retazec_schvalit_navrh"):
+    packet = vysledok.get("action_packet") if isinstance(vysledok.get("action_packet"), dict) else {}
+    stav_automat = str(vysledok.get("stav_automat") or packet.get("stav_automat") or STAV_DRAFT)
+    st.caption(f"Stavový automat: {stav_automat}")
+    _vykresli_navrhy_rieseni(packet)
+
+    b1, b2, b3 = st.columns(3)
+    if b1.button("Posunúť na REVIEW_REQUIRED", key="etien_stav_review"):
+        stav_automat = posun_stav(stav_automat, STAV_REVIEW)
+        vysledok["stav_automat"] = stav_automat
+        if packet:
+            packet["stav_automat"] = stav_automat
+        st.session_state[RETAZEC_VYSLEDOK_KEY] = vysledok
+    if b2.button("Schváliť návrh na odoslanie", key="etien_retazec_schvalit_navrh"):
+        stav_automat = posun_stav(stav_automat, STAV_APPROVED) if stav_automat != STAV_DRAFT else posun_stav(posun_stav(stav_automat, STAV_REVIEW), STAV_APPROVED)
+        vysledok["stav_automat"] = stav_automat
+        if packet:
+            packet["stav_automat"] = stav_automat
         st.session_state[RETAZEC_NAVRH_KEY] = True
-    if st.session_state.get(RETAZEC_NAVRH_KEY) is True:
-        copy_text = _copy_ready_text(vysledok)
-        riadok = _copy_ready_riadok(vysledok)
+        st.session_state[RETAZEC_VYSLEDOK_KEY] = vysledok
+    if b3.button("Archivovať dry-run", key="etien_stav_archive"):
+        stav_automat = posun_stav(stav_automat, STAV_ARCHIVED)
+        vysledok["stav_automat"] = stav_automat
+        if packet:
+            packet["stav_automat"] = stav_automat
+        st.session_state[RETAZEC_VYSLEDOK_KEY] = vysledok
+
+    if st.session_state.get(RETAZEC_NAVRH_KEY) is True or stav_automat in {STAV_APPROVED, STAV_ARCHIVED}:
+        copy_text = str(packet.get("odpoved") or _copy_ready_text(vysledok))
+        riadok = packet.get("uctovny_riadok") if isinstance(packet.get("uctovny_riadok"), dict) else _copy_ready_riadok(vysledok)
         st.text_area("Copy-ready odpoveď", value=copy_text, height=160, key="etien_retazec_copy_text")
         d1, d2 = st.columns(2)
         d1.download_button(
             "Stiahnuť JSON",
-            data=json.dumps(riadok, ensure_ascii=False, indent=2),
+            data=packet_json(packet or riadok),
             file_name="objednavka_navrh.json",
             mime="application/json",
             key="etien_retazec_json",
@@ -1553,18 +1712,26 @@ if "Veliteľský mostík" in menu:
             horizontal=True,
             key="etien_retazec_vzor_krajina",
         )
+        vzor_scenar = st.selectbox(
+            "Scenár simulácie",
+            options=["ok", "piatok", "vikend", "hold", "mena"],
+            key="etien_retazec_vzor_scenar",
+        )
         c_run, c_vzor = st.columns(2)
         retazec_odoslane = c_run.form_submit_button("Spustiť reťazec")
         vzor_odoslany = c_vzor.form_submit_button("Vzorový dopyt (SR/CZ)")
-        st.caption("Tlačidlo Vzorový dopyt (SR/CZ) je simulácia. API kľúč sa nepoužije.")
+        st.caption("Tlačidlo Vzorový dopyt (SR/CZ) je [SIMULÁCIA]. Živý text ide ako [LIVE_DRY_RUN].")
     if retazec_odoslane or vzor_odoslany:
         st.session_state[RETAZEC_NAVRH_KEY] = False
         st.session_state[RETAZEC_VYSLEDOK_KEY] = _spusti_retazec_objednavky(
             retazec_text,
             schvalene_clovekom=False,
             simulacia_krajina=("CZ" if vzor_krajina == "CZ" else "SK") if vzor_odoslany else None,
+            simulacia_scenar=vzor_scenar if vzor_odoslany else "ok",
+            pamet=_evolve_pamet(),
         )
     _vykresli_retazec_vysledok(st.session_state.get(RETAZEC_VYSLEDOK_KEY))
+    _vykresli_evolve_kartu(_evolve_pamet())
 
     if je_problem_na_pozadi:
         with st.container(border=True):
