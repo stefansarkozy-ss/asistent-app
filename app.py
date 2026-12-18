@@ -34,12 +34,13 @@ from pravidla import (
     sadzba_za_hodinu,
     vypocitaj_naklady,
 )
-from sekretarka import extrahuj_objednavku
+from sekretarka import extrahuj_objednavku, simuluj_objednavku
 from validator import skontroluj_objednavku
 from uctovnicka import vypocitaj_vyuctovanie
 from dispecer import naplanuj_a_zapis
 
 RETAZEC_VYSLEDOK_KEY = "etien_retazec_vysledok"
+RETAZEC_NAVRH_KEY = "etien_retazec_navrh_pripraveny"
 ETIEN_COMMAND_PREFILL_KEY = "etien_command_prefill"
 ETIEN_COMMAND_PREFILL_APPLIED_KEY = "etien_command_prefill_applied_sig"
 NAV_MENU_KEY = "etien_nav_menu"
@@ -1026,7 +1027,62 @@ def _krok_retazca(nazov: str, stav: str, sprava: str) -> dict[str, str]:
     return {"nazov": nazov, "stav": stav, "sprava": sprava}
 
 
-def _spusti_retazec_objednavky(surovy_text: str, schvalene_clovekom: bool = False) -> dict[str, Any]:
+def _pravidlo_dna(validacia: dict[str, Any] | None) -> str:
+    data = validacia if isinstance(validacia, dict) else {}
+    if data.get("je_piatok_home_office") is True:
+        return "Piatok"
+    if data.get("je_vikend") is True:
+        return "Víkend"
+    if data.get("je_pondelok_home_office") is True:
+        return "Pondelok"
+    if data:
+        return "OK"
+    return "—"
+
+
+def _copy_ready_text(vysledok: dict[str, Any]) -> str:
+    obj = vysledok.get("objednavka") if isinstance(vysledok.get("objednavka"), dict) else {}
+    vyuctovanie = obj.get("vyuctovanie") if isinstance(obj.get("vyuctovanie"), dict) else {}
+    dispecing = obj.get("dispecing") if isinstance(obj.get("dispecing"), dict) else {}
+    plan = dispecing.get("plan") if isinstance(dispecing.get("plan"), dict) else {}
+    mena = str(vyuctovanie.get("mena") or obj.get("mena") or "")
+    return (
+        f"Dobrý deň,\n"
+        f"ďakujem za dopyt. Navrhujem termín {plan.get('datum') or obj.get('datum') or '—'} "
+        f"o {plan.get('zaciatok') or obj.get('cas') or '—'}.\n"
+        f"Služba: {obj.get('sluzba') or '—'}\n"
+        f"Miesto: {obj.get('miesto') or obj.get('partner') or '—'}\n"
+        f"Suma: {vyuctovanie.get('celkom', '—')} {mena}\n"
+        f"Stav: {vysledok.get('zona') or '—'}\n"
+        f"Toto je návrh v režime DRY-RUN. Do kalendára sa nič nezapisuje."
+    )
+
+
+def _copy_ready_riadok(vysledok: dict[str, Any]) -> dict[str, Any]:
+    obj = vysledok.get("objednavka") if isinstance(vysledok.get("objednavka"), dict) else {}
+    vyuctovanie = obj.get("vyuctovanie") if isinstance(obj.get("vyuctovanie"), dict) else {}
+    return {
+        "partner": obj.get("partner"),
+        "miesto": obj.get("miesto"),
+        "sluzba": obj.get("sluzba"),
+        "datum": obj.get("datum"),
+        "hodiny": obj.get("hodiny"),
+        "krajina": obj.get("krajina"),
+        "mena": vyuctovanie.get("mena") or obj.get("mena"),
+        "celkom": vyuctovanie.get("celkom"),
+        "zona": vysledok.get("zona"),
+        "simulacia": bool(vysledok.get("simulacia")),
+        "dry_run": True,
+        "schvalene_clovekom": False,
+        "zapisane_do_kalendara": False,
+    }
+
+
+def _spusti_retazec_objednavky(
+    surovy_text: str,
+    schvalene_clovekom: bool = False,
+    simulacia_krajina: str | None = None,
+) -> dict[str, Any]:
     """Spustí sekretárka → validátor → účtovníčka → dispečer iba raz pri odoslaní formulára."""
     text = str(surovy_text or "").strip()
     kroky = [
@@ -1035,7 +1091,8 @@ def _spusti_retazec_objednavky(surovy_text: str, schvalene_clovekom: bool = Fals
         _krok_retazca("Vyúčtovanie", "caka", "Čaká na validáciu."),
         _krok_retazca("Dispečing", "caka", "Čaká na vyúčtovanie."),
     ]
-    if not text:
+    simulacia = bool(simulacia_krajina)
+    if not text and not simulacia:
         kroky[0] = _krok_retazca("Extrakcia", "chyba", "Najprv vložte text objednávky.")
         return {
             "ok": False,
@@ -1044,9 +1101,12 @@ def _spusti_retazec_objednavky(surovy_text: str, schvalene_clovekom: bool = Fals
             "sprava": "Najprv vložte text objednávky. Prázdny formulár sa nespracúva.",
             "sekretarka": {"ok": False, "chyba": "PRAZDNY_VSTUP"},
             "kroky": kroky,
+            "simulacia": False,
         }
 
-    sekretarka_vysledok = extrahuj_objednavku(text)
+    sekretarka_vysledok = (
+        simuluj_objednavku(simulacia_krajina or "SK") if simulacia else extrahuj_objednavku(text)
+    )
     if not isinstance(sekretarka_vysledok, dict) or sekretarka_vysledok.get("ok") is not True:
         sek = sekretarka_vysledok if isinstance(sekretarka_vysledok, dict) else {}
         kroky[0] = _krok_retazca(
@@ -1061,9 +1121,14 @@ def _spusti_retazec_objednavky(surovy_text: str, schvalene_clovekom: bool = Fals
             "sprava": str(sek.get("sprava") or "Reťazec sa zastavil pri čítaní objednávky."),
             "sekretarka": sek,
             "kroky": kroky,
+            "simulacia": simulacia,
         }
 
-    kroky[0] = _krok_retazca("Extrakcia", "hotovo", "Text objednávky je prečítaný.")
+    kroky[0] = _krok_retazca(
+        "Extrakcia",
+        "hotovo",
+        "Simulácia bez API kľúča." if simulacia else "Text objednávky je prečítaný.",
+    )
     obj = dict(sekretarka_vysledok.get("objednavka") or sekretarka_vysledok)
     obj["schvalene_clovekom"] = schvalene_clovekom is True
     validacia = skontroluj_objednavku(obj)
@@ -1108,7 +1173,21 @@ def _spusti_retazec_objednavky(surovy_text: str, schvalene_clovekom: bool = Fals
         "validacia": validacia,
         "objednavka": obj,
         "kroky": kroky,
+        "simulacia": simulacia,
+        "pravidlo_dna": _pravidlo_dna(validacia),
+        "sprava": (
+            "Najprv treba vyriešiť výnimku."
+            if zona == "ČERVENÁ"
+            else ("Najprv skontrolujte upozornenia." if zona != "ZELENÁ" else "")
+        ),
     }
+
+
+def _vykresli_stavovy_pas() -> None:
+    st.markdown(
+        "**feat/product-polish-v3**  ·  **DRY-RUN**  ·  kalendár chránený  ·  "
+        "`schvalene_clovekom=False`"
+    )
 
 
 def _vykresli_retazec_vysledok(vysledok: dict[str, Any] | None) -> None:
@@ -1116,27 +1195,34 @@ def _vykresli_retazec_vysledok(vysledok: dict[str, Any] | None) -> None:
         return
 
     zona = str(vysledok.get("zona") or "ORANŽOVÁ")
-    if zona == "ZELENÁ":
-        st.success("Stav: ZELENÁ — objednávka môže ísť ďalej.")
-    elif zona == "ČERVENÁ":
-        st.error("Stav: ČERVENÁ — treba doplniť údaje alebo ručne schváliť.")
-    else:
-        st.warning(f"Stav: {zona} — skontrolujte upozornenia.")
-
     kroky = vysledok.get("kroky") if isinstance(vysledok.get("kroky"), list) else []
+    vynimky = [
+        krok for krok in kroky
+        if isinstance(krok, dict) and str(krok.get("stav")) in {"pozor", "chyba"}
+    ]
+
+    if vysledok.get("simulacia") is True:
+        st.info("SIMULÁCIA: vzorový dopyt bez GEMINI_API_KEY. Nejde o živé čítanie objednávky.")
+
+    if zona == "ČERVENÁ" or vysledok.get("ok") is not True:
+        st.error(str(vysledok.get("sprava") or "Najprv treba vyriešiť výnimku."))
+    elif zona != "ZELENÁ" or vynimky:
+        st.warning("Najprv skontrolujte oranžové alebo červené kroky.")
+
     if kroky:
         stavy_stlpcov = st.columns(4)
         farby = {"hotovo": "🟢", "pozor": "🟠", "chyba": "🔴", "caka": "⚪"}
         for stlpec, krok in zip(stavy_stlpcov, kroky):
             if not isinstance(krok, dict):
                 continue
+            stav = str(krok.get("stav") or "")
             with stlpec:
-                st.markdown(f"**{farby.get(str(krok.get('stav')), '⚪')} {krok.get('nazov') or ''}**")
-                st.caption(str(krok.get("sprava") or ""))
+                st.markdown(f"**{farby.get(stav, '⚪')} {krok.get('nazov') or ''}**")
+                if stav != "hotovo":
+                    st.caption(str(krok.get("sprava") or ""))
 
     if vysledok.get("ok") is not True:
         sek = vysledok.get("sekretarka") if isinstance(vysledok.get("sekretarka"), dict) else {}
-        st.error(str(vysledok.get("sprava") or sek.get("sprava") or "Reťazec sa zastavil pri čítaní objednávky."))
         if sek.get("chyba_premenna"):
             st.caption(f"Chýba nastavenie: {sek.get('chyba_premenna')}")
         with st.expander("Detail reťazca", expanded=False):
@@ -1149,12 +1235,12 @@ def _vykresli_retazec_vysledok(vysledok: dict[str, Any] | None) -> None:
     dispecing = obj.get("dispecing") if isinstance(obj.get("dispecing"), dict) else {}
     mena = str(vyuctovanie.get("mena") or obj.get("mena") or "")
     suma = vyuctovanie.get("celkom", "—")
+    pravidlo = str(vysledok.get("pravidlo_dna") or _pravidlo_dna(validacia))
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Suma spolu", f"{suma} {mena}".strip())
-    m2.metric("Krajina / mena", f"{obj.get('krajina') or '—'} / {mena or '—'}")
-    m3.metric("Validácia", zona)
-    m4.metric("Kalendár", "bez zápisu")
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Stav", zona)
+    m2.metric("Suma + mena", f"{suma} {mena}".strip())
+    m3.metric("Pravidlo dňa", pravidlo)
 
     popisy = validacia.get("popisy_chybajucich") if isinstance(validacia.get("popisy_chybajucich"), dict) else {}
     chybajuce = validacia.get("chybajuce") if isinstance(validacia.get("chybajuce"), list) else []
@@ -1163,8 +1249,29 @@ def _vykresli_retazec_vysledok(vysledok: dict[str, Any] | None) -> None:
         st.warning("Doplňte: " + ", ".join(citatelne) + ".")
     for varovanie in validacia.get("varovania") or []:
         st.caption(str(varovanie))
-    if dispecing.get("dovod"):
-        st.caption(str(dispecing.get("dovod")))
+
+    if st.button("Schváliť návrh na odoslanie", key="etien_retazec_schvalit_navrh"):
+        st.session_state[RETAZEC_NAVRH_KEY] = True
+    if st.session_state.get(RETAZEC_NAVRH_KEY) is True:
+        copy_text = _copy_ready_text(vysledok)
+        riadok = _copy_ready_riadok(vysledok)
+        st.text_area("Copy-ready odpoveď", value=copy_text, height=160, key="etien_retazec_copy_text")
+        d1, d2 = st.columns(2)
+        d1.download_button(
+            "Stiahnuť JSON",
+            data=json.dumps(riadok, ensure_ascii=False, indent=2),
+            file_name="objednavka_navrh.json",
+            mime="application/json",
+            key="etien_retazec_json",
+        )
+        csv_data = pd.DataFrame([riadok]).to_csv(index=False)
+        d2.download_button(
+            "Stiahnuť CSV",
+            data=csv_data,
+            file_name="objednavka_navrh.csv",
+            mime="text/csv",
+            key="etien_retazec_csv",
+        )
 
     with st.expander("Detail reťazca", expanded=False):
         st.json(
@@ -1176,7 +1283,7 @@ def _vykresli_retazec_vysledok(vysledok: dict[str, Any] | None) -> None:
                     "hodiny": obj.get("hodiny"),
                     "krajina": obj.get("krajina"),
                     "mena": obj.get("mena"),
-                    "schvalene_clovekom": obj.get("schvalene_clovekom"),
+                    "schvalene_clovekom": False,
                 },
                 "validacia": validacia,
                 "vyuctovanie": vyuctovanie,
@@ -1425,7 +1532,7 @@ if "Veliteľský mostík" in menu:
     )
 
     st.subheader("Reťazec objednávky")
-    st.caption("Extrakcia → Validácia → Vyúčtovanie → Dispečing. Spúšťa sa len po odoslaní. Kalendár ostáva bez zápisu.")
+    _vykresli_stavovy_pas()
     with st.form("etien_retazec_form", clear_on_submit=False):
         retazec_text = st.text_area(
             "Text objednávky",
@@ -1437,12 +1544,25 @@ if "Veliteľský mostík" in menu:
             "Ručne schvaľujem túto objednávku",
             value=False,
             key="etien_retazec_schvalene",
+            disabled=True,
+            help="V tomto režime ostáva schvalene_clovekom=False. Kalendár sa nezapisuje.",
         )
-        retazec_odoslane = st.form_submit_button("Spustiť reťazec")
-    if retazec_odoslane:
+        vzor_krajina = st.radio(
+            "Vzor pre simuláciu",
+            options=["SR", "CZ"],
+            horizontal=True,
+            key="etien_retazec_vzor_krajina",
+        )
+        c_run, c_vzor = st.columns(2)
+        retazec_odoslane = c_run.form_submit_button("Spustiť reťazec")
+        vzor_odoslany = c_vzor.form_submit_button("Vzorový dopyt (SR/CZ)")
+        st.caption("Tlačidlo Vzorový dopyt (SR/CZ) je simulácia. API kľúč sa nepoužije.")
+    if retazec_odoslane or vzor_odoslany:
+        st.session_state[RETAZEC_NAVRH_KEY] = False
         st.session_state[RETAZEC_VYSLEDOK_KEY] = _spusti_retazec_objednavky(
             retazec_text,
-            schvalene_clovekom=retazec_schvalene is True,
+            schvalene_clovekom=False,
+            simulacia_krajina=("CZ" if vzor_krajina == "CZ" else "SK") if vzor_odoslany else None,
         )
     _vykresli_retazec_vysledok(st.session_state.get(RETAZEC_VYSLEDOK_KEY))
 
