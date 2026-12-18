@@ -34,7 +34,12 @@ from pravidla import (
     sadzba_za_hodinu,
     vypocitaj_naklady,
 )
+from sekretarka import extrahuj_objednavku
+from validator import skontroluj_objednavku
+from uctovnicka import vypocitaj_vyuctovanie
+from dispecer import naplanuj_a_zapis
 
+RETAZEC_VYSLEDOK_KEY = "etien_retazec_vysledok"
 ETIEN_COMMAND_PREFILL_KEY = "etien_command_prefill"
 ETIEN_COMMAND_PREFILL_APPLIED_KEY = "etien_command_prefill_applied_sig"
 NAV_MENU_KEY = "etien_nav_menu"
@@ -1017,6 +1022,75 @@ def _aplikuj_predvyplnenie_etien_command(sluzby_moznosti: list[str]) -> None:
     st.session_state.pop(ETIEN_COMMAND_PREFILL_KEY, None)
 
 
+def _spusti_retazec_objednavky(surovy_text: str, schvalene_clovekom: bool = False) -> dict[str, Any]:
+    """Spustí sekretárka → validátor → účtovníčka → dispečer iba raz pri odoslaní formulára."""
+    sekretarka_vysledok = extrahuj_objednavku(surovy_text)
+    if not isinstance(sekretarka_vysledok, dict) or sekretarka_vysledok.get("ok") is not True:
+        return {
+            "ok": False,
+            "krok": "sekretarka",
+            "sekretarka": sekretarka_vysledok if isinstance(sekretarka_vysledok, dict) else {},
+        }
+
+    obj = dict(sekretarka_vysledok.get("objednavka") or sekretarka_vysledok)
+    obj["schvalene_clovekom"] = schvalene_clovekom is True
+    validacia = skontroluj_objednavku(obj)
+    obj["validacia"] = {
+        "upozornenia": list(validacia.get("varovania") or []),
+        "vysledok": validacia,
+    }
+    obj = vypocitaj_vyuctovanie(obj)
+    obj = naplanuj_a_zapis(obj, dry_run=True)
+    return {
+        "ok": True,
+        "krok": "hotovo",
+        "sekretarka": sekretarka_vysledok,
+        "validacia": validacia,
+        "objednavka": obj,
+    }
+
+
+def _vykresli_retazec_vysledok(vysledok: dict[str, Any] | None) -> None:
+    if not isinstance(vysledok, dict) or not vysledok:
+        return
+    if vysledok.get("ok") is not True:
+        sek = vysledok.get("sekretarka") if isinstance(vysledok.get("sekretarka"), dict) else {}
+        st.error(str(sek.get("sprava") or "Reťazec sa zastavil na sekretárke."))
+        if sek.get("chyba_premenna"):
+            st.caption(f"Chýbajúca premenná: {sek.get('chyba_premenna')}")
+        return
+
+    obj = vysledok.get("objednavka") if isinstance(vysledok.get("objednavka"), dict) else {}
+    validacia = vysledok.get("validacia") if isinstance(vysledok.get("validacia"), dict) else {}
+    vyuctovanie = obj.get("vyuctovanie") if isinstance(obj.get("vyuctovanie"), dict) else {}
+    dispecing = obj.get("dispecing") if isinstance(obj.get("dispecing"), dict) else {}
+
+    st.success("Reťazec prebehol raz po odoslaní formulára.")
+    st.write(
+        f"**Validácia:** {validacia.get('zona') or '—'} | "
+        f"**Celkom:** {vyuctovanie.get('celkom', '—')} {vyuctovanie.get('mena') or ''} | "
+        f"**Dispečer:** dry_run={dispecing.get('dry_run')} | "
+        f"zápis do kalendára={dispecing.get('zapisane_do_kalendara')}"
+    )
+    with st.expander("Detail reťazca", expanded=False):
+        st.json(
+            {
+                "objednavka": {
+                    "partner": obj.get("partner"),
+                    "sluzba": obj.get("sluzba"),
+                    "datum": obj.get("datum"),
+                    "hodiny": obj.get("hodiny"),
+                    "krajina": obj.get("krajina"),
+                    "mena": obj.get("mena"),
+                    "schvalene_clovekom": obj.get("schvalene_clovekom"),
+                },
+                "validacia": validacia,
+                "vyuctovanie": vyuctovanie,
+                "dispecing": dispecing,
+            }
+        )
+
+
 @st.cache_resource
 def get_etien_conductor() -> EtienNeurosytemConductor:
     return EtienNeurosytemConductor()
@@ -1254,6 +1328,27 @@ if "Veliteľský mostík" in menu:
         """,
         unsafe_allow_html=True,
     )
+
+    st.subheader("Reťazec objednávky")
+    st.caption("Sekretárka → validátor → účtovníčka → dispečer. Spúšťa sa len po odoslaní formulára. Dispečer ostáva v dry_run.")
+    with st.form("etien_retazec_form", clear_on_submit=False):
+        retazec_text = st.text_area(
+            "Surový text objednávky",
+            height=120,
+            key="etien_retazec_text",
+        )
+        retazec_schvalene = st.checkbox(
+            "Ručne schválené človekom",
+            value=False,
+            key="etien_retazec_schvalene",
+        )
+        retazec_odoslane = st.form_submit_button("Spustiť reťazec")
+    if retazec_odoslane:
+        st.session_state[RETAZEC_VYSLEDOK_KEY] = _spusti_retazec_objednavky(
+            retazec_text,
+            schvalene_clovekom=retazec_schvalene is True,
+        )
+    _vykresli_retazec_vysledok(st.session_state.get(RETAZEC_VYSLEDOK_KEY))
 
     if je_problem_na_pozadi:
         with st.container(border=True):
