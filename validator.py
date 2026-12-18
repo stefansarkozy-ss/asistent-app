@@ -1595,6 +1595,27 @@ def skontroluj_objednavku(obj: dict[str, Any] | None) -> dict[str, Any]:
         "zona": zona,
         "odznak": ZONA_ODZNAK.get(zona, ""),
         "objednavka": objednavka,
+        "missing_fields": list(chybajuce),
+        "ambiguity_flags": (
+            (["NEJASNY_DATUM"] if objednavka.get("datum_raw") and not objednavka.get("datum") else [])
+            + (["MENA_NESEDI"] if mena_nesedi else [])
+            + (["CHYBA_KRAJINA"] if not str((obj or {}).get("krajina") or "").strip() else [])
+        ),
+        "konflikty": (
+            (["PIATOK_HOME_OFFICE"] if je_piatok_home_office else [])
+            + (["VIKEND"] if je_vikend else [])
+            + (["MENA_KRAJINA"] if mena_nesedi else [])
+        ),
+        "stav": (
+            "HOLD"
+            if chybajuce
+            else (
+                "REVIEW_REQUIRED"
+                if (je_piatok_home_office or je_vikend or mena_nesedi)
+                else "OK"
+            )
+        ),
+        "hold": bool(chybajuce),
     }
 
 
