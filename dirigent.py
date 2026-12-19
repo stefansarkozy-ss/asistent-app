@@ -44,6 +44,7 @@ from pravidla import (
     vyhodnot_harmonogram,
     vyhodnot_zonu_semafora,
     vypocitaj_naklady,
+    vypocitaj_spolocnu_ekonomiku,
     zostav_hlavicku_idoklady,
 )
 from validator import EtienAsistentValidator
@@ -172,7 +173,7 @@ def _vypocitaj_odporucany_doplatok(
     sadzba_cesta_v_mene: float,
 ) -> float:
     """Jednotný výpočet doplatku na dosiahnutie cieľového hodinového výnosu."""
-    celkove_hodiny = max(0.0, float(hodiny_sluzba)) + max(0.0, float(hodiny_cesta))
+    celkove_hodiny = max(0.0, float(hodiny_sluzba))
     if celkove_hodiny <= 0.0:
         return 0.0
     hodnota_cesty = max(0.0, float(hodiny_cesta)) * max(0.0, float(sadzba_cesta_v_mene))
@@ -996,12 +997,21 @@ class EtienNeurosytemConductor:
             mena_vystupu,
         )
 
-        naklady_km = round(km_val * nahrada_km, 2)
-        hodnota_casu_cesta = round(hod_cs * sadzba_cesta_v_mene, 2)
-        priame_naklady_spolu = round(naklady_km + ubyt_v_mene, 2)
-        cisty_vynos = round(suma_v_mene - priame_naklady_spolu, 2)
-        celkove_hodiny = hod_sl + hod_cs
-        realny_hod_vynos = round((cisty_vynos - hodnota_casu_cesta) / celkove_hodiny, 2) if celkove_hodiny > 0 else 0.0
+        ekonomika = vypocitaj_spolocnu_ekonomiku(
+            krajina=kraj_kod,
+            suma_sluzby=suma_v_mene,
+            hodiny_sluzby=hod_sl,
+            hodiny_cesty=hod_cs,
+            kilometre_spolu=km_val,
+            ubytovanie=ubyt_v_mene,
+            palivovy_rezim=True,
+        )
+        naklady_km = float(ekonomika["naklad_km"])
+        hodnota_casu_cesta = float(ekonomika["hodnota_casu_cesta"])
+        priame_naklady_spolu = float(ekonomika["priame_naklady_spolu"])
+        cisty_vynos = float(ekonomika["cisty_vynos"])
+        celkove_hodiny = float(ekonomika["menovatel_hodin"])
+        realny_hod_vynos = float(ekonomika["realny_hod_vynos"])
         if KONTROLA_MIN_HODINOVEHO_VYNOSU:
             odporucany_doplatok = _vypocitaj_odporucany_doplatok(
                 suma_v_mene=suma_v_mene,

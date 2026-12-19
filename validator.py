@@ -40,6 +40,7 @@ from pravidla import (
     vyhodnot_harmonogram,
     vyhodnot_zonu_semafora,
     vypocitaj_naklady,
+    vypocitaj_spolocnu_ekonomiku,
     ziskaj_pravidlo,
     zostav_hlavicku_idoklady,
 )
@@ -1143,22 +1144,29 @@ class EtienAsistentValidator:
                 warnings.append(msg_kriza)
             requires_override = True
 
-        # Náklady na km: ak je zadaná spotreba a cena paliva, počítame reálne palivo; inak legislatívnu náhradu za km
-        naklady_palivo = (
-            round((km_val / 100.0) * spotreba_val * cena_paliva_val, 2)
-            if (km_val > 0.0 and spotreba_val > 0.0 and cena_paliva_val > 0.0)
-            else 0.0
+        ekonomika = vypocitaj_spolocnu_ekonomiku(
+            krajina=kod_kraj,
+            suma_sluzby=odmena_val,
+            hodiny_sluzby=hod,
+            hodiny_cesty=hod_cesta,
+            kilometre_spolu=km_val,
+            ubytovanie=ubyt_val,
+            spotreba_l_100km=spotreba_val if spotreba_val > 0.0 else None,
+            cena_paliva=cena_paliva_val if cena_paliva_val > 0.0 else None,
+            palivovy_rezim=True,
         )
-        naklady_km = naklady_palivo if naklady_palivo > 0.0 else round(km_val * float(info_kraj["nahrada_za_km"]), 2)
-        naklady_ubytovanie = round(ubyt_val, 2)
-        hodnota_casu_cesta = round(hod_cesta * sadzba_cesta, 2)
-        naklady_spolu = round(naklady_km + naklady_ubytovanie + _num(naklady_pravidla.get("stravne"), 0.0), 2)
-        spolu_hodiny = max(hod + hod_cesta, 0.5)
-        cisty_vynos = round(odmena_val - naklady_spolu, 2) if odmena_val > 0 else 0.0
-        realny_hod_vynos = round(cisty_vynos / spolu_hodiny, 2) if odmena_val > 0 else 0.0
+        _ = sadzba_cesta
+        naklady_palivo = float(ekonomika["naklad_km"])
+        naklady_km = naklady_palivo
+        naklady_ubytovanie = float(ekonomika["ubytovanie"])
+        hodnota_casu_cesta = float(ekonomika["hodnota_casu_cesta"])
+        naklady_spolu = float(ekonomika["priame_naklady"])
+        spolu_hodiny = float(ekonomika["menovatel_hodin"])
+        cisty_vynos = float(ekonomika["cisty_vynos"]) if odmena_val > 0 else 0.0
+        realny_hod_vynos = float(ekonomika["realny_hod_vynos"]) if odmena_val > 0 else 0.0
         if KONTROLA_MIN_HODINOVEHO_VYNOSU:
             odporucany_doplatok = (
-                round(max(0.0, (min_vynos * spolu_hodiny) - cisty_vynos), 2) if odmena_val > 0 else 0.0
+                round(max(0.0, (min_vynos * spolu_hodiny) - (cisty_vynos - hodnota_casu_cesta)), 2) if odmena_val > 0 else 0.0
             )
             if odmena_val > 0 and realny_hod_vynos < min_vynos:
                 warnings.append(

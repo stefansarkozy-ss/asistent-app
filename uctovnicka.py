@@ -18,6 +18,7 @@ from pravidla import (
     minuty_jazdy,
     sadzba_za_hodinu,
     stravne_za_cas,
+    vypocitaj_spolocnu_ekonomiku,
 )
 
 
@@ -136,15 +137,27 @@ def vypocitaj_vyuctovanie(obj: dict[str, Any] | None) -> dict[str, Any]:
         if sprava_km not in upozornenia_km:
             upozornenia_km.append(sprava_km)
     else:
-        cestovne_naklady = round(km * sadzba_km, 2)
         hodiny_cesty = round(minuty_jazdy(km) / 60.0, 2)
     hodiny_pre_diety = max(0.0, _cislo(_prve_neprazdne(obj, "hodiny_mimo", "hodiny_diety"), 0.0))
     if hodiny_pre_diety <= 0.0:
         hodiny_pre_diety = round(hodiny + hodiny_cesty, 2)
     diety = round(float(stravne_za_cas(kod, hodiny_pre_diety)), 2)
 
-    celkom = round(cena_sluzby + cestovne_naklady + diety, 2)
-    hodinovy_vynos = round(cena_sluzby / hodiny, 2) if hodiny > 0.0 else 0.0
+    ekonomika = vypocitaj_spolocnu_ekonomiku(
+        krajina=kod,
+        suma_sluzby=cena_sluzby,
+        hodiny_sluzby=hodiny,
+        hodiny_cesty=hodiny_cesty,
+        kilometre_spolu=0.0 if km_chyba else km,
+        ubytovanie=_cislo(_prve_neprazdne(obj, "ubytovanie"), 0.0),
+        korekcia=_cislo(_prve_neprazdne(obj, "korekcia"), 0.0),
+        spotreba_l_100km=_prve_neprazdne(obj, "spotreba_l_100km", "spotreba"),
+        cena_paliva=_prve_neprazdne(obj, "cena_paliva"),
+        palivovy_rezim=True,
+    )
+    cestovne_naklady = float(ekonomika["naklad_km"])
+    celkom = float(ekonomika["celkova_suma"])
+    hodinovy_vynos = float(ekonomika["realny_hod_vynos"])
     hodinovy_vynos_eur = _na_eur(hodinovy_vynos, mena)
     min_vynos_eur = float(MIN_HODINOVY_VYNOS_EUR or 50.0)
 

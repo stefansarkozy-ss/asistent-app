@@ -482,14 +482,14 @@ def skontroluj_kolizie_v_kalendari(
             cur = conn.cursor()
             rows = cur.execute(
                 """
-                SELECT organizacia, sluzba, odchod_cas, zaciatok_cas, koniec_cas
+                SELECT organizacia, sluzba, odchod_cas, zaciatok_cas, koniec_cas, gcal_event_id, sync_stav
                 FROM gcal_vazby
                 WHERE datum_akcie = ?
                   AND sync_stav IN ('SYNCHRONIZOVANE', 'CAKA_NA_PRIHLASENIE', 'PRIPRAVENE')
                 """,
                 (d_iso,),
             ).fetchall()
-            for org_v, sluz_v, odch_v, zac_v, kon_v in rows:
+            for org_v, sluz_v, odch_v, zac_v, kon_v, event_v, stav_v in rows:
                 od_c = str(odch_v or zac_v or "09:00")[:5]
                 do_c = str(kon_v or "11:00")[:5]
                 try:
@@ -500,12 +500,18 @@ def skontroluj_kolizie_v_kalendari(
                         _zostav_iso_cas(d_iso, do_c, krajina=krajina_norm)
                     ).astimezone(tz)
                     if v_s < req_end and v_e > req_start:
+                        event_id = str(event_v or "").strip()
+                        stav = str(stav_v or "").strip()
+                        lokalna_caka = (not event_id) or stav == "CAKA_NA_PRIHLASENIE"
                         kolizie.append(
                             {
                                 "zdroj": "Lokálna DB (gcal_vazby)",
                                 "nazov": f"{sluz_v or 'Výjazd'} – {org_v or ''}".strip(" –"),
                                 "od": v_s.strftime("%H:%M"),
                                 "do": v_e.strftime("%H:%M"),
+                                "sync_stav": stav,
+                                "gcal_event_id": event_id,
+                                "lokalna_caka": lokalna_caka,
                             }
                         )
                 except Exception:
@@ -516,7 +522,7 @@ def skontroluj_kolizie_v_kalendari(
     gcal_kolizie = [k for k in kolizie if str(k.get("zdroj") or "") == "Google Kalendár"]
     lokalne_kolizie = [k for k in kolizie if str(k.get("zdroj") or "") != "Google Kalendár"]
     return {
-        "ma_koliziu": len(kolizie) > 0,
+        "ma_koliziu": len(gcal_kolizie) > 0,
         "ma_koliziu_gcal": len(gcal_kolizie) > 0,
         "ma_koliziu_db": len(lokalne_kolizie) > 0,
         "pocet": len(kolizie),
@@ -881,7 +887,7 @@ def odosli_udalost_s_kontrolou(
             krajina_kod=krajina_clean,
             buffer_minut=buffer_minut,
         )
-        if kol_res.get("ma_koliziu") and not potvrdenie_kolizie:
+        if (kol_res.get("ma_koliziu_gcal") or kol_res.get("ma_koliziu_db")) and not potvrdenie_kolizie:
             kol_popis = ", ".join(
                 f"{k.get('zdroj')}: {k.get('nazov')} ({k.get('od')}–{k.get('do')})"
                 for k in (kol_res.get("kolizie") or [])

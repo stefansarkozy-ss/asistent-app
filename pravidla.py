@@ -862,6 +862,110 @@ def vypocitaj_naklady(
     }
 
 
+MENOVATEL_HODINOVEHO_VYNOSU = "sluzba"
+
+
+def sadzba_cesty_za_hodinu(krajina: Any) -> float:
+    """Sadzba času cesty v mene krajiny: 25 €/h SR, 625 Kč/h ČR."""
+    kod = kod_krajiny(krajina)
+    return float(LEGISLATIVA.get(kod, LEGISLATIVA["SR"]).get("sadzba_cesta_hod") or SADZBA_CAS_CESTY_EUR)
+
+
+def cena_nafty_pre_krajinu(krajina: Any) -> float:
+    kod = kod_krajiny(krajina)
+    return float(LEGISLATIVA.get(kod, LEGISLATIVA["SR"]).get("phm_nafta") or PREDVOLENA_CENA_NAFTY_EUR)
+
+
+def vypocitaj_spolocnu_ekonomiku(
+    krajina: Any,
+    suma_sluzby: Any,
+    hodiny_sluzby: Any,
+    hodiny_cesty: Any,
+    kilometre_spolu: Any,
+    ubytovanie: Any = 0.0,
+    korekcia: Any = 0.0,
+    spotreba_l_100km: Any = None,
+    cena_paliva: Any = None,
+    palivovy_rezim: bool = True,
+) -> dict[str, Any]:
+    """
+    Jednotný prepočet Spolu, Cesta, Km, priamych nákladov, čistého výnosu
+    a reálneho hodinového výnosu.
+
+    Palivový režim: nafta 8,3 l/100 km, 1,80 €/l SR, 45 Kč/l ČR.
+    Menovateľ reálneho hodinového výnosu: len čas služby.
+    Hodnota času cesty sa od čistého výnosu odpočítava rovnako vo všetkých moduloch.
+    Pri 0 km sa čas cesty ani náklad km nedopočítavajú z časového okna.
+    """
+    kod = kod_krajiny(krajina)
+    info = LEGISLATIVA.get(kod, LEGISLATIVA["SR"])
+    hod_sl = max(0.0, _cislo(hodiny_sluzby, 0.0))
+    km = max(0.0, _cislo(kilometre_spolu, 0.0))
+    km_chyba = km <= 0.0
+    hod_cs = 0.0 if km_chyba else max(0.0, _cislo(hodiny_cesty, 0.0))
+    ubyt = max(0.0, _cislo(ubytovanie, 0.0))
+    kor = _cislo(korekcia, 0.0)
+    sluzba = max(0.0, _cislo(suma_sluzby, 0.0))
+    spotreba = max(
+        0.0,
+        _cislo(
+            PREDVOLENA_SPOTREBA if spotreba_l_100km is None else spotreba_l_100km,
+            PREDVOLENA_SPOTREBA,
+        ),
+    )
+    cena_l = max(
+        0.0,
+        _cislo(
+            cena_nafty_pre_krajinu(kod) if cena_paliva is None else cena_paliva,
+            cena_nafty_pre_krajinu(kod),
+        ),
+    )
+    sadzba_cesta = sadzba_cesty_za_hodinu(kod)
+    naklad_km = 0.0
+    if not km_chyba:
+        if palivovy_rezim and spotreba > 0.0 and cena_l > 0.0:
+            naklad_km = round((km / 100.0) * spotreba * cena_l, 2)
+        else:
+            naklad_km = round(km * _cislo(info.get("nahrada_za_km"), 0.0), 2)
+    suma_cesta = round(hod_cs * sadzba_cesta, 2)
+    spolu = round(sluzba + suma_cesta + naklad_km + ubyt + kor, 2)
+    priame = round(naklad_km + ubyt, 2)
+    cisty = round(spolu - priame, 2)
+    hodnota_cesty = suma_cesta
+    if hod_sl > 0.0:
+        realny = round((cisty - hodnota_cesty) / hod_sl, 2)
+    else:
+        realny = 0.0
+    return {
+        "krajina": kod,
+        "mena": info["mena"],
+        "symbol": info["symbol"],
+        "hodiny_sluzby": hod_sl,
+        "hodiny_cesty": hod_cs,
+        "kilometre_spolu": km,
+        "km_chyba": km_chyba,
+        "spotreba_l_100km": spotreba,
+        "cena_paliva": cena_l,
+        "sadzba_cesta_hod": sadzba_cesta,
+        "suma_sluzby": round(sluzba, 2),
+        "suma_cesta": suma_cesta,
+        "naklad_km": naklad_km,
+        "suma_km": naklad_km,
+        "ubytovanie": round(ubyt, 2),
+        "korekcia": round(kor, 2),
+        "spolu": spolu,
+        "celkova_suma": spolu,
+        "priame_naklady": priame,
+        "priame_naklady_spolu": priame,
+        "cisty_vynos": cisty,
+        "hodnota_casu_cesta": hodnota_cesty,
+        "realny_hod_vynos": realny,
+        "menovatel_hodin": hod_sl,
+        "menovatel_typ": MENOVATEL_HODINOVEHO_VYNOSU,
+        "palivovy_rezim": bool(palivovy_rezim),
+    }
+
+
 def je_krizovy_text(text: str | None) -> bool:
     norm = bez_diakritiky(text)
     if not norm:

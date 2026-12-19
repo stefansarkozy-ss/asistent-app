@@ -33,8 +33,10 @@ from pravidla import (
     kod_krajiny,
     peniaze,
     rozpoznej_kontext_lokality,
+    sadzba_cesty_za_hodinu,
     sadzba_za_hodinu,
     vypocitaj_naklady,
+    vypocitaj_spolocnu_ekonomiku,
 )
 from sekretarka import RYCHLE_SABLONY, extrahuj_objednavku, simuluj_objednavku, simuluj_zo_sablony
 from validator import skontroluj_objednavku
@@ -604,14 +606,25 @@ def _vypocitaj_kompletny_balík_sum(
         ),
         2,
     )
-    suma_km = _vypocitaj_naklad_km_z_paliva(km_c, spotreba_l_100km, cena_paliva)
-    sadzba_cesta_h = _cislo(
-        LEGISLATIVA.get(kraj, {}).get("sadzba_cesta_h")
-        or LEGISLATIVA.get(kraj, {}).get("cesta_sadzba"),
-        15.0 if kraj == "SR" else 350.0,
+    ekonomika = vypocitaj_spolocnu_ekonomiku(
+        krajina=kraj,
+        suma_sluzby=suma_sluzba,
+        hodiny_sluzby=sum(
+            max(0.0, _cislo(hod, 0.0))
+            for naz, hod, _sadzba in polozky_s_hodinami_a_sadzbou
+            if str(naz or "").strip() and str(naz or "").strip() not in PRAZDNE_SLUZBY
+        ),
+        hodiny_cesty=cesta_c,
+        kilometre_spolu=km_c,
+        ubytovanie=ubyt_c,
+        spotreba_l_100km=spotreba_l_100km,
+        cena_paliva=cena_paliva,
+        palivovy_rezim=True,
     )
-    suma_cesta = round(cesta_c * sadzba_cesta_h, 2)
-    celkova_suma = round(suma_sluzba + suma_cesta + suma_km + ubyt_c, 2)
+    suma_km = float(ekonomika["suma_km"])
+    suma_cesta = float(ekonomika["suma_cesta"])
+    celkova_suma = float(ekonomika["celkova_suma"])
+    _ = sadzba_cesty_za_hodinu(kraj)
 
     return {
         "krajina": kraj,
@@ -621,6 +634,7 @@ def _vypocitaj_kompletny_balík_sum(
         "suma_km": suma_km,
         "suma_ubytovanie": round(ubyt_c, 2),
         "celkova_suma": celkova_suma,
+        "ekonomika": ekonomika,
     }
 
 
@@ -1822,6 +1836,21 @@ elif diag_view == "gcal":
             except Exception:
                 pocet_vazieb = 0
         st.metric("Lokálna DB (`gcal_vazby`)", int(pocet_vazieb or 0))
+        try:
+            with get_connection() as conn:
+                caka = conn.execute(
+                    """
+                    SELECT COUNT(*) FROM gcal_vazby
+                    WHERE sync_stav = 'CAKA_NA_PRIHLASENIE'
+                      AND TRIM(COALESCE(gcal_event_id, '')) = ''
+                    """
+                ).fetchone()[0]
+            st.caption(
+                f"Lokálna DB: {int(caka or 0)} väzieb so stavom CAKA_NA_PRIHLASENIE a prázdnym gcal_event_id. "
+                "Tieto riadky nie sú kolíziou Google Kalendára."
+            )
+        except Exception:
+            pass
     except Exception:
         st.info("Lokálne kalendárové väzby sa nepodarilo načítať.")
     st.info("Google Kalendár: zápis je v tomto režime vypnutý (`dry_run=True`, `schvalene_clovekom=False`).")
@@ -2339,7 +2368,7 @@ elif "Veliteľský mostík" in menu:
             {},
             datum_str=cmd_datum.strftime("%Y-%m-%d"),
             sluzba_typ=_zakladna_sluzba_pre_cennik(sluzba_kombi),
-            suma_eur=celkova_suma_balika,
+            suma_eur=round(float(balík["suma_sluzba"]) + float(form_korekcia), 2),
             hodiny_sluzba=spolu_hodiny,
             hodiny_cesta=form_cesta_pre_vypocet,
             km=km_spolu_efektivne,
