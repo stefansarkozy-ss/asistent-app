@@ -111,6 +111,13 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+if "gcal_write_enabled" not in st.session_state:
+    st.session_state["gcal_write_enabled"] = False
+if "gcal_dry_run" not in st.session_state:
+    st.session_state["gcal_dry_run"] = True
+if "gcal_schvalene_clovekom" not in st.session_state:
+    st.session_state["gcal_schvalene_clovekom"] = False
+
 st.markdown(
     """
     <style>
@@ -1250,7 +1257,9 @@ def _spusti_retazec_objednavky(
     if parsed_z_textu is not None:
         obj["datum"] = parsed_z_textu.isoformat()
         obj["datum_akcie"] = parsed_z_textu.isoformat()
-    obj["schvalene_clovekom"] = False
+    zapis_povoleny = _gcal_jednorazovy_zapis_povoleny()
+    obj["schvalene_clovekom"] = True if zapis_povoleny else False
+    obj["gcal_write_enabled"] = True if zapis_povoleny else False
     validacia = skontroluj_objednavku(obj)
     zona = str(validacia.get("zona") or "ORANŽOVÁ")
     if validacia.get("kompletna") is not True:
@@ -1275,9 +1284,13 @@ def _spusti_retazec_objednavky(
     else:
         kroky[2] = _krok_retazca("Vyúčtovanie", "hotovo", "Suma je spočítaná.")
 
-    obj = naplanuj_a_zapis(obj, dry_run=True)
+    obj = naplanuj_a_zapis(obj, dry_run=not zapis_povoleny)
+    if zapis_povoleny:
+        _obnov_bezpecny_gcal_rezim()
     dispecing = obj.get("dispecing") if isinstance(obj.get("dispecing"), dict) else {}
-    if dispecing.get("ok") is True and dispecing.get("zapisane_do_kalendara") is not True:
+    if dispecing.get("zapisane_do_kalendara") is True:
+        kroky[3] = _krok_retazca("Dispečing", "hotovo", "Udalosť bola zapísaná do Google Kalendára.")
+    elif dispecing.get("ok") is True and dispecing.get("zapisane_do_kalendara") is not True:
         kroky[3] = _krok_retazca("Dispečing", "hotovo", "Termín je navrhnutý, kalendár ostáva bez zápisu.")
     else:
         kroky[3] = _krok_retazca(
@@ -1324,7 +1337,32 @@ def _spusti_retazec_objednavky(
     return vysledok
 
 
+def _gcal_jednorazovy_zapis_povoleny() -> bool:
+    return (
+        st.session_state.get("gcal_write_enabled") is True
+        and st.session_state.get("gcal_dry_run") is False
+        and st.session_state.get("gcal_schvalene_clovekom") is True
+    )
+
+
+def _obnov_bezpecny_gcal_rezim() -> None:
+    st.session_state["gcal_write_enabled"] = False
+    st.session_state["gcal_dry_run"] = True
+    st.session_state["gcal_dry_run_ui"] = True
+    st.session_state["gcal_schvalene_clovekom"] = False
+    try:
+        neuro.obnov_bezpecny_gcal_rezim()
+    except Exception:
+        pass
+
+
 def _vykresli_stavovy_pas() -> None:
+    if _gcal_jednorazovy_zapis_povoleny():
+        st.markdown(
+            "**feat/dispatch-evolve-v4-v5**  ·  **JEDNORAZOVÝ GCAL ZÁPIS**  ·  "
+            "`gcal_write_enabled=True`  ·  `dry_run=False`  ·  `schvalene_clovekom=True`"
+        )
+        return
     st.markdown(
         "**feat/dispatch-evolve-v4-v5**  ·  **DRY-RUN**  ·  kalendár chránený  ·  "
         "`schvalene_clovekom=False`"
@@ -1853,7 +1891,23 @@ elif diag_view == "gcal":
             pass
     except Exception:
         st.info("Lokálne kalendárové väzby sa nepodarilo načítať.")
-    st.info("Google Kalendár: zápis je v tomto režime vypnutý (`dry_run=True`, `schvalene_clovekom=False`).")
+    st.info("Google Kalendár: predvolený zápis je vypnutý (`dry_run=True`, `schvalene_clovekom=False`).")
+    st.caption("Jednorazový zápis vyžaduje `gcal_write_enabled=True`, `dry_run=False` a `schvalene_clovekom=True`. Väzby id 1 a id 3 ostávajú chránené.")
+    c_gcal_1, c_gcal_2, c_gcal_3 = st.columns(3)
+    with c_gcal_1:
+        st.checkbox("gcal_write_enabled", key="gcal_write_enabled")
+    with c_gcal_2:
+        dry_run_ui = st.checkbox("dry_run", value=bool(st.session_state.get("gcal_dry_run", True)), key="gcal_dry_run_ui")
+        st.session_state["gcal_dry_run"] = bool(dry_run_ui)
+    with c_gcal_3:
+        st.checkbox("schvalene_clovekom", key="gcal_schvalene_clovekom")
+    if st.button("Obnoviť bezpečný DRY-RUN", key="btn_gcal_obnov_dry_run"):
+        _obnov_bezpecny_gcal_rezim()
+        st.rerun()
+    if _gcal_jednorazovy_zapis_povoleny():
+        st.warning("Jednorazový zápis je dočasne povolený. Po najbližšom zápise sa režim vráti na DRY-RUN.")
+    else:
+        st.caption("Aplikácia ostáva v bezpečnom DRY-RUN, kým všetky tri poistky nie sú zapnuté naraz.")
 
 elif diag_view == "retazec":
     st.header("🔗 Reťazec objednávky")

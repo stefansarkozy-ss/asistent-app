@@ -66,6 +66,38 @@ except Exception:
 
 SCOPES: list[str] = ["https://www.googleapis.com/auth/calendar"]
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CHRÁNENÉ_GCAL_VAZBY_ID = frozenset({1, 3})
+CHRÁNENÉ_GCAL_OKNA = (
+    {"id": 1, "organizacia": "trnava", "datum_akcie": "2026-12-23"},
+    {"id": 3, "organizacia": "piešťany", "datum_akcie": "2026-12-28"},
+)
+
+
+def gcal_zapis_povoleny(
+    gcal_write_enabled: bool = False,
+    dry_run: bool = True,
+    schvalene_clovekom: bool = False,
+) -> bool:
+    """Riadený zápis platí len pri explicitnej trojici poistiek."""
+    return gcal_write_enabled is True and dry_run is False and schvalene_clovekom is True
+
+
+def _je_chranene_gcal_okno(
+    organizacia: Any = "",
+    datum_akcie: Any = "",
+    vazba_id: Any = None,
+) -> bool:
+    try:
+        if vazba_id is not None and int(vazba_id) in CHRÁNENÉ_GCAL_VAZBY_ID:
+            return True
+    except (TypeError, ValueError):
+        pass
+    org = str(organizacia or "").strip().lower()
+    datum = _normalizuj_datum_iso(str(datum_akcie or "")) if str(datum_akcie or "").strip() else ""
+    for okno in CHRÁNENÉ_GCAL_OKNA:
+        if datum == okno["datum_akcie"] and okno["organizacia"] in org:
+            return True
+    return False
 
 
 def _osviez_cache_ak_existuje() -> None:
@@ -277,11 +309,11 @@ def _ziskaj_gcal_sluzbu(allow_interactive_auth: bool = False) -> tuple[Any | Non
 
     token_path = _najdi_subor(
         "ETIEN_GCAL_TOKEN_JSON",
-        ["credentials/token.json", "token.json", "gcal_token.json"],
+        ["credentials/token.json", "token.json", "gcal_token.json", "moduly/token.json"],
     ) or os.path.join(BASE_DIR, "token.json")
     creds_path = _najdi_subor(
         "ETIEN_GCAL_CREDENTIALS_JSON",
-        ["credentials/credentials.json", "credentials.json"],
+        ["credentials/credentials.json", "credentials.json", "moduly/credentials.json"],
     )
 
     creds: Credentials | None = None
@@ -371,9 +403,17 @@ def _uloz_alebo_aktualizuj_vazbu(
     init_gcal_db()
     teraz_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     krajina_norm = _normalizuj_krajinu(krajina, f"{organizacia} {miesto}")
+    if _je_chranene_gcal_okno(organizacia, datum_akcie):
+        return
     try:
         with get_connection() as conn:
             cur = conn.cursor()
+            existujuce = cur.execute(
+                "SELECT id, organizacia, datum_akcie FROM gcal_vazby WHERE dedup_key = ? LIMIT 1",
+                (dedup_key,),
+            ).fetchone()
+            if existujuce and _je_chranene_gcal_okno(existujuce[1], existujuce[2], existujuce[0]):
+                return
             cur.execute(
                 """
                 INSERT INTO gcal_vazby (
@@ -632,8 +672,27 @@ def _odosli_udalost_do_google_kalendara(
     odchod_str: str,
     popis: str,
     krajina_kod: str,
+    gcal_write_enabled: bool = False,
+    dry_run: bool = True,
+    schvalene_clovekom: bool = False,
 ) -> dict[str, Any]:
     """Zapíše alebo aktualizuje udalosť v Google Kalendári a uloží väzbu v gcal_vazby."""
+    if not gcal_zapis_povoleny(gcal_write_enabled, dry_run, schvalene_clovekom):
+        return {
+            "ok": False,
+            "blocked": True,
+            "status": "DRY_RUN",
+            "zapisane_do_kalendara": False,
+            "message": "Zápis do Google Kalendára je vypnutý (DRY-RUN / bez jednorazového povolenia).",
+        }
+    if _je_chranene_gcal_okno(organizacia or miesto, datum_str):
+        return {
+            "ok": False,
+            "blocked": True,
+            "status": "CHRÁNENÁ_VÄZBA",
+            "zapisane_do_kalendara": False,
+            "message": "Chránené väzby id 1 a id 3 sa automaticky neodosielajú ani neprepisujú.",
+        }
     init_gcal_db()
     calendar_id = str(os.getenv("ETIEN_GCAL_CALENDAR_ID") or "primary").strip() or "primary"
     org_clean = str(organizacia or miesto or "Partner").strip()
@@ -799,8 +858,29 @@ def odosli_udalost_s_kontrolou(
     kolizia_potvrdena: bool = False,
     kontrola_kolizii: bool = True,
     buffer_minut: int = 30,
+    gcal_write_enabled: bool = False,
+    dry_run: bool = True,
+    schvalene_clovekom: bool = False,
 ) -> dict[str, Any]:
     """Vyhodnotí pravidlá, kolízie a odošle udalosť do Google Kalendára."""
+    if not gcal_zapis_povoleny(gcal_write_enabled, dry_run, schvalene_clovekom):
+        return {
+            "ok": False,
+            "blocked": True,
+            "status": "DRY_RUN",
+            "zapisane_do_kalendara": False,
+            "reason": "dry_run",
+            "message": "Zápis do Google Kalendára je vypnutý (DRY-RUN / bez jednorazového povolenia).",
+        }
+    if _je_chranene_gcal_okno(organizacia or miesto, datum_str):
+        return {
+            "ok": False,
+            "blocked": True,
+            "status": "CHRÁNENÁ_VÄZBA",
+            "zapisane_do_kalendara": False,
+            "reason": "chranena_vazba",
+            "message": "Chránené väzby id 1 a id 3 sa automaticky neodosielajú ani neprepisujú.",
+        }
     init_gcal_db()
     calendar_id = str(os.getenv("ETIEN_GCAL_CALENDAR_ID") or "primary").strip() or "primary"
     org_clean = str(organizacia or miesto or "Partner").strip()
@@ -948,9 +1028,13 @@ def odosli_udalost_s_kontrolou(
         odchod_str=odch_clean,
         popis=popis,
         krajina_kod=krajina_clean,
+        gcal_write_enabled=gcal_write_enabled,
+        dry_run=dry_run,
+        schvalene_clovekom=schvalene_clovekom,
     )
     vysledok["dovody"] = dovody_vynimky
     vysledok["odporucania"] = odporucania
+    vysledok["zapisane_do_kalendara"] = bool(vysledok.get("ok") and str(vysledok.get("gcal_event_id") or "").strip())
     return vysledok
 
 
@@ -1051,7 +1135,7 @@ def zosynchronizuj_cakajuce_vazby(limit: int = 25) -> dict[str, Any]:
             cur = conn.cursor()
             rows = cur.execute(
                 """
-                SELECT zdroj_modul, zdroj_id, sluzba, organizacia, miesto, datum_akcie,
+                SELECT id, zdroj_modul, zdroj_id, sluzba, organizacia, miesto, datum_akcie,
                        zaciatok_cas, koniec_cas, odchod_cas, krajina
                 FROM gcal_vazby
                 WHERE sync_stav IN ('CAKA_NA_PRIHLASENIE', 'CHYBA_SYNCHRONIZACIE', 'PRIPRAVENE')
@@ -1062,18 +1146,20 @@ def zosynchronizuj_cakajuce_vazby(limit: int = 25) -> dict[str, Any]:
             ).fetchall()
             cakajuce = [
                 {
-                    "zdroj_modul": r[0],
-                    "zdroj_id": r[1],
-                    "sluzba": r[2],
-                    "organizacia": r[3],
-                    "miesto": r[4],
-                    "datum_akcie": r[5],
-                    "zaciatok_cas": r[6],
-                    "koniec_cas": r[7],
-                    "odchod_cas": r[8],
-                    "krajina": r[9],
+                    "id": r[0],
+                    "zdroj_modul": r[1],
+                    "zdroj_id": r[2],
+                    "sluzba": r[3],
+                    "organizacia": r[4],
+                    "miesto": r[5],
+                    "datum_akcie": r[6],
+                    "zaciatok_cas": r[7],
+                    "koniec_cas": r[8],
+                    "odchod_cas": r[9],
+                    "krajina": r[10],
                 }
                 for r in rows
+                if not _je_chranene_gcal_okno(r[4], r[6], r[0])
             ]
     except Exception as exc:
         return {"ok": False, "odoslane": 0, "message": f"Chyba pri čítaní čakajúcich väzieb: {exc}"}
@@ -1092,6 +1178,9 @@ def zosynchronizuj_cakajuce_vazby(limit: int = 25) -> dict[str, Any]:
             odchod_str=str(row.get("odchod_cas") or row.get("zaciatok_cas") or "09:00"),
             popis="Doplnené z frontu čakajúcich kalendárových väzieb.",
             krajina_kod=str(row.get("krajina") or "SR"),
+            gcal_write_enabled=False,
+            dry_run=True,
+            schvalene_clovekom=False,
         )
         if res.get("ok"):
             odoslane += 1

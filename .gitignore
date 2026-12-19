@@ -4,3 +4,7 @@ Archív/
 *.db
 *.zip
 moduly/__pycache__/
+credentials.json
+token.json
+gcal_token.json
+zalohy_db/

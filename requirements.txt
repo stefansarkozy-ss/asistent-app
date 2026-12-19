@@ -1,3 +1,6 @@
 streamlit
 pandas
 requests
+google-auth-oauthlib
+google-api-python-client
+google-auth

@@ -1,8 +1,8 @@
 # ==========================================
 # dispecer.py - DISPEČER (plánovanie a zápis)
 # Deterministický Python bez LLM a bez API kľúča.
-# Google Kalendár sa zapisuje iba pri dry_run=False a schvalene_clovekom is True.
-# Predvolený režim je dry_run=True. Modul nesiaha na asistent.db ani Archív/.
+# Google Kalendár sa zapisuje iba pri gcal_write_enabled is True, dry_run=False
+# a schvalene_clovekom is True. Predvolený režim je dry_run=True.
 # ==========================================
 
 from __future__ import annotations
@@ -170,7 +170,8 @@ def naplanuj_a_zapis(obj: dict[str, Any] | None, dry_run: bool = True) -> dict[s
 
     Bezpečnostná brzda:
     - dry_run=True (predvolené) nikdy nezapisuje do Google Kalendára
-    - zápis je povolený iba keď dry_run=False a schvalene_clovekom is True
+    - zápis je povolený iba keď gcal_write_enabled is True, dry_run=False
+      a schvalene_clovekom is True
     """
     if not isinstance(obj, dict):
         obj = {}
@@ -178,12 +179,15 @@ def naplanuj_a_zapis(obj: dict[str, Any] | None, dry_run: bool = True) -> dict[s
     plan = _priprav_plan(obj)
     schvalene = obj.get("schvalene_clovekom") is True
     dry_run_aktivny = dry_run is not False
+    gcal_write_enabled = obj.get("gcal_write_enabled") is True
 
     vysledok: dict[str, Any] = {
         "ok": False,
         "dry_run": dry_run_aktivny,
         "schvalene_clovekom": schvalene,
+        "gcal_write_enabled": gcal_write_enabled,
         "zapisane_do_kalendara": False,
+        "gcal_event_id": "",
         "plan": plan,
         "dovod": "",
         "trasa": plan.get("trasa"),
@@ -207,10 +211,46 @@ def naplanuj_a_zapis(obj: dict[str, Any] | None, dry_run: bool = True) -> dict[s
         obj["dispecing"] = vysledok
         return obj
 
-    # Izolovaný modul nesmie volať gcal_sync_modul, lebo ten zapisuje do asistent.db.
-    vysledok["dovod"] = (
-        "Aj po schválení ostáva zápis do kalendára vypnutý, "
-        "aby sa nemenila lokálna databáza ani archív."
+    if not gcal_write_enabled:
+        vysledok["dovod"] = "Jednorazový zápis vyžaduje gcal_write_enabled=True."
+        obj["dispecing"] = vysledok
+        return obj
+
+    try:
+        from moduly.gcal_sync_modul import odosli_udalost_s_kontrolou
+    except Exception as exc:
+        vysledok["dovod"] = f"Modul Google Kalendára sa nepodarilo načítať: {type(exc).__name__}."
+        obj["dispecing"] = vysledok
+        return obj
+
+    gcal_res = odosli_udalost_s_kontrolou(
+        zdroj_modul="dispecer",
+        zdroj_id=obj.get("id") if isinstance(obj.get("id"), int) else None,
+        sluzba=str(plan.get("sluzba") or "Služba"),
+        organizacia=str(plan.get("partner") or ""),
+        miesto=str(plan.get("miesto") or plan.get("partner") or ""),
+        datum_str=str(plan.get("datum") or ""),
+        zaciatok_str=str(plan.get("zaciatok") or "09:00"),
+        koniec_str=str(plan.get("koniec") or "15:00"),
+        odchod_str=str(obj.get("odchod") or plan.get("zaciatok") or "09:00"),
+        popis=str(obj.get("poznamka") or plan.get("nazov_udalosti") or ""),
+        krajina_kod=str(plan.get("krajina") or "SR"),
+        vyzaduje_vynimku=bool(obj.get("vyzaduje_vynimku")),
+        vynimka_potvrdena=bool(obj.get("vynimka_potvrdena")),
+        kolizia_potvrdena=bool(obj.get("kolizia_potvrdena")),
+        gcal_write_enabled=True,
+        dry_run=False,
+        schvalene_clovekom=True,
+    )
+    event_id = str(gcal_res.get("gcal_event_id") or "").strip()
+    zapisane = bool(gcal_res.get("ok") is True and event_id)
+    vysledok["ok"] = True
+    vysledok["gcal_event_id"] = event_id
+    vysledok["zapisane_do_kalendara"] = zapisane
+    vysledok["gcal_status"] = gcal_res.get("status")
+    vysledok["dovod"] = str(
+        gcal_res.get("message")
+        or ("Udalosť bola zapísaná do Google Kalendára." if zapisane else "Zápis do Google Kalendára sa nepodaril.")
     )
     obj["dispecing"] = vysledok
     return obj

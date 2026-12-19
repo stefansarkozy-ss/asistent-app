@@ -262,7 +262,39 @@ class EtienNeurosytemConductor:
         self.vstup_brana_err = ""
         self.gcal_modul = None
         self.gcal_modul_err = ""
+        self.gcal_write_enabled = False
+        self.gcal_dry_run = True
+        self.gcal_schvalene_clovekom = False
         self.partner_memory = self._nacitaj_partner_pamet()
+
+    def obnov_bezpecny_gcal_rezim(self) -> dict[str, bool]:
+        """Predvolený bezpečný režim: DRY-RUN, bez schválenia a bez zápisu."""
+        self.gcal_write_enabled = False
+        self.gcal_dry_run = True
+        self.gcal_schvalene_clovekom = False
+        return {
+            "gcal_write_enabled": False,
+            "dry_run": True,
+            "schvalene_clovekom": False,
+        }
+
+    def povol_gcal_zapis_jednorazovo(self) -> dict[str, bool]:
+        """Jednorazové povolenie zápisu. Ďalší beh musí znova začať v DRY-RUN."""
+        self.gcal_write_enabled = True
+        self.gcal_dry_run = False
+        self.gcal_schvalene_clovekom = True
+        return {
+            "gcal_write_enabled": True,
+            "dry_run": False,
+            "schvalene_clovekom": True,
+        }
+
+    def gcal_zapis_je_povoleny(self) -> bool:
+        return (
+            self.gcal_write_enabled is True
+            and self.gcal_dry_run is False
+            and self.gcal_schvalene_clovekom is True
+        )
 
     @staticmethod
     def _platne_id(val: Any) -> int | None:
