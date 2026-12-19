@@ -502,7 +502,7 @@ def skontroluj_kolizie_v_kalendari(
                     if v_s < req_end and v_e > req_start:
                         kolizie.append(
                             {
-                                "zdroj": "gcal_vazby",
+                                "zdroj": "Lokálna DB (gcal_vazby)",
                                 "nazov": f"{sluz_v or 'Výjazd'} – {org_v or ''}".strip(" –"),
                                 "od": v_s.strftime("%H:%M"),
                                 "do": v_e.strftime("%H:%M"),
@@ -513,7 +513,16 @@ def skontroluj_kolizie_v_kalendari(
     except Exception:
         pass
 
-    return {"ma_koliziu": len(kolizie) > 0, "pocet": len(kolizie), "kolizie": kolizie}
+    gcal_kolizie = [k for k in kolizie if str(k.get("zdroj") or "") == "Google Kalendár"]
+    lokalne_kolizie = [k for k in kolizie if str(k.get("zdroj") or "") != "Google Kalendár"]
+    return {
+        "ma_koliziu": len(kolizie) > 0,
+        "ma_koliziu_gcal": len(gcal_kolizie) > 0,
+        "ma_koliziu_db": len(lokalne_kolizie) > 0,
+        "pocet": len(kolizie),
+        "kolizie": kolizie,
+        "gcal_dostupny": service is not None,
+    }
 
 
 def _vyhodnot_kalendarove_pravidla(
@@ -874,9 +883,18 @@ def odosli_udalost_s_kontrolou(
         )
         if kol_res.get("ma_koliziu") and not potvrdenie_kolizie:
             kol_popis = ", ".join(
-                f"{k.get('nazov')} ({k.get('od')}–{k.get('do')})"
+                f"{k.get('zdroj')}: {k.get('nazov')} ({k.get('od')}–{k.get('do')})"
                 for k in (kol_res.get("kolizie") or [])
             )
+            if kol_res.get("ma_koliziu_gcal"):
+                kol_sprava = f"Zistená kolízia v Google Kalendári ({kol_popis}). Potvrďte výnimku alebo upravte čas."
+                kol_titulok = f"Kolízia v Google Kalendári ({org_clean})"
+            else:
+                kol_sprava = (
+                    f"Zistená kolízia v lokálnej DB, nie v Google Kalendári ({kol_popis}). "
+                    "Potvrďte výnimku alebo upravte čas."
+                )
+                kol_titulok = f"Kolízia v lokálnej DB ({org_clean})"
             _uloz_alebo_aktualizuj_vazbu(
                 dedup_key=dedup_key,
                 gcal_event_id="",
@@ -895,9 +913,9 @@ def odosli_udalost_s_kontrolou(
             )
             _zapis_notifikaciu_gcal(
                 zona="ORANŽOVÁ",
-                typ_udalosti="KOLÍZIA GCAL",
-                titulok=f"Kolízia v kalendári ({org_clean})",
-                sprava=f"{datum_clean} | Zistená kolízia: {kol_popis}",
+                typ_udalosti="KOLÍZIA GCAL" if kol_res.get("ma_koliziu_gcal") else "KOLÍZIA LOKALNA DB",
+                titulok=kol_titulok,
+                sprava=f"{datum_clean} | {kol_sprava}",
                 zdroj_id=zdroj_id,
             )
             return {
@@ -909,7 +927,7 @@ def odosli_udalost_s_kontrolou(
                 "odporucania": odporucania,
                 "dedup_key": dedup_key,
                 "url": gcal_url,
-                "message": f"Zistená kolízia v kalendári ({kol_popis}). Potvrďte výnimku alebo upravte čas.",
+                "message": kol_sprava,
             }
 
     vysledok = _odosli_udalost_do_google_kalendara(

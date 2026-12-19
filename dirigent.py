@@ -24,6 +24,7 @@ from pravidla import (
     KURZ_EUR_CZK,
     LEGISLATIVA,
     MAX_DENNY_LIMIT_HODIN,
+    KONTROLA_MIN_HODINOVEHO_VYNOSU,
     MIN_HODINOVY_VYNOS_EUR,
     SADZBA_CAS_CESTY_EUR,
     ZONA_CERVENA,
@@ -254,14 +255,12 @@ class EtienNeurosytemConductor:
 
     def __init__(self) -> None:
         self.last_io_error: str = ""
-        try:
-            init_all_tables()
-        except Exception as e:
-            self.last_io_error = f"DB init: {type(e).__name__}: {e}"
-
         self.validator = EtienAsistentValidator()
-        self.vstup_brana, self.vstup_brana_err = bezpecne_nacitaj_modul("moduly.vstup_brana")
-        self.gcal_modul, self.gcal_modul_err = bezpecne_nacitaj_modul("moduly.gcal_sync_modul")
+        # Skryté moduly sa nenačítavajú pri štarte, aby nespúšťali tiché zápisy.
+        self.vstup_brana = None
+        self.vstup_brana_err = ""
+        self.gcal_modul = None
+        self.gcal_modul_err = ""
         self.partner_memory = self._nacitaj_partner_pamet()
 
     @staticmethod
@@ -275,6 +274,44 @@ class EtienNeurosytemConductor:
             return iv if iv > 0 else None
         except Exception:
             return None
+
+    @staticmethod
+    def _text_zaznamu_dopytu(r: Any) -> str:
+        casti: list[str] = []
+        for kluc in ("stav", "poznamka", "zdrojovy_text", "text", "predmet", "sluzby", "miesto"):
+            try:
+                hodnota = r.get(kluc) if hasattr(r, "get") else None
+            except Exception:
+                hodnota = None
+            if hodnota is not None:
+                casti.append(str(hodnota))
+        return " ".join(casti)
+
+    def _je_dry_run_alebo_rozpracovany(self, r: Any) -> bool:
+        """Rozpracovaný, testovací alebo DRY-RUN návrh nie je reálne schválený výjazd."""
+        stav = str((r.get("stav") if hasattr(r, "get") else "") or "").upper()
+        if any(znacka in stav for znacka in ("DRY", "DRAFT", "NÁVRH", "NAVRH", "TEST", "SIMUL", "ROZPRAC", "HOLD")):
+            return True
+        text = self._text_zaznamu_dopytu(r).upper()
+        znacky = (
+            "DRY-RUN",
+            "DRY_RUN",
+            "DRY RUN",
+            "SIMULÁCIA",
+            "SIMULACIA",
+            "ŠABLÓNA",
+            "SABLONA",
+            "[TEST]",
+            "TESTOVAC",
+            "LIVE_DRY_RUN",
+        )
+        return any(znacka in text for znacka in znacky)
+
+    def _je_realne_schvaleny_vyjazd(self, r: Any) -> bool:
+        stav = str((r.get("stav") if hasattr(r, "get") else "") or "").upper()
+        if "SCHVÁLEN" not in stav and "SCHVALEN" not in stav:
+            return False
+        return not self._je_dry_run_alebo_rozpracovany(r)
 
     def _nacitaj_partner_pamet(self) -> dict:
         if os.path.exists(PARTNER_MEMORY_FILE):
@@ -558,7 +595,7 @@ class EtienNeurosytemConductor:
                     dalsie_miesta.extend(miesta_den)
                     if miesta_den:
                         navrhy.append(
-                            f"V rovnaký deň ({dt_target}) už máte položku ({', '.join(sorted(set(miesta_den)))}) – zvážte spojenie ciest a prepojenie služieb v jednej trase."
+                            f"Lokálna DB (dopyty): v rovnaký deň ({dt_target}) už máte položku ({', '.join(sorted(set(miesta_den)))}) – zvážte spojenie ciest a prepojenie služieb v jednej trase."
                         )
                 n_low = (nove_miesto or "").strip().lower()
                 for _, r in df.iterrows():
@@ -567,7 +604,7 @@ class EtienNeurosytemConductor:
                     if m_low and n_low and len(m_low) >= 4 and len(n_low) >= 4 and (m_low[:5] in n_low or n_low[:5] in m_low):
                         dalsie_miesta.append(m_hist)
                         navrhy.append(
-                            f"V rovnakom týždni je už naplánovaný smer `{m_hist}` ({r.get('datum_akcie')}) – oplatí sa spojiť výjazdy a znížiť prejazdy/ubytovanie."
+                            f"Lokálna DB (dopyty): v rovnakom týždni je už naplánovaný smer `{m_hist}` ({r.get('datum_akcie')}) – oplatí sa spojiť výjazdy a znížiť prejazdy/ubytovanie."
                         )
         except Exception:
             pass
@@ -582,7 +619,6 @@ class EtienNeurosytemConductor:
         """Synchronizuje schválené dopyty bez fakturačného podkladu a čistí prázdne stavy."""
         fixes_report: dict[str, Any] = {"invoices_fixed": 0, "null_ids_repaired": 0, "status": "OPTIMAL"}
         try:
-            init_all_tables()
             repaired_cnt = self.repair_null_ids_db()
             fixes_report["null_ids_repaired"] = repaired_cnt
 
@@ -601,6 +637,8 @@ class EtienNeurosytemConductor:
                 )
 
                 for _, r in missing.iterrows():
+                    if not self._je_realne_schvaleny_vyjazd(r):
+                        continue
                     d_id = self._platne_id(r.get("id"))
                     kraj = kod_krajiny(r.get("krajina") or r.get("mena") or r.get("miesto"))
                     hlav = zostav_hlavicku_idoklady(kraj)
@@ -750,7 +788,7 @@ class EtienNeurosytemConductor:
             with db_spojenie() as conn:
                 missing = pd.read_sql(
                     """
-                    SELECT d.id, d.miesto, d.datum_akcie, d.celkova_suma, d.mena
+                    SELECT d.*
                     FROM dopyty d
                     LEFT JOIN vnutorne_faktury f ON d.id = f.dopyt_id
                     WHERE (UPPER(COALESCE(d.stav, '')) LIKE '%SCHVÁLENÉ%' OR UPPER(COALESCE(d.stav, '')) LIKE '%SCHVALENE%')
@@ -763,12 +801,28 @@ class EtienNeurosytemConductor:
                 oznacenie = f"#{d_id}" if d_id is not None else f"(bez ID #{int(idx) + 1})"
                 miesto_txt = str(r.get("miesto") or "").strip() or "Klient"
                 datum_txt = str(r.get("datum_akcie") or "").strip() or "neznámy dátum"
-                anomalies.append(
-                    {
-                        "typ": "CHÝBAJÚCA FAKTURÁCIA",
-                        "popis": f"Výjazd {oznacenie} ({miesto_txt}) zo dňa {datum_txt} je schválený, ale chýba fakturačný podklad!",
-                    }
-                )
+                if self._je_realne_schvaleny_vyjazd(r):
+                    anomalies.append(
+                        {
+                            "typ": "CHÝBAJÚCA FAKTURÁCIA",
+                            "blokuje": True,
+                            "popis": (
+                                f"Reálne schválený výjazd {oznacenie} ({miesto_txt}) zo dňa {datum_txt} "
+                                "nemá fakturačný podklad."
+                            ),
+                        }
+                    )
+                else:
+                    anomalies.append(
+                        {
+                            "typ": "DIAGNOSTIKA DRY-RUN",
+                            "blokuje": False,
+                            "popis": (
+                                f"Návrh {oznacenie} ({miesto_txt}) zo dňa {datum_txt} je rozpracovaný "
+                                "alebo testovací v DRY-RUN, preto sa neberie ako chýbajúci podklad reálneho výjazdu."
+                            ),
+                        }
+                    )
         except Exception:
             pass
         return anomalies
@@ -948,14 +1002,17 @@ class EtienNeurosytemConductor:
         cisty_vynos = round(suma_v_mene - priame_naklady_spolu, 2)
         celkove_hodiny = hod_sl + hod_cs
         realny_hod_vynos = round((cisty_vynos - hodnota_casu_cesta) / celkove_hodiny, 2) if celkove_hodiny > 0 else 0.0
-        odporucany_doplatok = _vypocitaj_odporucany_doplatok(
-            suma_v_mene=suma_v_mene,
-            priame_naklady_v_mene=priame_naklady_spolu,
-            hodiny_sluzba=hod_sl,
-            hodiny_cesta=hod_cs,
-            min_hod_vynos=min_vynos_v_mene,
-            sadzba_cesta_v_mene=sadzba_cesta_v_mene,
-        )
+        if KONTROLA_MIN_HODINOVEHO_VYNOSU:
+            odporucany_doplatok = _vypocitaj_odporucany_doplatok(
+                suma_v_mene=suma_v_mene,
+                priame_naklady_v_mene=priame_naklady_spolu,
+                hodiny_sluzba=hod_sl,
+                hodiny_cesta=hod_cs,
+                min_hod_vynos=min_vynos_v_mene,
+                sadzba_cesta_v_mene=sadzba_cesta_v_mene,
+            )
+        else:
+            odporucany_doplatok = 0.0
 
         val_audit = self._volaj_validator_audit(
             surovy_text=f"{partner_nazov} {sluzba_typ}".strip(),
@@ -1007,7 +1064,12 @@ class EtienNeurosytemConductor:
                 msg_min = f"Rozsah {hod_sl:.1f} h je pod denným minimom 4 hodiny pre UT–ŠT (ideál 5–8 h)."
                 if msg_min not in vynimky:
                     vynimky.append(msg_min)
-            if suma_v_mene > 0 and celkove_hodiny > 0 and realny_hod_vynos < min_vynos_v_mene:
+            if (
+                KONTROLA_MIN_HODINOVEHO_VYNOSU
+                and suma_v_mene > 0
+                and celkove_hodiny > 0
+                and realny_hod_vynos < min_vynos_v_mene
+            ):
                 msg_vyn = (
                     f"Reálny hodinový výnos ({peniaze(realny_hod_vynos, mena_vystupu)}/h) je pod cieľovou hranicou "
                     f"{peniaze(min_vynos_v_mene, mena_vystupu)}/h – odporúčaná úprava/doplatok: +{peniaze(odporucany_doplatok, mena_vystupu)}."

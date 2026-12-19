@@ -15,7 +15,7 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from databaze import get_connection, init_all_tables, vloz_dopyt
+from databaze import get_connection, vloz_dopyt
 from dirigent import (
     STAVY_DOPYTU,
     EtienNeurosytemConductor,
@@ -60,6 +60,7 @@ EVOLVE_KOREKCIA_KEY = "etien_evolve_korekcia"
 ETIEN_COMMAND_PREFILL_KEY = "etien_command_prefill"
 ETIEN_COMMAND_PREFILL_APPLIED_KEY = "etien_command_prefill_applied_sig"
 NAV_MENU_KEY = "etien_nav_menu"
+NAV_DIAG_KEY = "etien_diag_view"
 LAST_AUTO_PARTNER_SIG_KEY = "etien_last_auto_partner_sig"
 LAST_AUTO_PARTNER_INFO_KEY = "etien_last_auto_partner_info"
 CUSTOM_SERVICES_KEY = "etien_custom_services_list"
@@ -278,12 +279,6 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-try:
-    init_all_tables()
-except Exception:
-    pass
-
-
 # ==========================================
 # AUTOMATICKÁ & NADVÄZNÁ KNIHA JÁZD (DB VRSTVA)
 # ==========================================
@@ -402,14 +397,11 @@ def _bezpecne_nacitaj_modul(cesta: str):
         return None, f"{type(e).__name__}: {e}"
 
 
-dopyty_modul, _err_dopyty = _bezpecne_nacitaj_modul("moduly.dopyty_modul")
 vyjazd_modul, _err_vyjazd = _bezpecne_nacitaj_modul("moduly.vyjazd_modul")
 fakturacia_modul, _err_fakt = _bezpecne_nacitaj_modul("moduly.fakturacia_modul")
-vstup_brana_modul, _ = _bezpecne_nacitaj_modul("moduly.vstup_brana")
-gcal_sync_modul, _ = _bezpecne_nacitaj_modul("moduly.gcal_sync_modul")
 
-MODULY_OK = all(m is not None for m in (dopyty_modul, vyjazd_modul, fakturacia_modul))
-IMPORT_ERROR_MSG = "; ".join(x for x in (_err_dopyty, _err_vyjazd, _err_fakt) if x)
+MODULY_OK = all(m is not None for m in (vyjazd_modul, fakturacia_modul))
+IMPORT_ERROR_MSG = "; ".join(x for x in (_err_vyjazd, _err_fakt) if x)
 
 
 def _ziskaj_sluzby_moznosti() -> list[str]:
@@ -1608,9 +1600,12 @@ sys_warnings: list[str] = [str(w) for w in (watchdog.get("system_warnings") or [
 if getattr(neuro, "last_io_error", ""):
     sys_warnings.append(f"Diagnostika úložiska: {neuro.last_io_error}")
 
+anomalie_blokujuce = [
+    a for a in anomalies if (isinstance(a, dict) and a.get("blokuje", True)) or not isinstance(a, dict)
+]
 je_problem_na_pozadi = bool(
     (watchdog.get("system_healthy") is False)
-    or bool(anomalies)
+    or bool(anomalie_blokujuce)
     or bool(sys_warnings)
 )
 
@@ -1621,48 +1616,28 @@ st.sidebar.markdown("## 🧠 ETIEN AI DIRIGENT")
 
 if st.sidebar.button("🏠 Domov (Veliteľský mostík)", use_container_width=True, type="primary"):
     st.session_state[NAV_MENU_KEY] = "⚡ Veliteľský mostík (Dashboard)"
+    st.session_state[NAV_DIAG_KEY] = ""
     st.rerun()
-
-if je_problem_na_pozadi:
-    st.sidebar.markdown(
-        f"""
-        <div class="etien-sidebar-alert">
-            ⚠️ <strong>Pozor ({len(anomalies) + len(sys_warnings)} podnetov):</strong> vyžaduje sa kontrola na pozadí.
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-    if st.sidebar.button("⚡ Opraviť problémy na pozadí", use_container_width=True):
-        res = _bezpecne_volaj_dirigenta(neuro, "self_heal_and_optimize", {"status": "NEBOLO DOSTUPNÉ", "invoices_fixed": 0})
-        if not isinstance(res, dict):
-            res = {"status": "OK", "invoices_fixed": 0}
-        osviez_dirigent_cache()
-        if str(res.get("status", "")).startswith("CHYBA"):
-            st.sidebar.error(res["status"])
-        else:
-            st.sidebar.success(f"Opravené podklady: {res.get('invoices_fixed', 0)}")
-        st.rerun()
-
-active_gcal_mod = getattr(neuro, "gcal_modul", None) or gcal_sync_modul
-active_brana_mod = getattr(neuro, "vstup_brana", None) or vstup_brana_modul
 
 menu_moznosti = [
     "⚡ Veliteľský mostík (Dashboard)",
-    "🚗 Kniha jázd (Automatická)",
-    "🧬 Štatistický & Psychohygienický Radar",
-    "📥 Sondár (Inteligentný záchyt)",
     "🗺️ Dispečer (Trasy & SR/ČR)",
+    "🚗 Kniha jázd (Automatická)",
     "💶 Financmajster (Ekonomika)",
 ]
-if active_gcal_mod is not None and hasattr(active_gcal_mod, "render"):
-    menu_moznosti.append("🗓️ Google Kalendár")
-if active_brana_mod is not None and hasattr(active_brana_mod, "render"):
-    menu_moznosti.append("🚪 Vstupná brána (Médiá & GCal)")
 
 if NAV_MENU_KEY not in st.session_state or st.session_state[NAV_MENU_KEY] not in menu_moznosti:
     st.session_state[NAV_MENU_KEY] = menu_moznosti[0]
 
-menu = st.sidebar.radio("Pracovné sekcie:", menu_moznosti, key=NAV_MENU_KEY)
+def _on_hlavna_navigacia() -> None:
+    st.session_state[NAV_DIAG_KEY] = ""
+
+menu = st.sidebar.radio(
+    "Pracovné sekcie:",
+    menu_moznosti,
+    key=NAV_MENU_KEY,
+    on_change=_on_hlavna_navigacia,
+)
 
 st.sidebar.markdown("---")
 
@@ -1671,7 +1646,22 @@ km_jazdy_spolu = float(df_kj_side["km_spolu"].sum()) if (not df_kj_side.empty an
 w_status = psych_report.get("weekly", {}) if isinstance(psych_report, dict) else {}
 tyzden_h = _cislo(w_status.get("hodiny"), 0.0)
 
-with st.sidebar.expander("📊 Štatistiky & prehľad výkonu", expanded=False):
+with st.sidebar.expander("Nástroje / Diagnostika", expanded=False):
+    st.caption("Pomocné prehľady ostávajú mimo bežného dispečingu. Skryté moduly tu nič nezapisujú.")
+    if st.button("🧬 Radar (len čítanie)", use_container_width=True, key="btn_diag_radar"):
+        st.session_state[NAV_DIAG_KEY] = "radar"
+        st.rerun()
+    if st.button("📥 Sondár (stav)", use_container_width=True, key="btn_diag_sondar"):
+        st.session_state[NAV_DIAG_KEY] = "sondar"
+        st.rerun()
+    if st.button("🗓️ Google Kalendár (stav)", use_container_width=True, key="btn_diag_gcal"):
+        st.session_state[NAV_DIAG_KEY] = "gcal"
+        st.rerun()
+    if st.button("🚨 Samooprava a anomálie", use_container_width=True, key="btn_diag_samooprava"):
+        st.session_state[NAV_DIAG_KEY] = "samooprava"
+        st.rerun()
+
+    st.markdown("**Štatistiky & prehľad výkonu**")
     s_m1, s_m2 = st.columns(2)
     s_m1.metric("Všetky dopyty", metriky.get("pocet_vsetky", 0))
     s_m2.metric("Schválené", metriky.get("pocet_schvalene", 0))
@@ -1684,7 +1674,7 @@ with st.sidebar.expander("📊 Štatistiky & prehľad výkonu", expanded=False):
     s_m5.metric("Týždeň (h)", f"{tyzden_h:g} / 32 h")
     s_m6.metric("Kniha jázd", f"{km_jazdy_spolu:g} km")
 
-with st.sidebar.expander("ℹ️ Pravidlá, režim, cenník & skratky", expanded=False):
+    st.markdown("**Pravidlá, režim, cenník & skratky**")
     st.caption(
         "Cieľ ~5 000 €/mes. (~1 250 €/týždeň, ~400 €/deň)\n\n"
         "PO & PIA Home Office • UT–ŠT 4–10h (ideál 5–8h) • Víkend: len vzdelávanie/supervízia • "
@@ -1695,7 +1685,7 @@ with st.sidebar.expander("ℹ️ Pravidlá, režim, cenník & skratky", expanded
         "V = Vzdelávanie, K = Konzultácia, Iné"
     )
 
-with st.sidebar.expander("Nastavenia výpočtu", expanded=False):
+    st.markdown("**Nastavenia výpočtu**")
     st.caption("Predvolené palivo je nafta, 8,3 l/100 km, 1,80 €/l. Polia ostávajú mimo hlavnej stránky.")
     kraj_sidebar = str(st.session_state.get("form_krajina_sel") or "SR")
     paliva_sidebar = REFERENCNE_CENY_PALIV.get(kraj_sidebar, REFERENCNE_CENY_PALIV["SR"])
@@ -1728,7 +1718,7 @@ with st.sidebar.expander("Nastavenia výpočtu", expanded=False):
         key="etien_retazec_vzor_scenar",
     )
 
-with st.sidebar.expander("Návrhy na vylepšenie", expanded=False):
+    st.markdown("**Návrhy na vylepšenie**")
     _vykresli_evolve_kartu(_evolve_pamet())
 
 zvuk_vynimky = st.sidebar.checkbox("🔊 Zvuk pri výnimkách / kríze", value=True)
@@ -1740,7 +1730,154 @@ if not MODULY_OK:
 # ==========================================
 # HLAVNÝ OBSAH PODĽA VÝBERU
 # ==========================================
-if "Veliteľský mostík" in menu:
+diag_view = str(st.session_state.get(NAV_DIAG_KEY) or "")
+
+if diag_view == "samooprava":
+    st.header("🚨 Akčný radar & Samooprava")
+    st.caption("Diagnostika je mimo bežného dispečingu. DRY-RUN a testovacie návrhy neblokujú prácu.")
+    if sys_warnings:
+        for sw in sys_warnings:
+            st.error(sw)
+    if anomalies:
+        for a in anomalies:
+            a_dict = a if isinstance(a, dict) else {}
+            sprava = f"**{a_dict.get('typ') or 'Podnet'}:** {a_dict.get('popis') or str(a)}"
+            if a_dict.get("blokuje", True):
+                st.error(sprava)
+            else:
+                st.info(sprava)
+    else:
+        st.success("Žiadne anomálie na diagnostiku.")
+    if st.button("🛠️ Opraviť problémy na pozadí", key="btn_fix_anomalies_diag"):
+        res_fix = _bezpecne_volaj_dirigenta(neuro, "self_heal_and_optimize", {"invoices_fixed": 0})
+        if not isinstance(res_fix, dict):
+            res_fix = {"invoices_fixed": 0}
+        osviez_dirigent_cache()
+        st.success(f"Opravených podkladov: {res_fix.get('invoices_fixed', 0)}")
+        st.rerun()
+
+elif diag_view == "sondar":
+    st.header("📥 Sondár – stav")
+    st.caption("Sondár je v diagnostike. Nespúšťa 24/7 zber, IMAP ani zápis do databázy.")
+    try:
+        with get_connection() as conn:
+            pocet_dopytov = conn.execute("SELECT COUNT(*) FROM dopyty").fetchone()[0]
+        st.metric("Dopyty v lokálnej DB", int(pocet_dopytov or 0))
+    except Exception:
+        st.info("Stav Sondára sa číta len z existujúcej lokálnej DB.")
+
+elif diag_view == "gcal":
+    st.header("🗓️ Google Kalendár – stav")
+    st.caption(
+        "Zápis do Google Kalendára ostáva zablokovaný, kým `schvalene_clovekom` nie je True. "
+        "Tento prehľad je len na čítanie a odlišuje lokálnu DB od Google Kalendára."
+    )
+    try:
+        with get_connection() as conn:
+            try:
+                pocet_vazieb = conn.execute("SELECT COUNT(*) FROM gcal_vazby").fetchone()[0]
+            except Exception:
+                pocet_vazieb = 0
+        st.metric("Lokálna DB (`gcal_vazby`)", int(pocet_vazieb or 0))
+    except Exception:
+        st.info("Lokálne kalendárové väzby sa nepodarilo načítať.")
+    st.info("Google Kalendár: zápis je v tomto režime vypnutý (`dry_run=True`, `schvalene_clovekom=False`).")
+
+elif diag_view == "radar":
+    st.header("🧬 Štatistický & Psychohygienický Radar")
+    st.caption("Týždenná, mesačná, štvrťročná, polročná a ročná bilancia zaťaženia a výkonu. Len čítanie.")
+
+    def _najdi_cislo_z_sekcie(sec: dict[str, Any], kluce: tuple[str, ...]) -> float | None:
+        normalized_map = {str(k).strip().lower(): v for k, v in sec.items()}
+        for k in kluce:
+            nk = str(k).strip().lower()
+            if nk in normalized_map and normalized_map[nk] is not None and normalized_map[nk] != "":
+                try:
+                    return float(normalized_map[nk])
+                except (TypeError, ValueError):
+                    pass
+        return None
+
+    def _najdi_text_z_sekcie(sec: dict[str, Any], kluce: tuple[str, ...]) -> str | None:
+        normalized_map = {str(k).strip().lower(): v for k, v in sec.items()}
+        for k in kluce:
+            nk = str(k).strip().lower()
+            if nk in normalized_map and normalized_map[nk] is not None and str(normalized_map[nk]).strip() != "":
+                return str(normalized_map[nk]).strip()
+        return None
+
+    for kluc, label in [
+        ("weekly", "Týždenný prehľad"),
+        ("monthly", "Mesačný prehľad"),
+        ("quarterly", "Štvrťročný prehľad"),
+        ("half_year", "Polročný prehľad"),
+        ("yearly", "Ročný prehľad"),
+    ]:
+        data_sec = psych_report.get(kluc, {}) if isinstance(psych_report, dict) else {}
+        with st.container(border=True):
+            st.subheader(label)
+            if isinstance(data_sec, dict) and data_sec:
+                hod_val = _najdi_cislo_z_sekcie(
+                    data_sec,
+                    ("hodiny", "odpracovane_hodiny", "hodiny_spolu", "hodiny_tento_tyzden", "hours"),
+                )
+                obrat_val = _najdi_cislo_z_sekcie(
+                    data_sec,
+                    ("obrat", "prijem", "suma", "celkova_suma", "obrat_eur", "revenue"),
+                )
+                pocet_val = _najdi_cislo_z_sekcie(
+                    data_sec,
+                    ("pocet", "pocet_dopytov", "pocet_akcii", "pocet_zaznamov", "count"),
+                )
+                stav_val = _najdi_text_z_sekcie(
+                    data_sec,
+                    ("status", "stav", "rezim", "psychohygiena", "stav_tyzdna"),
+                )
+
+                m_cols = st.columns(4)
+                m_cols[0].metric(
+                    "Odpracované hodiny",
+                    f"{hod_val:g} h" if hod_val is not None else "—",
+                )
+                m_cols[1].metric(
+                    "Objem / Obrat",
+                    peniaze(obrat_val, "EUR") if obrat_val is not None else "—",
+                )
+                m_cols[2].metric(
+                    "Počet záznamov",
+                    f"{int(pocet_val)}" if pocet_val is not None else "—",
+                )
+                m_cols[3].metric(
+                    "Stav",
+                    stav_val if stav_val is not None else "—",
+                )
+
+                with st.expander("Všetky ukazovatele obdobia", expanded=False):
+                    for k_item, v_item in data_sec.items():
+                        st.write(f"**{k_item}:** {v_item}")
+            else:
+                st.caption("Žiadne dáta pre toto obdobie.")
+
+    with st.container(border=True):
+        st.subheader("📜 Posledné rozhodnutia a výnimky dirigenta")
+        st.caption("Zdroj: `Archív/dirigent_rozhodnutia.json` (len čítanie)")
+        pocet_zobrazit = st.selectbox(
+            "Počet zobrazených záznamov",
+            [5, 10, 15, 30],
+            index=1,
+            key="radar_log_limit",
+        )
+        log_list = list(rozhodnutia_log) if isinstance(rozhodnutia_log, (list, tuple)) else []
+        vybrane_rozhodnutia = list(reversed(log_list))[: int(pocet_zobrazit)]
+        if vybrane_rozhodnutia:
+            df_log = pd.DataFrame(vybrane_rozhodnutia).rename(
+                columns={"cas": "Čas", "typ": "Typ udalosti", "detail": "Detail"}
+            )
+            st.dataframe(df_log, use_container_width=True, hide_index=True)
+        else:
+            st.info("Zatiaľ nie sú zapísané žiadne rozhodnutia ani potvrdené výnimky dirigenta.")
+
+elif "Veliteľský mostík" in menu:
     st.markdown(
         """
         <div class="neuro-banner">
@@ -1800,91 +1937,7 @@ if "Veliteľský mostík" in menu:
         )
     _vykresli_retazec_vysledok(st.session_state.get(RETAZEC_VYSLEDOK_KEY))
 
-    if je_problem_na_pozadi:
-        with st.container(border=True):
-            st.subheader("🚨 Akčný radar & Samooprava")
-            for sw in sys_warnings:
-                st.error(sw)
-            for a in anomalies:
-                a_dict = a if isinstance(a, dict) else {}
-                st.error(f"**{a_dict.get('typ') or 'Podnet'}:** {a_dict.get('popis') or str(a)}")
-            if st.button("🛠️ Opraviť chýbajúce fakturačné podklady", key="btn_fix_anomalies_radar"):
-                res_fix = _bezpecne_volaj_dirigenta(neuro, "self_heal_and_optimize", {"invoices_fixed": 0})
-                if not isinstance(res_fix, dict):
-                    res_fix = {"invoices_fixed": 0}
-                osviez_dirigent_cache()
-                st.success(f"Opravených podkladov: {res_fix.get('invoices_fixed', 0)}")
-                st.rerun()
-
-    with st.expander("📬 Reálny E-mail & SMS vstup + Databázový dopyt", expanded=False):
-        if active_brana_mod and hasattr(active_brana_mod, "zostava_do_dalsiej_kontroly"):
-            try:
-                st.caption(active_brana_mod.zostava_do_dalsiej_kontroly(getattr(neuro, "INTERVAL_KONTROLY_HODIN", 2)))
-            except Exception:
-                pass
-
-        im1, im2, im3, im4 = st.columns(4)
-        imap_server = im1.text_input("IMAP server", value=os.environ.get("ETIEN_IMAP_SERVER", ""))
-        imap_email = im2.text_input("E-mailová adresa", value=os.environ.get("ETIEN_IMAP_EMAIL", ""))
-        imap_pass = im3.text_input("Heslo / App heslo", value=os.environ.get("ETIEN_IMAP_PASS", ""), type="password")
-        len_neprec = im4.checkbox("Len neprečítané", value=False)
-
-        b_col1, b_col2 = st.columns(2)
-        imap_cfg = (
-            {
-                "imap_server": imap_server.strip(),
-                "email_adresa": imap_email.strip(),
-                "heslo": imap_pass,
-                "imap_port": 993,
-                "priecinok": "INBOX",
-                "limit": 25,
-            }
-            if (imap_server.strip() and imap_email.strip() and imap_pass)
-            else None
-        )
-
-        if b_col1.button("🕒 Kontrola podľa 2h intervalu", use_container_width=True):
-            st.session_state["mail_sms_result"] = _bezpecne_volaj_dirigenta(
-                neuro,
-                "run_2h_mail_sms_check",
-                {"ok": False, "msg": "Kontrola e-mailov/SMS nie je v aktuálnom jadre dostupná.", "items": []},
-                imap_konfig=imap_cfg,
-                len_neprecitane=len_neprec,
-                vynutit=False,
-            )
-        if b_col2.button("🔄 Skontrolovať e-maily & SMS hneď", type="primary", use_container_width=True):
-            st.session_state["mail_sms_result"] = _bezpecne_volaj_dirigenta(
-                neuro,
-                "run_2h_mail_sms_check",
-                {"ok": False, "msg": "Kontrola e-mailov/SMS nie je v aktuálnom jadre dostupná.", "items": []},
-                imap_konfig=imap_cfg,
-                len_neprecitane=len_neprec,
-                vynutit=True,
-            )
-
-        res_mail = st.session_state.get("mail_sms_result")
-        if isinstance(res_mail, dict):
-            if not res_mail.get("ok") and res_mail.get("msg"):
-                st.warning(res_mail.get("msg"))
-
-            items = res_mail.get("items") or []
-            if items:
-                any_sound = any(bool(it.get("zvuk")) for it in items if isinstance(it, dict))
-                prehraj_zvuk_vynimky(zvuk_vynimky and any_sound)
-                for idx, it in enumerate(items):
-                    if not isinstance(it, dict):
-                        continue
-                    with st.container():
-                        st.markdown(
-                            f"**[{str(it.get('kanal') or 'správa').upper()}]** {it.get('odosielatel') or 'Neznámy'} ({it.get('cas_prijatia') or ''})"
-                        )
-                        st.text(str(it.get("text") or ""))
-                        if st.button("💾 Uložiť do dopytov", key=f"save_msg_{idx}_{it.get('id', idx)}"):
-                            novy_msg_id = _bezpecne_volaj_dirigenta(neuro, "save_message_to_db", None, it)
-                            osviez_dirigent_cache()
-                            st.toast(f"Správa uložená ako dopyt #{novy_msg_id}.")
-
-        st.markdown("---")
+    with st.expander("Databázový dopyt", expanded=False):
         q1, q2 = st.columns([2, 1])
         stav_filter = q1.selectbox(
             "Filter stavu",
@@ -2209,7 +2262,10 @@ if "Veliteľský mostík" in menu:
         je_konkretna_supervizia = any(tok in str(sluzba_kombi).lower() for tok in ("(si)", "(ss)", "individuáln", "skupinov"))
         vynimky_filtrovane: list[str] = []
         for v_str in surove_vynimky:
-            if je_konkretna_supervizia and "upresnite typ supervízie" in v_str.lower():
+            nizke = v_str.lower()
+            if je_konkretna_supervizia and "upresnite typ supervízie" in nizke:
+                continue
+            if "hodinový výnos" in nizke or "hodinovy vynos" in nizke or "doplatok" in nizke:
                 continue
             vynimky_filtrovane.append(v_str)
 
@@ -2260,7 +2316,7 @@ if "Veliteľský mostík" in menu:
         spojenia = [str(s) for s in (spojenia_raw or []) if str(s).strip()]
 
         if spojenia and ma_vyplneny_ciel:
-            st.warning("🔗 **Spájanie výjazdov / kolízia:** " + " | ".join(spojenia))
+            st.warning("🔗 **Lokálna DB (dopyty / kniha jázd):** " + " | ".join(spojenia))
 
         if bool(st.session_state.get(MISSING_TARGET_ATTEMPT_KEY, False)) and not ma_vyplneny_ciel:
             st.warning("🟠 Doplňte cieľ, partnera alebo región.")
@@ -2362,28 +2418,7 @@ if "Veliteľský mostík" in menu:
                     )
 
                 gcal_msg = ""
-                if active_gcal_mod is not None and hasattr(active_gcal_mod, "uloz_udalost_z_dopytu"):
-                    try:
-                        gcal_res = active_gcal_mod.uloz_udalost_z_dopytu(
-                            dopyt_id=novy_id,
-                            datum=datum_akcie_str,
-                            zaciatok=sluzba_od_val.strftime("%H:%M"),
-                            koniec=sluzba_do_val.strftime("%H:%M"),
-                            odchod=cesta_od_val.strftime("%H:%M"),
-                            hodiny=float(spolu_hodiny),
-                            sluzba=sluzba_na_zapis,
-                            organizacia=ciel_cisty,
-                            miesto=ciel_cisty,
-                            popis=poznamka_zapis,
-                            krajina=kraj_kod,
-                            vynimka_potvrdena=potvrdena_vynimka_val,
-                            kolizia_potvrdena=potvrdena_vynimka_val,
-                            buffer_minut=buffer_min,
-                        )
-                        if isinstance(gcal_res, dict) and gcal_res.get("status") == "SYNCHRONIZOVANE":
-                            gcal_msg = " + GCal"
-                    except Exception:
-                        pass
+                # Zápis do Google Kalendára ostáva zablokovaný, kým schvalene_clovekom nie je True.
 
                 _bezpecne_volaj_dirigenta(
                     neuro,
@@ -2451,107 +2486,6 @@ elif "Kniha jázd" in menu:
             mime="text/csv",
         )
 
-elif "Štatistický & Psychohygienický Radar" in menu:
-    st.header("🧬 Štatistický & Psychohygienický Radar")
-    st.caption("Týždenná, mesačná, štvrťročná, polročná a ročná bilancia zaťaženia a výkonu.")
-
-    def _najdi_cislo_z_sekcie(sec: dict[str, Any], kluce: tuple[str, ...]) -> float | None:
-        normalized_map = {str(k).strip().lower(): v for k, v in sec.items()}
-        for k in kluce:
-            nk = str(k).strip().lower()
-            if nk in normalized_map and normalized_map[nk] is not None and normalized_map[nk] != "":
-                try:
-                    return float(normalized_map[nk])
-                except (TypeError, ValueError):
-                    pass
-        return None
-
-    def _najdi_text_z_sekcie(sec: dict[str, Any], kluce: tuple[str, ...]) -> str | None:
-        normalized_map = {str(k).strip().lower(): v for k, v in sec.items()}
-        for k in kluce:
-            nk = str(k).strip().lower()
-            if nk in normalized_map and normalized_map[nk] is not None and str(normalized_map[nk]).strip() != "":
-                return str(normalized_map[nk]).strip()
-        return None
-
-    for kluc, label in [
-        ("weekly", "Týždenný prehľad"),
-        ("monthly", "Mesačný prehľad"),
-        ("quarterly", "Štvrťročný prehľad"),
-        ("half_year", "Polročný prehľad"),
-        ("yearly", "Ročný prehľad"),
-    ]:
-        data_sec = psych_report.get(kluc, {}) if isinstance(psych_report, dict) else {}
-        with st.container(border=True):
-            st.subheader(label)
-            if isinstance(data_sec, dict) and data_sec:
-                hod_val = _najdi_cislo_z_sekcie(
-                    data_sec,
-                    ("hodiny", "odpracovane_hodiny", "hodiny_spolu", "hodiny_tento_tyzden", "hours"),
-                )
-                obrat_val = _najdi_cislo_z_sekcie(
-                    data_sec,
-                    ("obrat", "prijem", "suma", "celkova_suma", "obrat_eur", "revenue"),
-                )
-                pocet_val = _najdi_cislo_z_sekcie(
-                    data_sec,
-                    ("pocet", "pocet_dopytov", "pocet_akcii", "pocet_zaznamov", "count"),
-                )
-                stav_val = _najdi_text_z_sekcie(
-                    data_sec,
-                    ("status", "stav", "rezim", "psychohygiena", "stav_tyzdna"),
-                )
-
-                m_cols = st.columns(4)
-                m_cols[0].metric(
-                    "Odpracované hodiny",
-                    f"{hod_val:g} h" if hod_val is not None else "—",
-                )
-                m_cols[1].metric(
-                    "Objem / Obrat",
-                    peniaze(obrat_val, "EUR") if obrat_val is not None else "—",
-                )
-                m_cols[2].metric(
-                    "Počet záznamov",
-                    f"{int(pocet_val)}" if pocet_val is not None else "—",
-                )
-                m_cols[3].metric(
-                    "Stav",
-                    stav_val if stav_val is not None else "—",
-                )
-
-                with st.expander("Všetky ukazovatele obdobia", expanded=False):
-                    for k_item, v_item in data_sec.items():
-                        st.write(f"**{k_item}:** {v_item}")
-            else:
-                st.caption("Žiadne dáta pre toto obdobie.")
-
-    with st.container(border=True):
-        st.subheader("📜 Posledné rozhodnutia a výnimky dirigenta")
-        st.caption("Zdroj: `Archív/dirigent_rozhodnutia.json`")
-        pocet_zobrazit = st.selectbox(
-            "Počet zobrazených záznamov",
-            [5, 10, 15, 30],
-            index=1,
-            key="radar_log_limit",
-        )
-        log_list = list(rozhodnutia_log) if isinstance(rozhodnutia_log, (list, tuple)) else []
-        vybrane_rozhodnutia = list(reversed(log_list))[: int(pocet_zobrazit)]
-        if vybrane_rozhodnutia:
-            df_log = pd.DataFrame(vybrane_rozhodnutia).rename(
-                columns={"cas": "Čas", "typ": "Typ udalosti", "detail": "Detail"}
-            )
-            st.dataframe(df_log, use_container_width=True, hide_index=True)
-        else:
-            st.info("Zatiaľ nie sú zapísané žiadne rozhodnutia ani potvrdené výnimky dirigenta.")
-
-elif "Sondár" in menu:
-    if dopyty_modul is not None and hasattr(dopyty_modul, "render"):
-        try:
-            dopyty_modul.render(conductor=neuro)
-        except TypeError:
-            dopyty_modul.render()
-
 elif "Dispečer" in menu:
     if vyjazd_modul is not None and hasattr(vyjazd_modul, "render"):
         vyjazd_modul.render()
@@ -2559,11 +2493,3 @@ elif "Dispečer" in menu:
 elif "Financmajster" in menu:
     if fakturacia_modul is not None and hasattr(fakturacia_modul, "render"):
         fakturacia_modul.render()
-
-elif "Google Kalendár" in menu:
-    if active_gcal_mod is not None and hasattr(active_gcal_mod, "render"):
-        active_gcal_mod.render()
-
-elif "Vstupná brána" in menu:
-    if active_brana_mod is not None and hasattr(active_brana_mod, "render"):
-        active_brana_mod.render()

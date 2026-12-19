@@ -122,6 +122,7 @@ PREDVOLENE_PALIVO: str = "nafta"
 PREDVOLENA_CENA_NAFTY_EUR: float = 1.80
 MAX_DENNY_LIMIT_HODIN: float = 10.0
 MIN_HODINOVY_VYNOS_EUR: float = 50.0
+KONTROLA_MIN_HODINOVEHO_VYNOSU: bool = False
 SADZBA_CAS_CESTY_EUR: float = 25.0
 
 # Jednotné pracovné stavy naprieč databázou a modulmi

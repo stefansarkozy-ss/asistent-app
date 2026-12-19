@@ -10,6 +10,7 @@ import math
 from typing import Any
 
 from pravidla import (
+    KONTROLA_MIN_HODINOVEHO_VYNOSU,
     KURZ_EUR_CZK,
     LEGISLATIVA,
     MIN_HODINOVY_VYNOS_EUR,
@@ -148,7 +149,11 @@ def vypocitaj_vyuctovanie(obj: dict[str, Any] | None) -> dict[str, Any]:
     min_vynos_eur = float(MIN_HODINOVY_VYNOS_EUR or 50.0)
 
     upozornenia = _zabezpec_validaciu(obj)
-    if hodiny > 0.0 and hodinovy_vynos_eur < min_vynos_eur:
+    if (
+        KONTROLA_MIN_HODINOVEHO_VYNOSU
+        and hodiny > 0.0
+        and hodinovy_vynos_eur < min_vynos_eur
+    ):
         sprava = (
             f"Hodinový výnos je pod cieľom {min_vynos_eur:g} €/h "
             f"(teraz {hodinovy_vynos_eur:.2f} €/h)."
@@ -174,7 +179,9 @@ def vypocitaj_vyuctovanie(obj: dict[str, Any] | None) -> dict[str, Any]:
         "hodinovy_vynos": hodinovy_vynos,
         "hodinovy_vynos_eur": hodinovy_vynos_eur,
         "min_hodinovy_vynos_eur": min_vynos_eur,
-        "pod_minimalnym_vynosom": bool(hodiny > 0.0 and hodinovy_vynos_eur < min_vynos_eur),
+        "pod_minimalnym_vynosom": bool(
+            KONTROLA_MIN_HODINOVEHO_VYNOSU and hodiny > 0.0 and hodinovy_vynos_eur < min_vynos_eur
+        ),
     }
 
     obj["krajina"] = vyuctovanie["krajina"]

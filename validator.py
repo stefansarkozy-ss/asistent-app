@@ -17,6 +17,7 @@ from pravidla import (
     KURZ_EUR_CZK,
     LEGISLATIVA,
     MAX_DENNY_LIMIT_HODIN,
+    KONTROLA_MIN_HODINOVEHO_VYNOSU,
     MIN_HODINOVY_VYNOS_EUR,
     SADZBA_CAS_CESTY_EUR,
     ZONA_CERVENA,
@@ -742,18 +743,18 @@ class EtienAsistentValidator:
                                 _, s_ex, e_ex = odchod_a_koniec(den, ex_cas, ex_hod, 0)
                                 if s_new < e_ex and s_ex < e_new:
                                     navrhy.append(
-                                        f"Časový prekryv v deň {den_str} s existujúcou položkou ({m_txt}, {ex_cas.strftime('%H:%M')}) – overte poradie a presuny."
+                                        f"Lokálna DB (dopyty): časový prekryv v deň {den_str} s existujúcou položkou ({m_txt}, {ex_cas.strftime('%H:%M')}) – overte poradie a presuny."
                                     )
                     if m_low and lok_low and (m_low in lok_low or lok_low in m_low):
                         navrhy.append(
-                            f"V rovnakom týždni je už naplánovaný smer `{m_txt}` ({d_akcie}) – zvážte zreťazenie výjazdu."
+                            f"Lokálna DB (dopyty): v rovnakom týždni je už naplánovaný smer `{m_txt}` ({d_akcie}) – zvážte zreťazenie výjazdu."
                         )
 
                 if miesta_rovnaky_den:
                     miesta_den = ", ".join(sorted(set(miesta_rovnaky_den)))
                     navrhy.insert(
                         0,
-                        f"V rovnaký deň ({den_str}) už máte položku ({miesta_den}) – odporúča sa zreťaziť trasu a prepojiť služby.",
+                        f"Lokálna DB (dopyty): v rovnaký deň ({den_str}) už máte položku ({miesta_den}) – odporúča sa zreťaziť trasu a prepojiť služby.",
                     )
         except Exception as e:
             self.last_db_error = f"{type(e).__name__}: {e}"
@@ -1155,16 +1156,18 @@ class EtienAsistentValidator:
         spolu_hodiny = max(hod + hod_cesta, 0.5)
         cisty_vynos = round(odmena_val - naklady_spolu, 2) if odmena_val > 0 else 0.0
         realny_hod_vynos = round(cisty_vynos / spolu_hodiny, 2) if odmena_val > 0 else 0.0
-        odporucany_doplatok = (
-            round(max(0.0, (min_vynos * spolu_hodiny) - cisty_vynos), 2) if odmena_val > 0 else 0.0
-        )
-
-        if odmena_val > 0 and realny_hod_vynos < min_vynos:
-            warnings.append(
-                f"Reálny hodinový výnos ({peniaze(realny_hod_vynos, mena)}/h) je pod cieľovou hranicou {peniaze(min_vynos, mena)}/h – "
-                f"odporúčaná úprava/doplatok: +{peniaze(odporucany_doplatok, mena)}."
+        if KONTROLA_MIN_HODINOVEHO_VYNOSU:
+            odporucany_doplatok = (
+                round(max(0.0, (min_vynos * spolu_hodiny) - cisty_vynos), 2) if odmena_val > 0 else 0.0
             )
-            requires_override = True
+            if odmena_val > 0 and realny_hod_vynos < min_vynos:
+                warnings.append(
+                    f"Reálny hodinový výnos ({peniaze(realny_hod_vynos, mena)}/h) je pod cieľovou hranicou {peniaze(min_vynos, mena)}/h – "
+                    f"odporúčaná úprava/doplatok: +{peniaze(odporucany_doplatok, mena)}."
+                )
+                requires_override = True
+        else:
+            odporucany_doplatok = 0.0
 
         spojenia = self.navrhni_spajanie_vyjazdov(
             den,
@@ -1210,7 +1213,7 @@ class EtienAsistentValidator:
                 spojenia if spojenia else ["Žiadna kolízia trás; možno naplánovať samostatne alebo zreťaziť."]
             ),
             "ekonom": [
-                f"iDoklady okruh: {hlavicka_idok['idoklady_okruh']} ({mena}) | Sadzba: {peniaze(sadzba_sluzby, mena)}/h | Km: {km_val:g} km | Cieľ výnosu: {peniaze(min_vynos, mena)}/h."
+                f"iDoklady okruh: {hlavicka_idok['idoklady_okruh']} ({mena}) | Sadzba: {peniaze(sadzba_sluzby, mena)}/h | Km: {km_val:g} km."
             ],
             "etik_pravnik": [
                 f"Entita: {jurisdikcia_nazov} | Posledné slovo pri výnimkách má super boss."
