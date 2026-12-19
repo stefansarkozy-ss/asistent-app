@@ -28,10 +28,15 @@ echo   Zmeny su na GitHube! Spustam lokalne prostredie...
 echo ===================================================
 
 :: 2. Spusti lokalny Streamlit cez Python (obchadza blokovanie streamlit.exe)
+netstat -ano | findstr ":8502" | findstr "LISTENING" >nul
+if not errorlevel 1 (
+    echo Port 8502 je obsadeny. Dalsia instancia sa nespusta.
+    exit /b 1
+)
 if exist ".venv\Scripts\python.exe" (
-    start "" ".venv\Scripts\python.exe" -m streamlit run app.py
+    start "" ".venv\Scripts\python.exe" -m streamlit run app.py --server.port 8502
 ) else (
-    start "" python -m streamlit run app.py
+    start "" python -m streamlit run app.py --server.port 8502
 )
 
 timeout /t 2 >nul

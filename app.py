@@ -1208,8 +1208,7 @@ def _copy_ready_text(vysledok: dict[str, Any]) -> str:
         f"Služba: {obj.get('sluzba') or '—'}\n"
         f"Miesto: {obj.get('miesto') or obj.get('partner') or '—'}\n"
         f"Suma: {vyuctovanie.get('celkom', '—')} {mena}\n"
-        f"Stav: {vysledok.get('zona') or '—'}\n"
-        f"Toto je návrh v režime DRY-RUN. Do kalendára sa nič nezapisuje."
+        f"Stav: {vysledok.get('zona') or '—'}"
     )
 
 
@@ -1424,16 +1423,7 @@ def _obnov_bezpecny_gcal_rezim() -> None:
 
 
 def _vykresli_stavovy_pas() -> None:
-    if _gcal_jednorazovy_zapis_povoleny():
-        st.markdown(
-            "**feat/dispatch-evolve-v4-v5**  ·  **JEDNORAZOVÝ GCAL ZÁPIS**  ·  "
-            "`gcal_write_enabled=True`  ·  `dry_run=False`  ·  `schvalene_clovekom=True`"
-        )
-        return
-    st.markdown(
-        "**feat/dispatch-evolve-v4-v5**  ·  **DRY-RUN**  ·  kalendár chránený  ·  "
-        "`schvalene_clovekom=False`"
-    )
+    st.markdown("**feat/dispatch-evolve-v4-v5**")
 
 
 def _vykresli_navrhy_rieseni(packet: dict[str, Any] | None) -> None:
@@ -1896,7 +1886,7 @@ diag_view = str(st.session_state.get(NAV_DIAG_KEY) or "")
 
 if diag_view == "samooprava":
     st.header("🚨 Akčný radar & Samooprava")
-    st.caption("Diagnostika je mimo bežného dispečingu. DRY-RUN a testovacie návrhy neblokujú prácu.")
+    st.caption("Diagnostika je mimo bežného dispečingu.")
     if sys_warnings:
         for sw in sys_warnings:
             st.error(sw)
@@ -1930,36 +1920,15 @@ elif diag_view == "sondar":
 
 elif diag_view == "gcal":
     st.header("🗓️ Google Kalendár – stav")
-    st.caption(
-        "Zápis do Google Kalendára ostáva zablokovaný, kým `schvalene_clovekom` nie je True. "
-        "Tento prehľad je len na čítanie a odlišuje lokálnu DB od Google Kalendára."
-    )
     try:
         with get_connection() as conn:
             try:
                 pocet_vazieb = conn.execute("SELECT COUNT(*) FROM gcal_vazby").fetchone()[0]
             except Exception:
                 pocet_vazieb = 0
-        st.metric("Lokálna DB (`gcal_vazby`)", int(pocet_vazieb or 0))
-        try:
-            with get_connection() as conn:
-                caka = conn.execute(
-                    """
-                    SELECT COUNT(*) FROM gcal_vazby
-                    WHERE sync_stav = 'CAKA_NA_PRIHLASENIE'
-                      AND TRIM(COALESCE(gcal_event_id, '')) = ''
-                    """
-                ).fetchone()[0]
-            st.caption(
-                f"Lokálna DB: {int(caka or 0)} väzieb so stavom CAKA_NA_PRIHLASENIE a prázdnym gcal_event_id. "
-                "Tieto riadky nie sú kolíziou Google Kalendára."
-            )
-        except Exception:
-            pass
+        st.metric("Lokálne väzby", int(pocet_vazieb or 0))
     except Exception:
-        st.info("Lokálne kalendárové väzby sa nepodarilo načítať.")
-    st.info("Google Kalendár: predvolený zápis je vypnutý (`dry_run=True`, `schvalene_clovekom=False`).")
-    st.caption("Jednorazový zápis vyžaduje `gcal_write_enabled=True`, `dry_run=False` a `schvalene_clovekom=True`. Väzby id 1 a id 3 ostávajú chránené.")
+        st.info("Lokálne väzby sa nepodarilo načítať.")
     c_gcal_1, c_gcal_2, c_gcal_3 = st.columns(3)
     with c_gcal_1:
         st.checkbox("gcal_write_enabled", key="gcal_write_enabled")
@@ -1968,13 +1937,9 @@ elif diag_view == "gcal":
         st.session_state["gcal_dry_run"] = bool(dry_run_ui)
     with c_gcal_3:
         st.checkbox("schvalene_clovekom", key="gcal_schvalene_clovekom")
-    if st.button("Obnoviť bezpečný DRY-RUN", key="btn_gcal_obnov_dry_run"):
+    if st.button("Obnoviť bezpečný režim", key="btn_gcal_obnov_dry_run"):
         _obnov_bezpecny_gcal_rezim()
         st.rerun()
-    if _gcal_jednorazovy_zapis_povoleny():
-        st.warning("Jednorazový zápis je dočasne povolený. Po najbližšom zápise sa režim vráti na DRY-RUN.")
-    else:
-        st.caption("Aplikácia ostáva v bezpečnom DRY-RUN, kým všetky tri poistky nie sú zapnuté naraz.")
 
 elif diag_view == "retazec":
     st.header("🔗 Reťazec objednávky")
@@ -2003,7 +1968,6 @@ elif diag_view == "retazec":
         c_run, c_vzor = st.columns(2)
         retazec_odoslane = c_run.form_submit_button("Spustiť reťazec")
         vzor_odoslany = c_vzor.form_submit_button("Vzorový dopyt (SR/CZ)")
-        st.caption("Textový dopyt ide ako [LIVE_DRY_RUN]. Vzor aj šablóna ostávajú [SIMULÁCIA] / DRY-RUN.")
     st.caption("Rýchle šablóny: menej polí ako textový dopyt, bez API kľúča, stále len návrh.")
     s1, s2, s3, s4 = st.columns(4)
     sablona_klik = None
@@ -2574,11 +2538,7 @@ elif "Veliteľský mostík" in menu:
                 f"((čistý výnos − cesta čas {peniaze(hodnota_cesty_val, mena_kod)}) / {spolu_hodiny:g} h)"
             )
 
-        spojenia_raw = _bezpecne_volaj_dirigenta(neuro, "suggest_trip_bundling", [], cmd_datum.strftime("%Y-%m-%d"), form_miesto)
-        spojenia = [str(s) for s in (spojenia_raw or []) if str(s).strip()]
-
-        if spojenia and ma_vyplneny_ciel:
-            st.warning("🔗 **Lokálna DB (dopyty / kniha jázd):** " + " | ".join(spojenia))
+        tvrdy_konflikt = False
         if ma_vyplneny_ciel:
             try:
                 from moduly.gcal_sync_modul import skontroluj_kolizie_v_kalendari
@@ -2590,37 +2550,53 @@ elif "Veliteľský mostík" in menu:
                     krajina_kod=kraj_kod,
                     dry_run=True,
                 )
+                tvrdy_konflikt = bool(isinstance(kol_ui, dict) and kol_ui.get("ma_koliziu_db"))
             except Exception:
-                kol_ui = {}
-            lokalne_ui = kol_ui.get("lokalne_kolizie") if isinstance(kol_ui, dict) else []
-            if lokalne_ui:
-                popis_lokal = " | ".join(
-                    f"{k.get('nazov')} ({k.get('od')}–{k.get('do')})" for k in lokalne_ui if isinstance(k, dict)
-                )
-                st.warning("Lokálna DB (`gcal_vazby`), nie Google Kalendár: " + popis_lokal)
-            st.caption(
-                "Google Kalendár: DRY-RUN, kalendár nie je načítaný ako zdroj kolízie. "
-                "Prázdny alebo nenačítaný kalendár sa nevypisuje ako existujúca udalosť."
-            )
+                tvrdy_konflikt = False
+            if not tvrdy_konflikt:
+                try:
+                    with get_connection() as conn:
+                        existuje = conn.execute(
+                            """
+                            SELECT 1 FROM dopyty
+                            WHERE datum_akcie = ? AND lower(trim(miesto)) = lower(trim(?))
+                            LIMIT 1
+                            """,
+                            (cmd_datum.strftime("%Y-%m-%d"), str(form_miesto).strip()),
+                        ).fetchone()
+                        if not existuje:
+                            existuje = conn.execute(
+                                """
+                                SELECT 1 FROM kniha_jazd
+                                WHERE datum_jazdy = ? AND lower(trim(ciel)) = lower(trim(?))
+                                LIMIT 1
+                                """,
+                                (cmd_datum.strftime("%Y-%m-%d"), str(form_miesto).strip()),
+                            ).fetchone()
+                    tvrdy_konflikt = bool(existuje)
+                except Exception:
+                    tvrdy_konflikt = False
+
+        if tvrdy_konflikt:
+            st.warning("Konflikt termínu.")
 
         if bool(st.session_state.get(MISSING_TARGET_ATTEMPT_KEY, False)) and not ma_vyplneny_ciel:
             st.warning("🟠 Doplňte cieľ, partnera alebo región.")
 
-        if ma_vyplneny_ciel and vynimky_ciste:
+        if ma_vyplneny_ciel and vynimky_ciste and not tvrdy_konflikt:
             prehraj_zvuk_vynimky(zvuk_vynimky)
             for v in vynimky_ciste:
                 st.warning(f"⚠️ **Výnimka:** {v}")
 
-        vyzaduje_schvalenie_efektivne = bool(ma_vyplneny_ciel and (ma_realnu_vynimku or ekon.get("vyzaduje_schvalenie")))
         potvrdena_vynimka_val = False
-        if vyzaduje_schvalenie_efektivne and ma_realnu_vynimku:
+        if tvrdy_konflikt:
             potvrdena_vynimka_val = st.checkbox(
-                "Potvrdzujem túto výnimku (posledné slovo mám ja – Human-in-the-Loop)",
+                "Potvrdzujem výnimku",
                 value=potvrdena_vynimka,
                 key="chk_potvrd_vynimku",
             )
 
-        blokovane_bez_potvrdenia = bool(ma_vyplneny_ciel and ma_realnu_vynimku and not potvrdena_vynimka_val)
+        blokovane_bez_potvrdenia = bool(tvrdy_konflikt and not potvrdena_vynimka_val)
 
         sync_col, fa_col = st.columns(2)
         with sync_col:
@@ -2628,21 +2604,12 @@ elif "Veliteľský mostík" in menu:
                 "Sync do GCal",
                 value=False,
                 key="chk_sync_gcal",
-                help="Predvolene vypnuté (DRY-RUN). Zápis ide cez dispecer.naplanuj_a_zapis až po Human-in-the-Loop.",
             )
-            potvrd_gcal_hitl = False
-            if sync_do_gcal:
-                potvrd_gcal_hitl = st.checkbox(
-                    "Potvrdzujem sync do GCal (Human-in-the-Loop)",
-                    value=False,
-                    key="chk_potvrd_gcal_hitl",
-                )
         with fa_col:
             pripravit_koncept_fa = st.checkbox(
                 "Pripraviť koncept FA",
                 value=False,
                 key="chk_koncept_fa",
-                help="Predvolene vypnuté. Uloží len DRAFT väzbu na dopyt_id, bez čísla faktúry a bez odoslania.",
             )
 
         if st.button("💾 Zapísať dopyt / výjazd (+ Kniha jázd)", type="primary", use_container_width=True, key="btn_uloz_dopyt_mostik"):
@@ -2724,10 +2691,7 @@ elif "Veliteľský mostík" in menu:
                 )
 
                 gcal_msg = ""
-                if sync_do_gcal and not potvrd_gcal_hitl:
-                    _zapis_gcal_log(novy_id, "CAKA_NA_HITL", "Sync do GCal ostal vypnutý, chýba Human-in-the-Loop potvrdenie.")
-                    gcal_msg = " + GCal čaká na potvrdenie (DB ostáva uložená)"
-                elif sync_do_gcal and potvrd_gcal_hitl:
+                if sync_do_gcal:
                     try:
                         gcal_obj = naplanuj_a_zapis(
                             {
