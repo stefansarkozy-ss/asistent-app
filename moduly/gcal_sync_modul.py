@@ -467,8 +467,9 @@ def skontroluj_kolizie_v_kalendari(
     koniec_str: str,
     krajina_kod: str = "SR",
     buffer_minut: int = 30,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Skontroluje časový prekryv alebo tesnú rezervu v Google Kalendári a v lokálnych väzbách."""
+    """Skontroluje časový prekryv. Lokálna DB a Google Kalendár ostávajú oddelené."""
     init_gcal_db()
     calendar_id = str(os.getenv("ETIEN_GCAL_CALENDAR_ID") or "primary").strip() or "primary"
     krajina_norm = _normalizuj_krajinu(krajina_kod)
@@ -481,7 +482,11 @@ def skontroluj_kolizie_v_kalendari(
     req_end = dt.datetime.fromisoformat(end_iso).astimezone(tz) + dt.timedelta(minutes=max(0, int(buffer_minut)))
 
     kolizie: list[dict[str, str]] = []
-    service, _ = _ziskaj_gcal_sluzbu(allow_interactive_auth=False)
+    service = None
+    gcal_nacitany = False
+    if dry_run is not True:
+        service, _ = _ziskaj_gcal_sluzbu(allow_interactive_auth=False)
+        gcal_nacitany = service is not None
     if service is not None:
         try:
             day_start = dt.datetime.combine(req_start.date(), dt.time(0, 0), tzinfo=tz).isoformat()
@@ -525,7 +530,7 @@ def skontroluj_kolizie_v_kalendari(
                 SELECT organizacia, sluzba, odchod_cas, zaciatok_cas, koniec_cas, gcal_event_id, sync_stav
                 FROM gcal_vazby
                 WHERE datum_akcie = ?
-                  AND sync_stav IN ('SYNCHRONIZOVANE', 'CAKA_NA_PRIHLASENIE', 'PRIPRAVENE')
+                  AND sync_stav IN ('SYNCHRONIZOVANE', 'CAKA_NA_PRIHLASENIE', 'PRIPRAVENE', 'UNVERIFIED_NO_GCAL', 'KOLIZIA_KALENDARA')
                 """,
                 (d_iso,),
             ).fetchall()
@@ -542,7 +547,12 @@ def skontroluj_kolizie_v_kalendari(
                     if v_s < req_end and v_e > req_start:
                         event_id = str(event_v or "").strip()
                         stav = str(stav_v or "").strip()
-                        lokalna_caka = (not event_id) or stav == "CAKA_NA_PRIHLASENIE"
+                        lokalna_caka = (not event_id) or stav in {
+                            "CAKA_NA_PRIHLASENIE",
+                            "UNVERIFIED_NO_GCAL",
+                            "PRIPRAVENE",
+                            "KOLIZIA_KALENDARA",
+                        }
                         kolizie.append(
                             {
                                 "zdroj": "Lokálna DB (gcal_vazby)",
@@ -561,13 +571,19 @@ def skontroluj_kolizie_v_kalendari(
 
     gcal_kolizie = [k for k in kolizie if str(k.get("zdroj") or "") == "Google Kalendár"]
     lokalne_kolizie = [k for k in kolizie if str(k.get("zdroj") or "") != "Google Kalendár"]
+    if dry_run is True or not gcal_nacitany:
+        gcal_kolizie = []
     return {
         "ma_koliziu": len(gcal_kolizie) > 0,
         "ma_koliziu_gcal": len(gcal_kolizie) > 0,
         "ma_koliziu_db": len(lokalne_kolizie) > 0,
-        "pocet": len(kolizie),
-        "kolizie": kolizie,
-        "gcal_dostupny": service is not None,
+        "pocet": len(gcal_kolizie) + len(lokalne_kolizie),
+        "kolizie": gcal_kolizie + lokalne_kolizie,
+        "gcal_kolizie": gcal_kolizie,
+        "lokalne_kolizie": lokalne_kolizie,
+        "gcal_dostupny": gcal_nacitany,
+        "gcal_prazdny": bool(gcal_nacitany and not gcal_kolizie),
+        "dry_run": dry_run is True,
     }
 
 
@@ -966,18 +982,29 @@ def odosli_udalost_s_kontrolou(
             koniec_str=kon_clean,
             krajina_kod=krajina_clean,
             buffer_minut=buffer_minut,
+            dry_run=False,
         )
         if (kol_res.get("ma_koliziu_gcal") or kol_res.get("ma_koliziu_db")) and not potvrdenie_kolizie:
             kol_popis = ", ".join(
                 f"{k.get('zdroj')}: {k.get('nazov')} ({k.get('od')}–{k.get('do')})"
                 for k in (kol_res.get("kolizie") or [])
             )
+            gcal_popis = ", ".join(
+                f"{k.get('zdroj')}: {k.get('nazov')} ({k.get('od')}–{k.get('do')})"
+                for k in (kol_res.get("gcal_kolizie") or [])
+            )
+            lokal_popis = ", ".join(
+                f"{k.get('zdroj')}: {k.get('nazov')} ({k.get('od')}–{k.get('do')})"
+                for k in (kol_res.get("lokalne_kolizie") or [])
+            )
             if kol_res.get("ma_koliziu_gcal"):
-                kol_sprava = f"Zistená kolízia v Google Kalendári ({kol_popis}). Potvrďte výnimku alebo upravte čas."
+                kol_sprava = f"Zistená kolízia v Google Kalendári ({gcal_popis}). Potvrďte výnimku alebo upravte čas."
+                if lokal_popis:
+                    kol_sprava += f" Lokálna DB, nie Google Kalendár: {lokal_popis}."
                 kol_titulok = f"Kolízia v Google Kalendári ({org_clean})"
             else:
                 kol_sprava = (
-                    f"Zistená kolízia v lokálnej DB, nie v Google Kalendári ({kol_popis}). "
+                    f"Zistená kolízia v lokálnej DB, nie v Google Kalendári ({lokal_popis or kol_popis}). "
                     "Potvrďte výnimku alebo upravte čas."
                 )
                 kol_titulok = f"Kolízia v lokálnej DB ({org_clean})"

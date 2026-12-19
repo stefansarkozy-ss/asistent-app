@@ -117,6 +117,10 @@ if "gcal_dry_run" not in st.session_state:
     st.session_state["gcal_dry_run"] = True
 if "gcal_schvalene_clovekom" not in st.session_state:
     st.session_state["gcal_schvalene_clovekom"] = False
+if "chk_sync_gcal" not in st.session_state:
+    st.session_state["chk_sync_gcal"] = False
+if "chk_koncept_fa" not in st.session_state:
+    st.session_state["chk_koncept_fa"] = False
 
 st.markdown(
     """
@@ -328,6 +332,69 @@ def init_kniha_jazd_table() -> None:
 
 
 init_kniha_jazd_table()
+
+
+def _zapis_gcal_log(dopyt_id: int | None, stav: str, sprava: str) -> None:
+    """Zapíše stav GCal do lokálneho auditu. Chyba logu nesmie zablokovať uloženie dopytu."""
+    try:
+        with get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO etien_audit_logs (
+                    timestamp, jurisdikcia, eticky_status, pravny_status,
+                    ekonomicky_status, psychologicky_status, detaily
+                ) VALUES (?, 'SR', 'GCAL', ?, '', '', ?)
+                """,
+                (
+                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    str(stav or "CHYBA")[:80],
+                    f"dopyt_id={dopyt_id} | {sprava}"[:500],
+                ),
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+
+def _uloz_koncept_faktury(
+    dopyt_id: int,
+    odberatel: str,
+    popis: str,
+    suma: float,
+    mena: str,
+    krajina: str,
+) -> int | None:
+    """Nový DRAFT naviazaný na dopyt_id. Nečísluje, neodosiela a existujúce faktúry neprepisuje."""
+    payload = json.dumps(
+        {
+            "dopyt_id": int(dopyt_id),
+            "stav": "DRAFT",
+            "cislo_faktury": None,
+            "odoslane": False,
+        },
+        ensure_ascii=False,
+    )
+    with get_connection() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO vnutorne_faktury (
+                dopyt_id, datum_generovania, entita, odberatel, popis_sluzieb,
+                suma_celkom, mena, stav_podkladu, json_payload
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'DRAFT', ?)
+            """,
+            (
+                int(dopyt_id),
+                datetime.now().strftime("%Y-%m-%d %H:%M"),
+                str(krajina or "SR"),
+                str(odberatel or "").strip(),
+                str(popis or "DRAFT"),
+                float(suma or 0.0),
+                str(mena or "EUR"),
+                payload,
+            ),
+        )
+        conn.commit()
+        return int(cur.lastrowid or 0) or None
 
 
 def vloz_zaznam_knihy_jazd(zaznam: dict[str, Any]) -> int | None:
@@ -2390,22 +2457,33 @@ elif "Veliteľský mostík" in menu:
             ubytovanie=form_ubyt,
             krajina_kod=kraj_kod,
         )
-        celkova_suma_balika = round(balík["celkova_suma"] + form_korekcia, 2)
+        sucet_poloziek = round(
+            float(balík["suma_sluzba"])
+            + float(balík["suma_cesta"])
+            + float(balík["suma_km"])
+            + float(balík["suma_ubytovanie"])
+            + float(form_korekcia),
+            2,
+        )
+        celkova_suma_balika = sucet_poloziek
 
         sluzba_cas_str = f"{sluzba_od_val.strftime('%H:%M')}–{sluzba_do_val.strftime('%H:%M')}"
         cesta_cas_str = f"{cesta_od_val.strftime('%H:%M')}–{cesta_do_val.strftime('%H:%M')}"
+        okno_cesty_h = _rozdiel_casov_v_hodinach(cesta_od_val, cesta_do_val)
+        rezerva_okna_h = round(max(0.0, okno_cesty_h - float(spolu_hodiny) - float(form_cesta_pre_vypocet)), 2)
 
         st.markdown(
             f"""
             <div class="etien-summary-bar">
                 <div class="etien-summary-grid">
                     <span><strong>Čas služby:</strong> {sluzba_cas_str} ({spolu_hodiny:g} h)</span>
-                    <span><strong>Čas cesty:</strong> {cesta_cas_str} ({form_cesta:g} h)</span>
+                    <span><strong>Čas cesty:</strong> {cesta_cas_str} (okno {okno_cesty_h:g} h = služba {spolu_hodiny:g} h + cesta {form_cesta_pre_vypocet:g} h + rezerva {rezerva_okna_h:g} h)</span>
                     <span><strong>Služby ({rozpis_sluzieb_txt}):</strong> {peniaze(balík["suma_sluzba"], mena_kod)}</span>
-                    <span><strong>Cesta:</strong> {peniaze(balík["suma_cesta"], mena_kod)}</span>
-                    <span><strong>Km ({km_spolu_efektivne:g} km · {form_spotreba:g}l/100km · {form_cena_paliva:g}{sym_kod}/l):</strong> {peniaze(balík["suma_km"], mena_kod)}</span>
+                    <span><strong>Cesta (čas):</strong> {peniaze(balík["suma_cesta"], mena_kod)}</span>
+                    <span><strong>Cesta (palivo/km, {km_spolu_efektivne:g} km · {form_spotreba:g}l/100km · {form_cena_paliva:g}{sym_kod}/l):</strong> {peniaze(balík["suma_km"], mena_kod)}</span>
                     <span><strong>Ubytovanie:</strong> {peniaze(balík["suma_ubytovanie"], mena_kod)}</span>
                     <span><strong>Korekcia:</strong> {peniaze(form_korekcia, mena_kod)}</span>
+                    <span><strong>Súčet položiek:</strong> {peniaze(balík["suma_sluzba"], mena_kod)} + {peniaze(balík["suma_cesta"], mena_kod)} + {peniaze(balík["suma_km"], mena_kod)} + {peniaze(balík["suma_ubytovanie"], mena_kod)} + {peniaze(form_korekcia, mena_kod)} = {peniaze(sucet_poloziek, mena_kod)}</span>
                     <span class="etien-summary-total">Spolu: {peniaze(celkova_suma_balika, mena_kod)}</span>
                 </div>
             </div>
@@ -2473,9 +2551,15 @@ elif "Veliteľský mostík" in menu:
                 zobrazena_zona = ZONA_ZLTA
             zobrazeny_odznak = "🟢" if zobrazena_zona == "ZELENÁ" else ("🟠" if zobrazena_zona == ZONA_ORANZOVA else "🟡")
 
-        cisty_vynos_val = _cislo(ekon.get("cisty_vynos"), 0.0)
-        priame_naklady_val = _cislo(ekon.get("priame_naklady_spolu"), 0.0)
-        realny_hod_vynos_val = _cislo(ekon.get("realny_hod_vynos"), 0.0)
+        ekon_balik = balík.get("ekonomika") if isinstance(balík.get("ekonomika"), dict) else {}
+        priame_naklady_val = round(float(balík["suma_km"]) + float(balík["suma_ubytovanie"]), 2)
+        cisty_vynos_val = round(float(celkova_suma_balika) - priame_naklady_val, 2)
+        hodnota_cesty_val = float(balík["suma_cesta"])
+        if spolu_hodiny > 0:
+            realny_hod_vynos_val = round((cisty_vynos_val - hodnota_cesty_val) / float(spolu_hodiny), 2)
+        else:
+            realny_hod_vynos_val = 0.0
+        _ = ekon_balik
 
         zobraz_ekon_hlasenie = bool(
             ma_vyplneny_ciel and (ma_realnu_vynimku or je_kriza_stav or bool(ekon.get("vyzaduje_schvalenie")))
@@ -2483,9 +2567,11 @@ elif "Veliteľský mostík" in menu:
         if zobraz_ekon_hlasenie:
             st.markdown(
                 f"{zobrazeny_odznak} **Zóna: {zobrazena_zona}** — "
-                f"**Čistý výnos:** {peniaze(cisty_vynos_val, mena_kod)} | "
+                f"**Čistý výnos:** {peniaze(cisty_vynos_val, mena_kod)} "
+                f"(Spolu {peniaze(celkova_suma_balika, mena_kod)} − priame náklady {peniaze(priame_naklady_val, mena_kod)}) | "
                 f"**Priame náklady:** {peniaze(priame_naklady_val, mena_kod)} | "
-                f"**Reálny výnos:** {peniaze(realny_hod_vynos_val, mena_kod)}/h"
+                f"**Reálny výnos:** {peniaze(realny_hod_vynos_val, mena_kod)}/h "
+                f"((čistý výnos − cesta čas {peniaze(hodnota_cesty_val, mena_kod)}) / {spolu_hodiny:g} h)"
             )
 
         spojenia_raw = _bezpecne_volaj_dirigenta(neuro, "suggest_trip_bundling", [], cmd_datum.strftime("%Y-%m-%d"), form_miesto)
@@ -2493,7 +2579,29 @@ elif "Veliteľský mostík" in menu:
 
         if spojenia and ma_vyplneny_ciel:
             st.warning("🔗 **Lokálna DB (dopyty / kniha jázd):** " + " | ".join(spojenia))
-        st.caption("Google Kalendár: v tomto DRY-RUN režime sa prázdny alebo nenačítaný kalendár neberie ako kolízia. Kolízie vyššie sú z lokálnej DB.")
+        if ma_vyplneny_ciel:
+            try:
+                from moduly.gcal_sync_modul import skontroluj_kolizie_v_kalendari
+
+                kol_ui = skontroluj_kolizie_v_kalendari(
+                    datum_str=cmd_datum.strftime("%Y-%m-%d"),
+                    zaciatok_str=cesta_od_val.strftime("%H:%M"),
+                    koniec_str=sluzba_do_val.strftime("%H:%M"),
+                    krajina_kod=kraj_kod,
+                    dry_run=True,
+                )
+            except Exception:
+                kol_ui = {}
+            lokalne_ui = kol_ui.get("lokalne_kolizie") if isinstance(kol_ui, dict) else []
+            if lokalne_ui:
+                popis_lokal = " | ".join(
+                    f"{k.get('nazov')} ({k.get('od')}–{k.get('do')})" for k in lokalne_ui if isinstance(k, dict)
+                )
+                st.warning("Lokálna DB (`gcal_vazby`), nie Google Kalendár: " + popis_lokal)
+            st.caption(
+                "Google Kalendár: DRY-RUN, kalendár nie je načítaný ako zdroj kolízie. "
+                "Prázdny alebo nenačítaný kalendár sa nevypisuje ako existujúca udalosť."
+            )
 
         if bool(st.session_state.get(MISSING_TARGET_ATTEMPT_KEY, False)) and not ma_vyplneny_ciel:
             st.warning("🟠 Doplňte cieľ, partnera alebo región.")
@@ -2513,6 +2621,29 @@ elif "Veliteľský mostík" in menu:
             )
 
         blokovane_bez_potvrdenia = bool(ma_vyplneny_ciel and ma_realnu_vynimku and not potvrdena_vynimka_val)
+
+        sync_col, fa_col = st.columns(2)
+        with sync_col:
+            sync_do_gcal = st.checkbox(
+                "Sync do GCal",
+                value=False,
+                key="chk_sync_gcal",
+                help="Predvolene vypnuté (DRY-RUN). Zápis ide cez dispecer.naplanuj_a_zapis až po Human-in-the-Loop.",
+            )
+            potvrd_gcal_hitl = False
+            if sync_do_gcal:
+                potvrd_gcal_hitl = st.checkbox(
+                    "Potvrdzujem sync do GCal (Human-in-the-Loop)",
+                    value=False,
+                    key="chk_potvrd_gcal_hitl",
+                )
+        with fa_col:
+            pripravit_koncept_fa = st.checkbox(
+                "Pripraviť koncept FA",
+                value=False,
+                key="chk_koncept_fa",
+                help="Predvolene vypnuté. Uloží len DRAFT väzbu na dopyt_id, bez čísla faktúry a bez odoslania.",
+            )
 
         if st.button("💾 Zapísať dopyt / výjazd (+ Kniha jázd)", type="primary", use_container_width=True, key="btn_uloz_dopyt_mostik"):
             predstartove_chyby = _spusti_tichy_predstartovy_audit(
@@ -2569,67 +2700,93 @@ elif "Veliteľský mostík" in menu:
                     }
                 )
 
-                kj_id = None
-                if km_spolu_efektivne > 0.0:
-                    kj_id = vloz_zaznam_knihy_jazd(
-                        {
-                            "dopyt_id": novy_id,
-                            "datum_jazdy": datum_akcie_str,
-                            "odchod_cas": cesta_od_val.strftime("%H:%M"),
-                            "prichod_cas": cesta_do_val.strftime("%H:%M"),
-                            "sluzba_cas": sluzba_cas_str,
-                            "vychodisko": vychodisko_ciste,
-                            "ciel": ciel_cisty,
-                            "krajina": kraj_kod,
-                            "ucel": sluzba_na_zapis,
-                            "km_spolu": km_spolu_efektivne,
-                            "rezim_trasy": "Tam a späť" if km_tam_a_spat else "Zadané km spolu",
-                            "spotreba_l_100km": form_spotreba,
-                            "palivo_typ": palivo_typ_sel,
-                            "cena_paliva": form_cena_paliva,
-                            "naklad_palivo": balík["suma_km"],
-                            "mena": mena_kod,
-                            "stav": "AUTOMATICKY",
-                            "poznamka": f"Nadväznosť na dopyt #{novy_id} ({stav_zapisu})",
-                        }
-                    )
+                kj_id = vloz_zaznam_knihy_jazd(
+                    {
+                        "dopyt_id": novy_id,
+                        "datum_jazdy": datum_akcie_str,
+                        "odchod_cas": cesta_od_val.strftime("%H:%M"),
+                        "prichod_cas": cesta_do_val.strftime("%H:%M"),
+                        "sluzba_cas": sluzba_cas_str,
+                        "vychodisko": vychodisko_ciste,
+                        "ciel": ciel_cisty,
+                        "krajina": kraj_kod,
+                        "ucel": sluzba_na_zapis,
+                        "km_spolu": km_spolu_efektivne,
+                        "rezim_trasy": "Tam a späť" if km_tam_a_spat else "Zadané km spolu",
+                        "spotreba_l_100km": form_spotreba,
+                        "palivo_typ": palivo_typ_sel,
+                        "cena_paliva": form_cena_paliva,
+                        "naklad_palivo": balík["suma_km"],
+                        "mena": mena_kod,
+                        "stav": "AUTOMATICKY",
+                        "poznamka": f"Nadväznosť na dopyt #{novy_id} ({stav_zapisu})",
+                    }
+                )
 
                 gcal_msg = ""
-                # Zápis do Google Kalendára ostáva zablokovaný, kým schvalene_clovekom nie je True.
+                if sync_do_gcal and not potvrd_gcal_hitl:
+                    _zapis_gcal_log(novy_id, "CAKA_NA_HITL", "Sync do GCal ostal vypnutý, chýba Human-in-the-Loop potvrdenie.")
+                    gcal_msg = " + GCal čaká na potvrdenie (DB ostáva uložená)"
+                elif sync_do_gcal and potvrd_gcal_hitl:
+                    try:
+                        gcal_obj = naplanuj_a_zapis(
+                            {
+                                "id": int(novy_id),
+                                "partner": ciel_cisty,
+                                "miesto": ciel_cisty,
+                                "sluzba": sluzba_na_zapis,
+                                "datum": datum_akcie_str,
+                                "cas": sluzba_od_val.strftime("%H:%M"),
+                                "koniec": sluzba_do_val.strftime("%H:%M"),
+                                "odchod": cesta_od_val.strftime("%H:%M"),
+                                "hodiny": float(spolu_hodiny),
+                                "km": float(km_spolu_efektivne),
+                                "krajina": kraj_kod,
+                                "poznamka": poznamka_zapis,
+                                "schvalene_clovekom": True,
+                                "gcal_write_enabled": True,
+                                "vynimka_potvrdena": bool(potvrdena_vynimka_val),
+                            },
+                            dry_run=False,
+                        )
+                        dispecing_gcal = gcal_obj.get("dispecing") if isinstance(gcal_obj.get("dispecing"), dict) else {}
+                        if dispecing_gcal.get("zapisane_do_kalendara") is True:
+                            gcal_msg = " + GCal"
+                        else:
+                            dovod_gcal = str(dispecing_gcal.get("dovod") or dispecing_gcal.get("gcal_status") or "GCal zápis sa nepodaril.")
+                            _zapis_gcal_log(novy_id, str(dispecing_gcal.get("gcal_status") or "CHYBA"), dovod_gcal)
+                            gcal_msg = " + GCal sa nepodaril (DB ostáva uložená)"
+                    except Exception as exc:
+                        _zapis_gcal_log(novy_id, "CHYBA", f"{type(exc).__name__}: {exc}")
+                        gcal_msg = " + GCal sa nepodaril (DB ostáva uložená)"
+                else:
+                    gcal_msg = ""
 
-                _bezpecne_volaj_dirigenta(
-                    neuro,
-                    "learn_partner_pattern",
-                    None,
-                    partner=ciel_cisty,
-                    krajina=kraj_kod,
-                    sluzba=sluzba_na_zapis,
-                    hodiny=float(spolu_hodiny),
-                    km=float(km_spolu_efektivne),
-                    cas_cesta_h=float(form_cesta_pre_vypocet),
-                    ubytovanie_eur=na_eur(float(ubyt_v_mene), mena_kod),
-                    odmena=na_eur(float(odmena_v_mene), mena_kod),
-                )
-                if potvrdena_vynimka_val:
-                    _bezpecne_volaj_dirigenta(
-                        neuro,
-                        "zapis_rozhodnutie_dirigenta",
-                        None,
-                        "VYNIMKA_SCHVALENA",
-                        {
-                            "dopyt_id": novy_id,
-                            "miesto": ciel_cisty,
-                            "sluzba": sluzba_na_zapis,
-                            "datum": datum_akcie_str,
-                            "dovody": vynimky_ciste,
-                        },
-                    )
+                fa_msg = ""
+                if pripravit_koncept_fa:
+                    try:
+                        fa_id = _uloz_koncept_faktury(
+                            dopyt_id=int(novy_id),
+                            odberatel=ciel_cisty,
+                            popis=f"DRAFT • {sluzba_na_zapis} ({datum_akcie_str}): {spolu_hodiny:g} h",
+                            suma=float(odmena_v_mene),
+                            mena=mena_kod,
+                            krajina=kraj_kod,
+                        )
+                        fa_msg = f" + koncept FA #{fa_id}" if fa_id else " + koncept FA"
+                    except Exception as exc:
+                        _zapis_gcal_log(novy_id, "FA_DRAFT_CHYBA", f"{type(exc).__name__}: {exc}")
+                        fa_msg = " + koncept FA sa nepodaril (DB ostáva uložená)"
+
+                st.session_state["gcal_write_enabled"] = False
+                st.session_state["gcal_dry_run"] = True
+                st.session_state["gcal_schvalene_clovekom"] = False
 
                 st.session_state[MISSING_TARGET_ATTEMPT_KEY] = False
                 st.session_state.pop(LAST_AUTO_PARTNER_INFO_KEY, None)
                 osviez_dirigent_cache()
                 kj_msg = f" + Kniha jázd #{kj_id}" if kj_id else ""
-                st.toast(f"Záznam #{novy_id}{kj_msg}{gcal_msg} bol uložený ({stav_zapisu}).")
+                st.toast(f"Záznam #{novy_id}{kj_msg}{gcal_msg}{fa_msg} bol uložený ({stav_zapisu}).")
                 st.rerun()
 
 elif "Kniha jázd" in menu:
