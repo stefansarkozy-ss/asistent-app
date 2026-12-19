@@ -358,6 +358,26 @@ def peniaze(suma: Any, mena: str = "EUR") -> str:
     return f"{text} €"
 
 
+def najdi_datum_v_texte(hodnota: Any) -> date | None:
+    """Nájde dátum v voľnom texte dopytu (29.12.2026 aj 2026-12-29)."""
+    s = str(hodnota or "").strip()
+    if not s:
+        return None
+    m_iso = re.search(r"\b(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\b", s)
+    if m_iso:
+        try:
+            return date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+        except ValueError:
+            pass
+    m_sk = re.search(r"\b(\d{1,2})\.\s*(\d{1,2})\.\s*(20\d{2})\b", s)
+    if m_sk:
+        try:
+            return date(int(m_sk.group(3)), int(m_sk.group(2)), int(m_sk.group(1)))
+        except ValueError:
+            pass
+    return None
+
+
 def ako_datum(hodnota: Any) -> date | None:
     if hodnota is None or isinstance(hodnota, bool):
         return None
@@ -373,7 +393,7 @@ def ako_datum(hodnota: Any) -> date | None:
             return datetime.strptime(txt[:10], vzor).date()
         except ValueError:
             continue
-    return None
+    return najdi_datum_v_texte(txt)
 
 
 def ako_cas(hodnota: Any) -> time | None:

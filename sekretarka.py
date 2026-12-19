@@ -135,11 +135,21 @@ def _normalizuj_vystup(surovy_text: str, data: dict[str, Any] | None) -> dict[st
         krajina = str(zdroj.get("krajina") or "").strip()
         mena = str(zdroj.get("mena") or "").strip().upper()
     km = max(0.0, _cislo(zdroj.get("vzdialenost_km", zdroj.get("km")), 0.0))
+    datum_txt = str(zdroj.get("datum") or "").strip()
+    if not datum_txt:
+        try:
+            from pravidla import najdi_datum_v_texte
+
+            najdeny = najdi_datum_v_texte(surovy_text)
+            if najdeny is not None:
+                datum_txt = najdeny.isoformat()
+        except Exception:
+            datum_txt = ""
     objednavka = {
         "partner": str(zdroj.get("partner") or zdroj.get("miesto") or "").strip(),
         "miesto": str(zdroj.get("miesto") or zdroj.get("partner") or "").strip(),
         "sluzba": str(zdroj.get("sluzba") or "").strip(),
-        "datum": str(zdroj.get("datum") or "").strip(),
+        "datum": datum_txt,
         "cas": str(zdroj.get("cas") or "").strip(),
         "hodiny": max(0.0, _cislo(zdroj.get("hodiny"), 0.0)),
         "km": km,

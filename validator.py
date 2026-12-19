@@ -29,6 +29,7 @@ from pravidla import (
     _cislo as _pravidla_cislo,
     ako_cas,
     ako_datum,
+    najdi_datum_v_texte,
     je_krizovy_text,
     kod_krajiny,
     navrhni_zretazenie_trasy,
@@ -112,7 +113,7 @@ def _num(hodnota: Any, default: float = 0.0) -> float:
 
 def _to_date(datum_obj: Any) -> dt.date:
     """Normalizuje dátum na dt.date bez rizika chyby pri neštandardnom vstupe."""
-    parsed = ako_datum(datum_obj)
+    parsed = ako_datum(datum_obj) or najdi_datum_v_texte(datum_obj)
     if parsed is not None:
         return parsed
     if isinstance(datum_obj, dt.datetime):
@@ -593,7 +594,14 @@ class EtienAsistentValidator:
         Overí týždenné zaťaženie (psychohygiena) a rozlíši zhodnú službu (duplicitu)
         od inej služby / paralelného úkonu v tom istom okne dní.
         """
-        den = _to_date(datum_obj)
+        parsed_den = ako_datum(datum_obj) or najdi_datum_v_texte(datum_obj)
+        if parsed_den is None:
+            return {
+                "tyzden_hodiny": round(max(0.0, _num(nove_hodiny, 0.0)), 2),
+                "mozna_duplicita": False,
+                "paralelna_sluzba": False,
+            }
+        den = parsed_den
         prahy = self._aktualne_prahy()
         okno = max(0, int(okno_dni if okno_dni is not None else prahy["duplicita_okno_dni"]))
         d_min = (den - dt.timedelta(days=okno)).strftime("%Y-%m-%d")
@@ -1422,7 +1430,10 @@ def normalizuj_objednavku(obj: dict[str, Any] | None) -> dict[str, Any]:
         _prve_neprazdne(data, "sluzba", "sluzby", "typ_sluzby", "service_type") or ""
     ).strip()
     datum_raw = _prve_neprazdne(data, "datum", "datum_akcie", "datum_zisteny")
-    datum_obj = ako_datum(datum_raw)
+    surovy_pre_datum = str(
+        _prve_neprazdne(data, "surovy_text", "text", "predmet", "popis", "poznamka") or ""
+    ).strip()
+    datum_obj = ako_datum(datum_raw) or najdi_datum_v_texte(datum_raw) or najdi_datum_v_texte(surovy_pre_datum)
     krajina_zdroj = _prve_neprazdne(data, "krajina", "entita", "miesto", "partner") or partner or miesto
     krajina = kod_krajiny(krajina_zdroj)
     mena_raw = str(_prve_neprazdne(data, "mena") or "").strip().upper()

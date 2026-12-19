@@ -28,6 +28,7 @@ from pravidla import (
     ZONA_ZLTA,
     _cislo,
     ako_datum,
+    najdi_datum_v_texte,
     kod_krajiny,
     peniaze,
     rozpoznej_kontext_lokality,
@@ -479,33 +480,18 @@ def _rozpoznaj_sluzbu_zo_skratky_alebo_textu(
 
 
 def _rozparsuj_datum_z_textu(text: str):
-    s = str(text or "").strip()
-    if not s:
-        return None
-    m_iso = re.search(r"\\b(20\\d{2})[-/.](\\d{1,2})[-/.](\\d{1,2})\\b", s)
-    if m_iso:
-        try:
-            return datetime(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))).date()
-        except ValueError:
-            pass
-    m_sk = re.search(r"\\b(\\d{1,2})\.\\s*(\\d{1,2})\.\\s*(20\\d{2})\\b", s)
-    if m_sk:
-        try:
-            return datetime(int(m_sk.group(3)), int(m_sk.group(2)), int(m_sk.group(1))).date()
-        except ValueError:
-            pass
-    return None
+    return najdi_datum_v_texte(text)
 
 
 def _vycisti_partnera_zo_vstupu(text: str) -> str:
     s = str(text or "").strip()
     if not s:
         return ""
-    s = re.sub(r"\\b20\\d{2}[-/.]\\d{1,2}[-/.]\\d{1,2}\\b", " ", s)
-    s = re.sub(r"\\b\\d{1,2}\.\\s*\\d{1,2}\.\\s*20\\d{2}\\b", " ", s)
-    s = re.sub(r"\\s*\+\\s*", " ", s)
-    s = re.sub(r"\\b(?:SS|SI|KI|V|K)\\b", " ", s, flags=re.IGNORECASE)
-    s = re.sub(r"\\s{2,}", " ", s).strip(" ,;-/")
+    s = re.sub(r"\b20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\b", " ", s)
+    s = re.sub(r"\b\d{1,2}\.\s*\d{1,2}\.\s*20\d{2}\b", " ", s)
+    s = re.sub(r"\s*\+\s*", " ", s)
+    s = re.sub(r"\b(?:SS|SI|KI|V|K)\b", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s{2,}", " ", s).strip(" ,;-/")
     return s or str(text or "").strip()
 
 
@@ -963,8 +949,9 @@ def _aplikuj_navrh_do_policok_karty(
     hod_v = max(0.0, min(24.0, _cislo(navrh.get("hodiny"), 6.0)))
 
     st.session_state["form_krajina_sel"] = kraj_v
-    if navrh.get("datum_akcie") is not None:
-        st.session_state["form_datum_akcie"] = navrh["datum_akcie"]
+    parsed_navrh = ako_datum(navrh.get("datum_akcie")) or najdi_datum_v_texte(navrh.get("datum_akcie"))
+    if parsed_navrh is not None:
+        st.session_state["form_datum_akcie"] = parsed_navrh
     if aktualizuj_miesto and navrh.get("partner"):
         st.session_state["form_miesto"] = str(navrh["partner"]).strip()
 
@@ -1198,6 +1185,10 @@ def _spusti_retazec_objednavky(
     obj = dict(sekretarka_vysledok.get("objednavka") or sekretarka_vysledok)
     if sekretarka_vysledok.get("tam_a_spat") is True or obj.get("tam_a_spat") is True:
         obj["tam_a_spat"] = True
+    parsed_z_textu = najdi_datum_v_texte(text) if not simulacia else None
+    if parsed_z_textu is not None:
+        obj["datum"] = parsed_z_textu.isoformat()
+        obj["datum_akcie"] = parsed_z_textu.isoformat()
     obj["schvalene_clovekom"] = False
     validacia = skontroluj_objednavku(obj)
     zona = str(validacia.get("zona") or "ORANŽOVÁ")
@@ -1579,6 +1570,9 @@ sluzby_moznosti = _ziskaj_sluzby_moznosti()
 
 st.session_state.setdefault("cmd_dotaz_in", "")
 st.session_state.setdefault("form_datum_akcie", datetime.now().date())
+_datum_z_dopytu = najdi_datum_v_texte(st.session_state.get("cmd_dotaz_in"))
+if _datum_z_dopytu is not None:
+    st.session_state["form_datum_akcie"] = _datum_z_dopytu
 st.session_state.setdefault("form_krajina_sel", "SR")
 st.session_state.setdefault("form_miesto", "")
 st.session_state.setdefault("form_vychodisko", "Bratislava")
