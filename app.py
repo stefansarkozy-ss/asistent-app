@@ -244,18 +244,27 @@ st.markdown(
         background: #f8fafc;
         border: 1px solid #e2e8f0;
         border-radius: 10px;
-        padding: 0.65rem 0.8rem;
-        margin: 0.45rem 0 0.55rem 0;
+        padding: 0.55rem 0.75rem;
+        margin: 0.2rem 0 0.4rem 0;
     }
     .etien-line-subtotal {
-        background: #f1f5f9;
-        border: 1px solid #e2e8f0;
-        border-radius: 8px;
-        padding: 0.48rem 0.6rem;
-        font-size: 0.86rem;
-        font-weight: 600;
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        box-sizing: border-box;
+        width: 100%;
+        min-height: 2.5rem;
+        height: 2.5rem;
+        padding: 0 0.15rem;
+        background: transparent;
+        border: none;
+        border-radius: 0;
+        font-size: 1.05rem;
+        font-weight: 800;
         color: #0f172a;
-        text-align: center;
+        text-align: right;
+        letter-spacing: -0.01em;
+        white-space: nowrap;
     }
     .etien-summary-bar {
         background: #f8fafc;
@@ -364,6 +373,42 @@ st.markdown(
             min-width: min(100%, 10.5rem) !important;
             flex: 1 1 10.5rem !important;
         }
+        .st-key-service_rows_block [data-testid="stHorizontalBlock"] {
+            flex-wrap: wrap !important;
+        }
+        .st-key-service_rows_block [data-testid="stColumn"],
+        .st-key-service_rows_block [data-testid="column"] {
+            min-width: min(100%, 8.5rem) !important;
+            flex: 1 1 8.5rem !important;
+        }
+    }
+    .st-key-service_rows_block [data-testid="stVerticalBlock"] {
+        gap: 0.35rem !important;
+    }
+    .st-key-service_rows_block [data-testid="stHorizontalBlock"] {
+        align-items: center !important;
+    }
+    .st-key-service_rows_block [data-testid="stMarkdownContainer"] {
+        margin-bottom: 0 !important;
+    }
+    .st-key-service_rows_block [data-testid="stColumn"]:nth-child(4),
+    .st-key-service_rows_block [data-testid="column"]:nth-child(4),
+    .st-key-service_rows_block [data-testid="stColumn"]:nth-child(5),
+    .st-key-service_rows_block [data-testid="column"]:nth-child(5) {
+        align-self: flex-end !important;
+        display: flex !important;
+        flex-direction: column !important;
+        justify-content: flex-end !important;
+    }
+    .st-key-service_rows_block [data-testid="stSelectbox"] [role="group"],
+    .st-key-service_rows_block [data-testid="stNumberInputContainer"] {
+        min-height: 2.5rem !important;
+        height: 2.5rem !important;
+        box-sizing: border-box !important;
+    }
+    .st-key-service_rows_block .stButton > button {
+        min-height: 2.5rem !important;
+        height: 2.5rem !important;
     }
     </style>
     """,
@@ -2369,70 +2414,76 @@ elif "Veliteľský mostík" in menu:
         polozky_s_hodinami_a_sadzbou: list[tuple[str, float, float]] = []
         odstranit_id: str | None = None
 
-        for idx_r, r_item in enumerate(rows_state):
-            rid = str(r_item.get("id") or f"srv_{idx_r}")
-            st.session_state.setdefault(f"row_sluzba_{rid}", r_item.get("sluzba") or sluzby_moznosti[0])
-            st.session_state.setdefault(f"row_hodiny_{rid}", _cislo(r_item.get("hodiny"), 1.0))
-            st.session_state.setdefault(
-                f"row_sadzba_{rid}",
-                _cislo(
-                    r_item.get("sadzba"),
-                    _predvolena_sadzba_pre_sluzbu(str(st.session_state[f"row_sluzba_{rid}"]), kraj_kod),
-                ),
-            )
+        with st.container(key="service_rows_block"):
+            for idx_r, r_item in enumerate(rows_state):
+                rid = str(r_item.get("id") or f"srv_{idx_r}")
+                st.session_state.setdefault(f"row_sluzba_{rid}", r_item.get("sluzba") or sluzby_moznosti[0])
+                st.session_state.setdefault(f"row_hodiny_{rid}", _cislo(r_item.get("hodiny"), 1.0))
+                st.session_state.setdefault(
+                    f"row_sadzba_{rid}",
+                    _cislo(
+                        r_item.get("sadzba"),
+                        _predvolena_sadzba_pre_sluzbu(str(st.session_state[f"row_sluzba_{rid}"]), kraj_kod),
+                    ),
+                )
 
-            if idx_r == 0:
-                c_sl, c_hd, c_sz, c_rst, c_sub = st.columns([2.25, 0.95, 1.15, 0.45, 1.15])
-            else:
-                c_sl, c_hd, c_sz, c_rst, c_sub, c_del = st.columns([2.1, 0.9, 1.1, 0.45, 1.1, 0.45])
+                if idx_r == 0:
+                    c_sl, c_hd, c_sz, c_sub = st.columns(
+                        [2.5, 0.9, 1.15, 1.05],
+                        vertical_alignment="center",
+                        gap="small",
+                        wrap=True,
+                    )
+                else:
+                    c_sl, c_hd, c_sz, c_sub, c_del = st.columns(
+                        [2.3, 0.85, 1.1, 1.0, 0.42],
+                        vertical_alignment="center",
+                        gap="small",
+                        wrap=True,
+                    )
 
-            sl_sel = c_sl.selectbox(
-                f"Služba {idx_r + 1}",
-                sluzby_moznosti,
-                key=f"row_sluzba_{rid}",
-                on_change=_on_riadok_sluzba_change,
-                args=(rid,),
-            )
-            hd_val = c_hd.number_input(
-                "Hodiny (h)",
-                min_value=0.0,
-                max_value=24.0,
-                step=0.5,
-                key=f"row_hodiny_{rid}",
-                on_change=_on_riadok_hodiny_change,
-            )
-            sz_val = c_sz.number_input(
-                f"Cena / 1h ({sym_kod})",
-                min_value=0.0,
-                step=5.0,
-                key=f"row_sadzba_{rid}",
-            )
-            c_rst.markdown('<div style="padding-top:1.72rem;"></div>', unsafe_allow_html=True)
-            if c_rst.button("↺", key=f"btn_rst_rate_{rid}", help="Obnoviť cenníkovú sadzbu"):
-                st.session_state[f"row_sadzba_{rid}"] = _predvolena_sadzba_pre_sluzbu(str(sl_sel), kraj_kod)
+                sl_sel = c_sl.selectbox(
+                    f"Služba {idx_r + 1}",
+                    sluzby_moznosti,
+                    key=f"row_sluzba_{rid}",
+                    on_change=_on_riadok_sluzba_change,
+                    args=(rid,),
+                )
+                hd_val = c_hd.number_input(
+                    "Hodiny (h)",
+                    min_value=0.0,
+                    max_value=24.0,
+                    step=0.5,
+                    key=f"row_hodiny_{rid}",
+                    on_change=_on_riadok_hodiny_change,
+                )
+                sz_val = c_sz.number_input(
+                    f"Cena / 1h ({sym_kod})",
+                    min_value=0.0,
+                    step=5.0,
+                    key=f"row_sadzba_{rid}",
+                )
+
+                medzisucet_r = round(max(0.0, _cislo(hd_val, 0.0)) * max(0.0, _cislo(sz_val, 0.0)), 2)
+                c_sub.markdown(
+                    f'<div class="etien-line-subtotal">{peniaze(medzisucet_r, mena_kod)}</div>',
+                    unsafe_allow_html=True,
+                )
+                if idx_r > 0:
+                    if c_del.button("✕", key=f"btn_del_row_{rid}", help="Odstrániť tento riadok služby"):
+                        odstranit_id = rid
+
+                polozky_s_hodinami_a_sadzbou.append((str(sl_sel), max(0.0, _cislo(hd_val, 0.0)), max(0.0, _cislo(sz_val, 0.0))))
+
+            if odstranit_id is not None:
+                _odstran_riadok_sluzby(odstranit_id)
                 st.rerun()
 
-            medzisucet_r = round(max(0.0, _cislo(hd_val, 0.0)) * max(0.0, _cislo(sz_val, 0.0)), 2)
-            c_sub.markdown(
-                f'<div style="padding-top:1.72rem;"><div class="etien-line-subtotal">{peniaze(medzisucet_r, mena_kod)}</div></div>',
-                unsafe_allow_html=True,
+            st.button(
+                "➕ Pridať ďalšiu službu",
+                key="btn_pridaj_sluzbu_riadok",
+                on_click=_pridaj_riadok_sluzby,
             )
-            if idx_r > 0:
-                c_del.markdown('<div style="padding-top:1.72rem;"></div>', unsafe_allow_html=True)
-                if c_del.button("✕", key=f"btn_del_row_{rid}", help="Odstrániť tento riadok služby"):
-                    odstranit_id = rid
-
-            polozky_s_hodinami_a_sadzbou.append((str(sl_sel), max(0.0, _cislo(hd_val, 0.0)), max(0.0, _cislo(sz_val, 0.0))))
-
-        if odstranit_id is not None:
-            _odstran_riadok_sluzby(odstranit_id)
-            st.rerun()
-
-        st.button(
-            "➕ Pridať ďalšiu službu",
-            key="btn_pridaj_sluzbu_riadok",
-            on_click=_pridaj_riadok_sluzby,
-        )
 
         st.markdown('<div class="etien-section-box">', unsafe_allow_html=True)
         t1, t2, t3, t4, t5 = st.columns([1.05, 1.05, 1.05, 1.05, 1.1])
