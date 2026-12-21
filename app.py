@@ -28,6 +28,7 @@ from pravidla import (
     MEDZI_UZLY_KM,
     ZONA_CERVENA,
     ZONA_ORANZOVA,
+    ZONA_ZELENA,
     ZONA_ZLTA,
     _cislo,
     ako_datum,
@@ -39,10 +40,8 @@ from pravidla import (
     rozpoznej_kontext_lokality,
     sadzba_cesty_za_hodinu,
     sadzba_za_hodinu,
-    vyhodnot_harmonogram,
     vypocitaj_naklady,
     vypocitaj_spolocnu_ekonomiku,
-    ziskaj_pravidlo,
 )
 from sekretarka import RYCHLE_SABLONY, extrahuj_objednavku, simuluj_objednavku, simuluj_zo_sablony
 from validator import EtienAsistentValidator, skontroluj_objednavku
@@ -78,19 +77,11 @@ SERVICE_ROWS_KEY = "etien_service_rows_state"
 VYNIMKA_KONTEXT_KEY = "etien_vynimka_kontext"
 VYNIMKA_KEEP_PREFILL_KEY = "etien_vynimka_keep_prefill"
 AKTIVNY_DOPYT_ID_KEY = "etien_aktivny_dopyt_id"
+FRAGMENT_AKCIA_KEY = "etien_fragment_akcia"
 PREDVOLBA_MANUAL_KEY = "etien_manualne_polia"
 PREDVOLBA_STAV_KEY = "etien_predvolba_stav"
 CEZ_KEY = "etien_medzizastavky"
 NAVRAT_KEY = "form_navrat_do_vychodiska"
-HO_VAROVANIE_TOKENY = (
-    "home office",
-    "prácu z domu",
-    "pracu z domu",
-    "pondelok je obmedzený",
-    "pondelok je obmedzeny",
-    "piatok je vyhradený",
-    "piatok je vyhradeny",
-)
 
 PRAZDNE_SLUZBY = {"", "—", "-", "Žiadna", "Nie"}
 
@@ -904,17 +895,6 @@ def _aktualne_km_spolu() -> float:
     return round(km_zadane * 2.0 if tam_a_spat else km_zadane, 2)
 
 
-def _home_office_dni() -> set[int]:
-    surove = ziskaj_pravidlo("harmonogram.home_office_dni", [0, 4]) or [0, 4]
-    dni: set[int] = set()
-    for polozka in surove:
-        try:
-            dni.add(int(polozka))
-        except (TypeError, ValueError):
-            continue
-    return dni or {0, 4}
-
-
 def _sluzba_z_riadkov_formulara() -> str:
     rows = st.session_state.get(SERVICE_ROWS_KEY) or []
     nazvy: list[str] = []
@@ -965,40 +945,6 @@ def _synchronizuj_suhlas_vynimky(kontext: str) -> bool:
     return suhlas
 
 
-def _je_ho_text_vynimky(text: str) -> bool:
-    nizke = str(text or "").lower()
-    return any(tok in nizke for tok in HO_VAROVANIE_TOKENY)
-
-
-def _je_dovod_interaktivnej_vynimky(text: str) -> bool:
-    nizke = str(text or "").lower()
-    if not nizke:
-        return False
-    if "hodinový výnos" in nizke or "hodinovy vynos" in nizke or "doplatok" in nizke:
-        return False
-    if "upresnite typ superv" in nizke:
-        return False
-    if "obmedzený deň" in nizke or "obmedzeny den" in nizke:
-        return False
-    rozsah = (
-        "ideálneho pásma",
-        "idealneho pasma",
-        "denný rozsah",
-        "denny rozsah",
-        "denným minimom",
-        "dennym minimom",
-        "denný strop",
-        "denny strop",
-    )
-    vikend = ("nesúladná služba", "nesuladna sluzba", "víkend je otvorený", "vikend je otvoreny")
-    ho_zasah = ("zasahuje", "výjazd", "vyjazd", "presun", "ubytovan", "terén", "teren")
-    if any(tok in nizke for tok in rozsah + vikend):
-        return True
-    if _je_ho_text_vynimky(text) and any(tok in nizke for tok in ho_zasah):
-        return True
-    return "konflikt termínu" in nizke or "konflikt terminu" in nizke
-
-
 def _sk_cislo(hodnota: float, desatiny: int = 2) -> str:
     return f"{float(hodnota):,.{desatiny}f}".replace(",", " ").replace(".", ",")
 
@@ -1012,6 +958,12 @@ def _text_rezie_km(km_jednosmerne: float, km_spolu: float, tam_a_spat: bool) -> 
     return f"jednosmerne · {_sk_cislo(km_spolu)} km"
 
 
+def _ciel_mimo_vychodiska(miesto: str) -> bool:
+    ciel = str(miesto or "").strip().casefold()
+    start = str(st.session_state.get("form_vychodisko") or "Bratislava").strip().casefold()
+    return bool(ciel) and ciel != start
+
+
 def _zasah_do_home_office(
     datum: Any,
     sluzba: str,
@@ -1020,45 +972,21 @@ def _zasah_do_home_office(
     ubytovanie: float,
     miesto: str,
 ) -> tuple[bool, list[str]]:
+    """Jediné interaktívne pravidlo: piatok a zásah do Home Office."""
+    _ = sluzba
     den = ako_datum(datum)
-    if den is None:
+    if den is None or den.weekday() != 4:
         return False, []
-    weekday = den.weekday()
-    hodiny = _aktualny_sucet_hodin_z_riadkov()
-    harm = vyhodnot_harmonogram(den, hodiny, sluzba, km_tam=km)
-    dovody: list[str] = []
-    ma_ciel = bool(str(miesto or "").strip())
-    ma_presun = km > 0.0 or cesta_h > 0.0 or bool(_medzizastavky_ciste())
-    ma_ubyt = ubytovanie > 0.0
-    teren = ma_ciel or ma_presun or ma_ubyt
-
-    if weekday >= 5:
-        text = str(sluzba or "").lower()
-        povolene = any(k in text for k in ("supervíz", "superviz", "vzdeláv", "vzdelav", "kurz", "kríz", "kriz"))
-        if not povolene:
-            dovody.append("Nesúladná služba: víkend je otvorený len pre vzdelávanie, supervíziu alebo krízu.")
-            return True, dovody
-
-    if weekday not in _home_office_dni():
-        return False, dovody
-
-    den_nazov = "Pondelok" if weekday == 0 else ("Piatok" if weekday == 4 else DNI_SK[weekday])
-    if ma_presun:
-        dovody.append(f"{den_nazov} je Home Office deň; terénny výjazd alebo presun zasahuje do tohto režimu.")
-    if ma_ubyt:
-        dovody.append(f"{den_nazov} je Home Office deň; ubytovanie znamená výjazd mimo práce z domu.")
-    if ma_ciel and not ma_presun and not ma_ubyt:
-        dovody.append(f"{den_nazov} je Home Office deň; vyplnený cieľ / partner znamená terénny dopyt.")
-    if teren and weekday == 4 and not dovody:
-        dovody.append("Piatok je vyhradený na prácu z domu. Výjazd vyžaduje výnimku.")
-    if teren:
-        if not dovody:
-            for v in harm.get("varovania") or []:
-                v_str = str(v).strip()
-                if v_str and v_str not in dovody and _je_ho_text_vynimky(v_str):
-                    dovody.append(v_str)
-        return True, dovody or [f"{den_nazov} je Home Office deň a dopyt doň zasahuje."]
-    return False, []
+    casti: list[str] = []
+    if _ciel_mimo_vychodiska(miesto):
+        casti.append("cieľ mimo východiska")
+    if km > 0.0 or cesta_h > 0.0 or bool(_medzizastavky_ciste()):
+        casti.append("presun alebo kilometre")
+    if ubytovanie > 0.0:
+        casti.append("ubytovanie")
+    if not casti:
+        return False, []
+    return True, [f"Piatok je Home Office deň; zásah: {', '.join(casti)}."]
 
 
 def _audit_vynimky_formulara(
@@ -1092,26 +1020,105 @@ def _audit_vynimky_formulara(
         return {}
 
 
-def _iny_priznak_vynimky(audit: dict[str, Any], zasah_ho: bool) -> tuple[bool, list[str]]:
-    if not bool(audit.get("requires_override")):
-        return False, []
-    dovody: list[str] = []
+def _je_ticha_poznamka(text: str) -> bool:
+    nizke = str(text or "").lower()
+    if not nizke:
+        return False
+    if "hodinový výnos" in nizke or "hodinovy vynos" in nizke or "doplatok" in nizke:
+        return False
+    if "upresnite typ superv" in nizke:
+        return False
+    if "piatok" in nizke and "home office" in nizke:
+        return False
+    tokeny = (
+        "pondelok",
+        "víkend",
+        "vikend",
+        "ideál",
+        "ideal",
+        "denný rozsah",
+        "denny rozsah",
+        "denným minimom",
+        "dennym minimom",
+        "denný strop",
+        "denny strop",
+        "dlhý presun",
+        "dlhy presun",
+        "rezerv",
+        "zreťaz",
+        "zretaz",
+        "nocľah",
+        "noclah",
+    )
+    return any(tok in nizke for tok in tokeny)
+
+
+def _tiche_info_rezimu(datum: Any, audit: dict[str, Any], konflikt: bool, ma_ciel: bool) -> list[str]:
+    info: list[str] = []
+    den = ako_datum(datum)
+    if ma_ciel and den is not None and den.weekday() == 0:
+        info.append("Pondelok je obmedzený deň. Zápis nie je podmienený výnimkou.")
+    if ma_ciel and den is not None and den.weekday() >= 5:
+        info.append("Víkend je evidovaný ako informácia. Zápis nie je podmienený výnimkou.")
     for w in audit.get("warnings") or []:
-        w_str = str(w).strip()
-        if not w_str:
+        text = str(w or "").strip()
+        nizke = text.lower()
+        if "pondelok" in nizke and any("pondelok" in i.lower() for i in info):
             continue
-        nizke = w_str.lower()
-        if "hodinový výnos" in nizke or "hodinovy vynos" in nizke or "doplatok" in nizke:
+        if ("víkend" in nizke or "vikend" in nizke) and any("víkend" in i.lower() or "vikend" in i.lower() for i in info):
             continue
-        if _je_ho_text_vynimky(w_str):
-            continue
-        if w_str not in dovody:
-            dovody.append(w_str)
-    if dovody:
-        return True, dovody
-    if zasah_ho:
-        return False, []
-    return False, []
+        if text and text not in info and _je_ticha_poznamka(text):
+            info.append(text)
+    if konflikt:
+        info.append("Termín sa prekrýva s existujúcim záznamom. Zápis ostáva otvorený.")
+    return info
+
+
+def _rozhodnutie_zapisu(
+    *,
+    ma_ciel: bool,
+    piatok_zasah: bool,
+    dovody_piatok: list[str],
+    potvrdena: bool,
+    info: list[str],
+) -> dict[str, Any]:
+    """Jediný objekt zóny, requires_override a súhlasu pred tlačidlom zápisu."""
+    requires_override = bool(piatok_zasah)
+    suhlas = bool(potvrdena) if requires_override else False
+    if not ma_ciel:
+        zona = ZONA_ORANZOVA
+    elif requires_override and not suhlas:
+        zona = ZONA_CERVENA
+    elif info or suhlas:
+        zona = ZONA_ZLTA
+    else:
+        zona = ZONA_ZELENA
+    odznaky = {
+        ZONA_CERVENA: "🔴",
+        ZONA_ORANZOVA: "🟠",
+        ZONA_ZLTA: "🟡",
+        ZONA_ZELENA: "🟢",
+    }
+    return {
+        "zona": zona,
+        "odznak": odznaky.get(zona, "🟡"),
+        "requires_override": requires_override,
+        "vynimka_potvrdena": suhlas,
+        "blokovat_zapis": bool(requires_override and not suhlas),
+        "dovody": list(dovody_piatok) if requires_override else [],
+        "info": list(info),
+    }
+
+
+def _karta_je_rozpracovana() -> bool:
+    manual = st.session_state.get(PREDVOLBA_MANUAL_KEY) or set()
+    if manual:
+        return True
+    if str(st.session_state.get("form_miesto") or "").strip():
+        return True
+    if _cislo(st.session_state.get("form_km"), 0.0) > 0.0:
+        return True
+    return bool(_medzizastavky_ciste())
 
 
 def _ma_tvrdy_konflikt_terminu(datum: Any, miesto: str, krajina: str, zaciatok: str, koniec: str) -> bool:
@@ -1941,6 +1948,14 @@ def prenes_dopyt_do_etien_command(polozka: dict[str, Any], prepni_na_mostik: boo
         km_tam=km_v,
         spatocna=False,
     )
+    ciel_id = d.get("id")
+    aktivny = st.session_state.get(AKTIVNY_DOPYT_ID_KEY)
+    if _karta_je_rozpracovana() and str(aktivny or "") != str(ciel_id or ""):
+        st.session_state[FRAGMENT_AKCIA_KEY] = (
+            f"Rozpracovaná karta ostáva. Prenos dopytu #{ciel_id} sa nepoužil."
+        )
+        return
+    st.session_state[FRAGMENT_AKCIA_KEY] = f"Do karty je prenesený dopyt #{ciel_id}."
     stav_txt = str(d.get("stav") or "").upper()
     vyn_potvrdena = bool(
         d.get("vynimka_potvrdena", False) or ("VÝNIMKA" in stav_txt) or ("VYNIMKA" in stav_txt)
@@ -3032,6 +3047,9 @@ elif "Veliteľský mostík" in menu:
                     key="act_dopyt_stav",
                 )
                 if ac3.button("✅ Spracovať", key="btn_spracovat_dopyt"):
+                    st.session_state[FRAGMENT_AKCIA_KEY] = (
+                        f"Dopyt #{vybrane_id} mení stav v databáze. Rozpracovaná karta ostáva."
+                    )
                     if _bezpecne_volaj_dirigenta(neuro, "update_dopyt_stav_db", False, vybrane_id, novy_stav):
                         st.session_state["db_query_df"] = _bezpecne_volaj_dirigenta(
                             neuro,
@@ -3057,6 +3075,9 @@ elif "Veliteľský mostík" in menu:
                         st.warning(f"Nepodarilo sa načítať údaje dopytu #{vybrane_id}.")
 
                 if ac5.button("🗑️ Vymazať", key="btn_vymazat_dopyt"):
+                    st.session_state[FRAGMENT_AKCIA_KEY] = (
+                        f"Dopyt #{vybrane_id} sa maže z databázy. Rozpracovaná karta ostáva."
+                    )
                     if _bezpecne_volaj_dirigenta(neuro, "delete_dopyt_db", False, vybrane_id):
                         st.session_state["db_query_df"] = _bezpecne_volaj_dirigenta(
                             neuro,
@@ -3069,6 +3090,10 @@ elif "Veliteľský mostík" in menu:
                         st.rerun()
                     else:
                         st.warning(f"Dopyt #{vybrane_id} sa nepodarilo vymazať.")
+
+        akcia_fragmentu = str(st.session_state.get(FRAGMENT_AKCIA_KEY) or "").strip()
+        if akcia_fragmentu:
+            st.caption(akcia_fragmentu)
 
     _sekcia_databazovy_dopyt()
 
@@ -3212,26 +3237,8 @@ elif "Veliteľský mostík" in menu:
             km=km_pre_kontrolu,
             ubytovanie=ubyt_pre_kontrolu,
             krajina=kraj_kod,
-            vynimka_potvrdena=potvrdena_vynimka,
+            vynimka_potvrdena=bool(potvrdena_vynimka and zasah_ho),
         )
-        iny_override, dovody_override = _iny_priznak_vynimky(audit_vynimky, zasah_ho)
-        zaciatok_txt = cesta_od_val.strftime("%H:%M")
-        koniec_txt = sluzba_do_val.strftime("%H:%M")
-        tvrdy_konflikt_vcas = _ma_tvrdy_konflikt_terminu(
-            cmd_datum,
-            form_miesto,
-            kraj_kod,
-            zaciatok_txt,
-            koniec_txt,
-        )
-        dovody_bloku: list[str] = []
-        for dovod in dovody_ho + dovody_override:
-            if dovod not in dovody_bloku:
-                dovody_bloku.append(dovod)
-        if tvrdy_konflikt_vcas:
-            dovody_bloku.append("Konflikt termínu s existujúcim záznamom.")
-        vyzaduje_odsuhlasenie = bool(zasah_ho or iny_override or tvrdy_konflikt_vcas or bool(audit_vynimky.get("requires_override") and zasah_ho))
-        blok_vynimky_zobrazeny = False
 
         rows_state = st.session_state.get(SERVICE_ROWS_KEY) or []
         polozky_s_hodinami_a_sadzbou: list[tuple[str, float, float]] = []
@@ -3447,11 +3454,23 @@ elif "Veliteľský mostík" in menu:
             unsafe_allow_html=True,
         )
 
-        potvrdena_vynimka = bool(st.session_state.get("chk_potvrd_vynimku", False))
         ma_vyplneny_ciel = bool(str(form_miesto or "").strip())
-        requires_override = bool(audit_vynimky.get("requires_override"))
-
-        ekon_raw = _bezpecne_volaj_dirigenta(
+        tvrdy_konflikt = _ma_tvrdy_konflikt_terminu(
+            cmd_datum,
+            form_miesto,
+            kraj_kod,
+            cesta_od_val.strftime("%H:%M"),
+            sluzba_do_val.strftime("%H:%M"),
+        )
+        info_rezimu = _tiche_info_rezimu(cmd_datum, audit_vynimky, tvrdy_konflikt, ma_vyplneny_ciel)
+        rozhodnutie = _rozhodnutie_zapisu(
+            ma_ciel=ma_vyplneny_ciel,
+            piatok_zasah=zasah_ho,
+            dovody_piatok=dovody_ho,
+            potvrdena=bool(st.session_state.get("chk_potvrd_vynimku", False)),
+            info=info_rezimu,
+        )
+        _bezpecne_volaj_dirigenta(
             neuro,
             "evaluate_schedule_and_economics",
             {},
@@ -3463,89 +3482,31 @@ elif "Veliteľský mostík" in menu:
             km=km_spolu_efektivne,
             ubytovanie_eur=form_ubyt,
             krajina=kraj_kod,
-            vynimka_potvrdena=potvrdena_vynimka,
+            vynimka_potvrdena=bool(rozhodnutie["vynimka_potvrdena"]),
             partner_nazov=form_miesto,
             mena_vstupu=mena_kod,
         )
-        ekon = ekon_raw if isinstance(ekon_raw, dict) else {}
-
-        surove_vynimky = [str(v) for v in (ekon.get("vynimky") or []) if str(v).strip()]
-        je_konkretna_supervizia = any(tok in str(sluzba_kombi).lower() for tok in ("(si)", "(ss)", "individuáln", "skupinov"))
-        vynimky_filtrovane: list[str] = []
-        for v_str in surove_vynimky:
-            nizke = v_str.lower()
-            if je_konkretna_supervizia and "upresnite typ supervízie" in nizke:
-                continue
-            if "hodinový výnos" in nizke or "hodinovy vynos" in nizke or "doplatok" in nizke:
-                continue
-            vynimky_filtrovane.append(v_str)
-
-        doplatok_val = _cislo(ekon.get("odporucany_doplatok"), 0.0)
-        doplatok_txt = peniaze(doplatok_val, mena_kod)
-        vynimky_ciste: list[str] = []
-        for v_str in vynimky_filtrovane:
-            if doplatok_val > 0 and ("odporúčaná úprava" in v_str.lower() or "doplatok" in v_str.lower()):
-                v_str = re.sub(
-                    r"(odporúčaná\\s+úprava/doplatok:\\s*)\+?[0-9\\s.,]+\\s*(?:€|EUR|Kč|CZK)",
-                    rf"\1+{doplatok_txt}",
-                    v_str,
-                    flags=re.IGNORECASE,
-                )
-            vynimky_ciste.append(v_str)
-
-        je_kriza_stav = bool(ekon.get("je_kriza"))
-        ma_realnu_vynimku = bool(vynimky_ciste)
-        if not ma_vyplneny_ciel and not je_kriza_stav:
-            zobrazena_zona = ZONA_ORANZOVA
-            zobrazeny_odznak = "🟠"
-        elif je_kriza_stav or (ma_realnu_vynimku and not potvrdena_vynimka):
-            zobrazena_zona = ZONA_CERVENA
-            zobrazeny_odznak = "🔴"
-        else:
-            semafor_dict = ekon.get("semafor") if isinstance(ekon.get("semafor"), dict) else {}
-            zobrazena_zona = str(semafor_dict.get("zona") or ZONA_ZLTA)
-            if zobrazena_zona == ZONA_CERVENA and not ma_realnu_vynimku:
-                zobrazena_zona = ZONA_ZLTA
-            zobrazeny_odznak = "🟢" if zobrazena_zona == "ZELENÁ" else ("🟠" if zobrazena_zona == ZONA_ORANZOVA else "🟡")
-
-        zobraz_ekon_hlasenie = bool(
-            ma_vyplneny_ciel and (ma_realnu_vynimku or je_kriza_stav or bool(ekon.get("vyzaduje_schvalenie")))
-        )
-        if zobraz_ekon_hlasenie:
-            st.markdown(f"{zobrazeny_odznak} **Zóna: {zobrazena_zona}**")
-
-        tvrdy_konflikt = _ma_tvrdy_konflikt_terminu(
-            cmd_datum,
-            form_miesto,
-            kraj_kod,
-            cesta_od_val.strftime("%H:%M"),
-            sluzba_do_val.strftime("%H:%M"),
-        )
-
+        if ma_vyplneny_ciel or rozhodnutie["requires_override"]:
+            st.markdown(f"{rozhodnutie['odznak']} **Zóna: {rozhodnutie['zona']}**")
         if bool(st.session_state.get(MISSING_TARGET_ATTEMPT_KEY, False)) and not ma_vyplneny_ciel:
             st.warning("🟠 Doplňte cieľ, partnera alebo región.")
-
-        dovody_interaktivne: list[str] = []
-        for zdroj in (dovody_bloku, (audit_vynimky.get("warnings") or []), vynimky_ciste):
-            for dovod in zdroj:
-                text_dovodu = str(dovod or "").strip()
-                if not text_dovodu or text_dovodu in dovody_interaktivne:
-                    continue
-                if text_dovodu in dovody_bloku or _je_dovod_interaktivnej_vynimky(text_dovodu):
-                    dovody_interaktivne.append(text_dovodu)
-        if tvrdy_konflikt and "Konflikt termínu s existujúcim záznamom." not in dovody_interaktivne:
-            dovody_interaktivne.append("Konflikt termínu s existujúcim záznamom.")
-        if (zasah_ho or iny_override or tvrdy_konflikt or requires_override) and not dovody_interaktivne:
-            dovody_interaktivne.append("Dopyt vyžaduje ručné odsúhlasenie výnimky.")
-        vyzaduje_odsuhlasenie = bool(dovody_interaktivne)
-        if dovody_interaktivne:
-            potvrdena_vynimka = _zobraz_blok_vynimky(dovody_interaktivne, kontext_vynimky, potvrdena_vynimka)
-            blok_vynimky_zobrazeny = True
-        if vyzaduje_odsuhlasenie and not potvrdena_vynimka:
+        if rozhodnutie["requires_override"]:
+            _zobraz_blok_vynimky(list(rozhodnutie["dovody"]), kontext_vynimky, bool(rozhodnutie["vynimka_potvrdena"]))
+            rozhodnutie = _rozhodnutie_zapisu(
+                ma_ciel=ma_vyplneny_ciel,
+                piatok_zasah=True,
+                dovody_piatok=dovody_ho,
+                potvrdena=bool(st.session_state.get("chk_potvrd_vynimku", False)),
+                info=info_rezimu,
+            )
+        for poznamka in rozhodnutie["info"]:
+            st.caption(poznamka)
+        if rozhodnutie["blokovat_zapis"]:
             prehraj_zvuk_vynimky(zvuk_vynimky)
 
-        potvrdena_vynimka_val = bool(st.session_state.get("chk_potvrd_vynimku", False))
-        blokovane_bez_potvrdenia = bool(vyzaduje_odsuhlasenie and not potvrdena_vynimka_val)
+        blokovane_bez_potvrdenia = bool(rozhodnutie["blokovat_zapis"])
+        vyzaduje_odsuhlasenie = bool(rozhodnutie["requires_override"])
+        potvrdena_vynimka_val = bool(rozhodnutie["vynimka_potvrdena"])
 
         sync_col, fa_col, _sync_rest = st.columns([1.15, 1.4, 2.45])
         with sync_col:
