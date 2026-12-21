@@ -291,38 +291,35 @@ st.markdown(
     .st-key-db_query_toolbar [data-testid="stHorizontalBlock"] {
         align-items: center !important;
     }
-    .st-key-db_query_toolbar [data-testid="stHorizontalBlock"] > [data-testid="stColumn"],
-    .st-key-db_query_toolbar [data-testid="stHorizontalBlock"] > [data-testid="column"] {
-        align-self: stretch !important;
+    .st-key-db_query_toolbar [data-testid="stColumn"]:nth-child(-n+2),
+    .st-key-db_query_toolbar [data-testid="column"]:nth-child(-n+2) {
+        align-self: flex-end !important;
+        display: flex !important;
+        flex-direction: column !important;
+        justify-content: flex-end !important;
     }
     .st-key-db_query_toolbar [data-testid="stColumn"]:first-child,
     .st-key-db_query_toolbar [data-testid="column"]:first-child {
-        display: flex !important;
-        flex-direction: column !important;
-        justify-content: flex-start !important;
-        align-items: center !important;
+        align-items: flex-start !important;
     }
     .st-key-db_query_toolbar [data-testid="stMarkdownContainer"] {
         margin-bottom: 0 !important;
     }
-    .st-key-db_query_toolbar [data-testid="stColumn"]:last-child [data-testid="stVerticalBlock"],
-    .st-key-db_query_toolbar [data-testid="column"]:last-child [data-testid="stVerticalBlock"] {
-        gap: 0 !important;
+    .st-key-db_query_toolbar [data-testid="stWidgetLabel"] {
+        margin-bottom: 0.25rem !important;
     }
-    .db-query-label-spacer {
-        display: block;
-        width: 100%;
-        height: 1.5rem;
-        margin: 0 0 0.25rem 0;
-        visibility: hidden;
-        pointer-events: none;
+    .st-key-db_query_toolbar [data-testid="stSelectbox"] [role="group"],
+    .st-key-db_query_toolbar [data-testid="stNumberInputContainer"] {
+        min-height: 2.5rem !important;
+        height: 2.5rem !important;
+        box-sizing: border-box !important;
     }
     .db-query-title {
         width: 100%;
         min-height: 2.5rem;
         display: flex;
         align-items: center;
-        justify-content: center;
+        justify-content: flex-start;
         overflow-wrap: anywhere;
     }
     .db-query-badge {
@@ -2198,24 +2195,23 @@ elif "Veliteľský mostík" in menu:
             pocet_novych = 0
 
         with st.container(key="db_query_toolbar"):
-            q_title, q_filter, q_limit, q_btn = st.columns(
-                [2.4, 1.5, 1.1, 1.7],
+            q_title, q_btn, q_filter, q_limit = st.columns(
+                [2.2, 1.3, 1.5, 1.1],
                 vertical_alignment="center",
-                gap="medium",
+                gap="small",
                 wrap=True,
             )
             if pocet_novych > 0:
                 q_title.markdown(
-                    '<div class="db-query-label-spacer" aria-hidden="true">.</div>'
                     f'<div class="db-query-title"><span class="db-query-badge db-query-badge-alert">Databázový dopyt · {pocet_novych}</span></div>',
                     unsafe_allow_html=True,
                 )
             else:
                 q_title.markdown(
-                    '<div class="db-query-label-spacer" aria-hidden="true">.</div>'
                     '<div class="db-query-title"><span class="db-query-badge db-query-badge-idle">Databázový dopyt · 0</span></div>',
                     unsafe_allow_html=True,
                 )
+            nacitat = q_btn.button("Načítať záznam", key="btn_query_db", use_container_width=True)
             stav_filter = q_filter.selectbox(
                 "Filter stavu",
                 ["VŠETKY"] + STAVY_DOPYTU,
@@ -2229,11 +2225,6 @@ elif "Veliteľský mostík" in menu:
                 step=5,
                 key="q_limit_num",
             )
-            q_btn.markdown(
-                '<div class="db-query-label-spacer" aria-hidden="true">.</div>',
-                unsafe_allow_html=True,
-            )
-            nacitat = q_btn.button("Načítať záznamy z DB", key="btn_query_db", use_container_width=True)
 
         if nacitat:
             st.session_state["db_query_df"] = _bezpecne_volaj_dirigenta(
