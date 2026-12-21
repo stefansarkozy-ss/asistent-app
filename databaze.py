@@ -719,6 +719,47 @@ def vsetky_dopyty() -> list[dict]:
         conn.close()
 
 
+# Nové / nespracované dopyty: predvolený stav pri vložení je ROZPRACOVANÉ,
+# prázdny stav dirigent opraví na NOVÝ. Spracované stavy sem nepatria.
+STAVY_NOVYCH_DOPYTOV = frozenset({"NOVY", "ROZPRACOVANE"})
+
+
+def _normalizuj_stav_dopytu(stav: Any) -> str:
+    text = str(stav or "").strip().upper()
+    return (
+        text.replace("Ý", "Y")
+        .replace("É", "E")
+        .replace("Á", "A")
+        .replace("Í", "I")
+        .replace("Ó", "O")
+        .replace("Ú", "U")
+    )
+
+
+def pocet_novych_dopytov() -> int:
+    """Vráti počet nových alebo nespracovaných dopytov. Iba čítanie."""
+    conn = get_connection()
+    try:
+        tabulka = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dopyty'"
+        ).fetchone()
+        if not tabulka:
+            return 0
+        stlpce = _existujuce_stlpce(conn, "dopyty")
+        if "stav" not in stlpce:
+            return 0
+        pocet = 0
+        for riadok in conn.execute("SELECT stav FROM dopyty"):
+            stav = _normalizuj_stav_dopytu(riadok["stav"])
+            if not stav or stav in STAVY_NOVYCH_DOPYTOV:
+                pocet += 1
+        return pocet
+    except sqlite3.Error:
+        return 0
+    finally:
+        conn.close()
+
+
 def uloz_fakturu(dopyt_id: int, polia: dict) -> int:
     """Vloží alebo aktualizuje účtovný podklad v tabuľke vnutorne_faktury."""
     try:

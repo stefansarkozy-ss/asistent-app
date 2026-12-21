@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import html
 import importlib
 import json
 import os
@@ -15,19 +16,23 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from databaze import get_connection, vloz_dopyt
+from databaze import get_connection, pocet_novych_dopytov, vloz_dopyt
 from dirigent import (
     STAVY_DOPYTU,
     EtienNeurosytemConductor,
     na_eur,
 )
 from pravidla import (
+    KM_TAM,
     LEGISLATIVA,
+    MEDZI_UZLY_KM,
     ZONA_CERVENA,
     ZONA_ORANZOVA,
+    ZONA_ZELENA,
     ZONA_ZLTA,
     _cislo,
     ako_datum,
+    bez_diakritiky,
     najdi_datum_v_texte,
     najdi_trasu,
     kod_krajiny,
@@ -39,7 +44,7 @@ from pravidla import (
     vypocitaj_spolocnu_ekonomiku,
 )
 from sekretarka import RYCHLE_SABLONY, extrahuj_objednavku, simuluj_objednavku, simuluj_zo_sablony
-from validator import skontroluj_objednavku
+from validator import EtienAsistentValidator, skontroluj_objednavku
 from uctovnicka import vypocitaj_vyuctovanie
 from dispecer import naplanuj_a_zapis
 from evolve import (
@@ -69,6 +74,14 @@ LAST_AUTO_PARTNER_INFO_KEY = "etien_last_auto_partner_info"
 CUSTOM_SERVICES_KEY = "etien_custom_services_list"
 MISSING_TARGET_ATTEMPT_KEY = "etien_missing_target_attempt"
 SERVICE_ROWS_KEY = "etien_service_rows_state"
+VYNIMKA_KONTEXT_KEY = "etien_vynimka_kontext"
+VYNIMKA_KEEP_PREFILL_KEY = "etien_vynimka_keep_prefill"
+AKTIVNY_DOPYT_ID_KEY = "etien_aktivny_dopyt_id"
+FRAGMENT_AKCIA_KEY = "etien_fragment_akcia"
+PREDVOLBA_MANUAL_KEY = "etien_manualne_polia"
+PREDVOLBA_STAV_KEY = "etien_predvolba_stav"
+CEZ_KEY = "etien_medzizastavky"
+NAVRAT_KEY = "form_navrat_do_vychodiska"
 
 PRAZDNE_SLUZBY = {"", "—", "-", "Žiadna", "Nie"}
 
@@ -240,22 +253,97 @@ st.markdown(
         font-weight: 600;
         margin-bottom: 0.35rem;
     }
+    .etien-ho-check {
+        background: #fff7ed;
+        border: 1px solid #fdba74;
+        border-radius: 8px;
+        padding: 0.45rem 0.7rem 0.2rem 0.7rem;
+        margin: 0.2rem 0 0.55rem 0;
+        color: #9a3412;
+        font-size: 0.86rem;
+        line-height: 1.4;
+    }
     .etien-section-box {
         background: #f8fafc;
         border: 1px solid #e2e8f0;
         border-radius: 10px;
-        padding: 0.65rem 0.8rem;
-        margin: 0.45rem 0 0.55rem 0;
+        padding: 0.55rem 0.75rem;
+        margin: 0.2rem 0 0.4rem 0;
+    }
+    .st-key-time_row_box [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:last-child {
+        padding-right: 0.35rem;
+        box-sizing: border-box;
+    }
+    .st-key-time_row_box [data-testid="stHorizontalBlock"],
+    .st-key-time_row_box [data-testid="stColumn"] {
+        overflow: visible;
+    }
+    .st-key-time_row_box .st-key-form_cesta [data-testid="stNumberInput"] {
+        width: 100%;
+        max-width: 100%;
+    }
+    .etien-predvolba-stav,
+    .etien-trasa-stav {
+        color: #64748b;
+        font-size: 0.78rem;
+        line-height: 1.3;
+        margin: 0.05rem 0 0.35rem 0;
+    }
+    [data-testid="stAppViewContainer"] .st-key-cez_panel .stButton > button,
+    [data-testid="stAppViewContainer"] .st-key-cez_panel .stButton > button * {
+        background: #f8fafc !important;
+        color: #475569 !important;
+        border-color: #e2e8f0 !important;
+        box-shadow: none !important;
+        font-weight: 500 !important;
+    }
+    [data-testid="stAppViewContainer"] .st-key-cez_panel .stButton > button {
+        border: 1px solid #e2e8f0 !important;
+        min-height: 1.7rem !important;
+        padding: 0.12rem 0.65rem !important;
+    }
+    [data-testid="stAppViewContainer"] .st-key-cez_panel .stButton > button * {
+        background: transparent !important;
+        border: none !important;
+    }
+    .st-key-btn_pridaj_sluzbu_riadok {
+        margin: 0.05rem 0 0.2rem 0;
+    }
+    [data-testid="stAppViewContainer"] .st-key-btn_pridaj_sluzbu_riadok .stButton > button,
+    [data-testid="stAppViewContainer"] .st-key-btn_pridaj_sluzbu_riadok .stButton > button * {
+        background: #f8fafc !important;
+        color: #475569 !important;
+        border-color: #e2e8f0 !important;
+        box-shadow: none !important;
+        font-weight: 500 !important;
+    }
+    [data-testid="stAppViewContainer"] .st-key-btn_pridaj_sluzbu_riadok .stButton > button {
+        border: 1px solid #e2e8f0 !important;
+        min-height: 1.7rem !important;
+        padding: 0.12rem 0.7rem !important;
+    }
+    [data-testid="stAppViewContainer"] .st-key-btn_pridaj_sluzbu_riadok .stButton > button * {
+        background: transparent !important;
+        border: none !important;
     }
     .etien-line-subtotal {
-        background: #f1f5f9;
-        border: 1px solid #e2e8f0;
-        border-radius: 8px;
-        padding: 0.48rem 0.6rem;
-        font-size: 0.86rem;
-        font-weight: 600;
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        box-sizing: border-box;
+        width: 100%;
+        min-height: 2.5rem;
+        height: 2.5rem;
+        padding: 0 0.15rem;
+        background: transparent;
+        border: none;
+        border-radius: 0;
+        font-size: 1.05rem;
+        font-weight: 800;
         color: #0f172a;
-        text-align: center;
+        text-align: right;
+        letter-spacing: -0.01em;
+        white-space: nowrap;
     }
     .etien-summary-bar {
         background: #f8fafc;
@@ -266,18 +354,33 @@ st.markdown(
         margin: 0.55rem 0 0.7rem 0;
         color: #0f172a;
     }
-    .etien-summary-grid {
+    .etien-summary-detail {
         display: flex;
-        flex-wrap: wrap;
-        gap: 0.65rem 1.2rem;
-        align-items: center;
-        font-size: 0.88rem;
+        flex-direction: column;
+        gap: 0.22rem;
+        font-size: 0.8rem;
+        line-height: 1.35;
+        color: #64748b;
+    }
+    .etien-summary-result {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 1rem;
+        margin-top: 0.6rem;
+        padding-top: 0.55rem;
+        border-top: 1px solid #cbd5e1;
     }
     .etien-summary-total {
-        margin-left: auto;
-        font-size: 1.03rem;
-        font-weight: 700;
+        font-size: 1.16rem;
+        font-weight: 800;
         color: #0f172a;
+    }
+    .etien-summary-yield {
+        font-size: 1.02rem;
+        font-weight: 700;
+        color: #0369a1;
+        text-align: right;
     }
     .neuro-banner {
         background: linear-gradient(135deg, #090d16 0%, #1e1b4b 55%, #0369a1 100%);
@@ -287,6 +390,119 @@ st.markdown(
         margin-bottom: 1.0rem;
         border: 1px solid rgba(56, 189, 248, 0.35);
         box-shadow: 0 12px 26px -10px rgba(15, 23, 42, 0.32);
+    }
+    .st-key-db_query_toolbar [data-testid="stHorizontalBlock"] {
+        align-items: center !important;
+    }
+    .st-key-db_query_toolbar [data-testid="stColumn"]:nth-child(-n+2),
+    .st-key-db_query_toolbar [data-testid="column"]:nth-child(-n+2) {
+        align-self: flex-end !important;
+        display: flex !important;
+        flex-direction: column !important;
+        justify-content: flex-end !important;
+    }
+    .st-key-db_query_toolbar [data-testid="stColumn"]:first-child,
+    .st-key-db_query_toolbar [data-testid="column"]:first-child {
+        align-items: flex-start !important;
+    }
+    .st-key-db_query_toolbar [data-testid="stMarkdownContainer"] {
+        margin-bottom: 0 !important;
+    }
+    .st-key-db_query_toolbar [data-testid="stWidgetLabel"] {
+        margin-bottom: 0.25rem !important;
+    }
+    .st-key-db_query_toolbar [data-testid="stSelectbox"] [role="group"],
+    .st-key-db_query_toolbar [data-testid="stNumberInputContainer"] {
+        min-height: 2.5rem !important;
+        height: 2.5rem !important;
+        box-sizing: border-box !important;
+    }
+    .db-query-title {
+        width: 100%;
+        min-height: 2.5rem;
+        display: flex;
+        align-items: center;
+        justify-content: flex-start;
+        overflow-wrap: anywhere;
+    }
+    .db-query-badge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        box-sizing: border-box;
+        max-width: 100%;
+        min-height: 2.5rem;
+        height: 2.5rem;
+        padding: 0.45rem 0.9rem;
+        border-radius: 12px;
+        font-size: 0.95rem;
+        line-height: 1.25;
+        overflow-wrap: anywhere;
+        text-align: center;
+    }
+    .st-key-db_query_toolbar .stButton > button {
+        min-height: 2.5rem !important;
+        height: 2.5rem !important;
+    }
+    .db-query-badge-idle {
+        background: #e2e8f0;
+        border: 1px solid #cbd5e1;
+        color: #475569;
+        font-weight: 600;
+    }
+    .db-query-badge-alert {
+        background: linear-gradient(135deg, #dc2626 0%, #ea580c 100%);
+        border: 2px solid #7f1d1d;
+        color: #ffffff;
+        font-weight: 800;
+        letter-spacing: 0.04em;
+        box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.35), 0 10px 22px rgba(185, 28, 28, 0.32);
+    }
+    @media (max-width: 768px) {
+        .st-key-db_query_toolbar [data-testid="stHorizontalBlock"] {
+            flex-wrap: wrap !important;
+        }
+        .st-key-db_query_toolbar [data-testid="stColumn"],
+        .st-key-db_query_toolbar [data-testid="column"] {
+            min-width: min(100%, 10.5rem) !important;
+            flex: 1 1 10.5rem !important;
+        }
+        .st-key-service_rows_block [data-testid="stHorizontalBlock"] {
+            flex-wrap: wrap !important;
+        }
+        .st-key-service_rows_block [data-testid="stColumn"],
+        .st-key-service_rows_block [data-testid="column"] {
+            min-width: min(100%, 8.5rem) !important;
+            flex: 1 1 8.5rem !important;
+        }
+    }
+    .st-key-service_rows_block [data-testid="stVerticalBlock"] {
+        gap: 0.35rem !important;
+    }
+    .st-key-service_rows_block [data-testid="stHorizontalBlock"] {
+        align-items: center !important;
+    }
+    .st-key-service_rows_block [data-testid="stMarkdownContainer"] {
+        margin-bottom: 0 !important;
+    }
+    .st-key-service_rows_block [data-testid="stColumn"]:nth-child(4),
+    .st-key-service_rows_block [data-testid="column"]:nth-child(4),
+    .st-key-service_rows_block [data-testid="stColumn"]:nth-child(5),
+    .st-key-service_rows_block [data-testid="column"]:nth-child(5) {
+        align-self: flex-end !important;
+        display: flex !important;
+        flex-direction: column !important;
+        justify-content: flex-end !important;
+    }
+    .st-key-service_rows_block [data-testid="stSelectbox"] [role="group"],
+    .st-key-service_rows_block [data-testid="stNumberInputContainer"] {
+        min-height: 2.5rem !important;
+        height: 2.5rem !important;
+        box-sizing: border-box !important;
+    }
+    .st-key-service_rows_block .stButton > button {
+        min-height: 2.5rem !important;
+        height: 2.5rem !important;
     }
     </style>
     """,
@@ -651,10 +867,318 @@ def _aktualna_krajina_kod() -> str:
     return kod_krajiny(miesto) if miesto else "SR"
 
 
+def _medzizastavky_zaznamy() -> list[dict[str, str]]:
+    raw = st.session_state.get(CEZ_KEY) or []
+    if not isinstance(raw, list):
+        return []
+    zoznam: list[dict[str, str]] = []
+    for idx, polozka in enumerate(raw):
+        if isinstance(polozka, dict):
+            zid = str(polozka.get("id") or f"cez_{idx}")
+            nazov = str(polozka.get("nazov") or "")
+        else:
+            zid = f"cez_{idx}"
+            nazov = str(polozka or "")
+        zoznam.append({"id": zid, "nazov": nazov})
+    return zoznam
+
+
+def _medzizastavky_ciste() -> list[str]:
+    return [z["nazov"].strip() for z in _medzizastavky_zaznamy() if z["nazov"].strip()]
+
+
 def _aktualne_km_spolu() -> float:
     km_zadane = max(0.0, _cislo(st.session_state.get("form_km"), 0.0))
+    if _medzizastavky_ciste():
+        return round(km_zadane, 2)
     tam_a_spat = bool(st.session_state.get("form_km_tam_a_spat", False))
     return round(km_zadane * 2.0 if tam_a_spat else km_zadane, 2)
+
+
+def _sluzba_z_riadkov_formulara() -> str:
+    rows = st.session_state.get(SERVICE_ROWS_KEY) or []
+    nazvy: list[str] = []
+    for idx, r in enumerate(rows):
+        rid = str(r.get("id") or f"srv_{idx}")
+        nazov = str(st.session_state.get(f"row_sluzba_{rid}", r.get("sluzba")) or "").strip()
+        if nazov:
+            nazvy.append(nazov)
+    return " + ".join(nazvy)
+
+
+def _kluc_aktualneho_dopytu(miesto: str | None = None) -> str:
+    dopyt_id = st.session_state.get(AKTIVNY_DOPYT_ID_KEY)
+    miesto_txt = str(miesto if miesto is not None else (st.session_state.get("form_miesto") or "")).strip()
+    cmd_txt = str(st.session_state.get("cmd_dotaz_in") or "").strip()
+    if dopyt_id not in (None, "", 0, "0"):
+        zaklad = f"dopyt:{dopyt_id}"
+    elif miesto_txt:
+        zaklad = f"miesto:{miesto_txt.casefold()}"
+    elif cmd_txt:
+        zaklad = f"cmd:{cmd_txt.casefold()}"
+    else:
+        zaklad = "novy"
+    return f"{zaklad}|{miesto_txt.casefold()}"
+
+
+def _kontext_vynimky(datum: Any, miesto: str | None = None) -> str:
+    den = ako_datum(datum) or datetime.now().date()
+    return f"{den.isoformat()}|{_kluc_aktualneho_dopytu(miesto)}"
+
+
+def _kluc_widgetu_vynimky(kontext: str) -> str:
+    bezpecny = re.sub(r"[^a-zA-Z0-9_|.-]+", "_", str(kontext or "novy"))
+    return f"chk_potvrd_vynimku__{bezpecny[:120]}"
+
+
+def _synchronizuj_suhlas_vynimky(kontext: str) -> bool:
+    widget_key = _kluc_widgetu_vynimky(kontext)
+    predosly = str(st.session_state.get(VYNIMKA_KONTEXT_KEY) or "")
+    keep_prefill = bool(st.session_state.pop(VYNIMKA_KEEP_PREFILL_KEY, False))
+    if predosly != kontext:
+        st.session_state[VYNIMKA_KONTEXT_KEY] = kontext
+        if not keep_prefill:
+            st.session_state[widget_key] = False
+            st.session_state["chk_potvrd_vynimku"] = False
+    suhlas = bool(st.session_state.get(widget_key, st.session_state.get("chk_potvrd_vynimku", False)))
+    st.session_state["chk_potvrd_vynimku"] = suhlas
+    return suhlas
+
+
+def _sk_cislo(hodnota: float, desatiny: int = 2) -> str:
+    return f"{float(hodnota):,.{desatiny}f}".replace(",", " ").replace(".", ",")
+
+
+def _text_rezie_km(km_jednosmerne: float, km_spolu: float, tam_a_spat: bool) -> str:
+    if _medzizastavky_ciste():
+        navrat = "návrat do východiska" if bool(st.session_state.get(NAVRAT_KEY, True)) else "bez návratu"
+        return f"súčet úsekov · {navrat} · {_sk_cislo(km_spolu)} km"
+    if tam_a_spat:
+        return f"Tam a späť (×2) · {_sk_cislo(km_jednosmerne)} km × 2 = {_sk_cislo(km_spolu)} km"
+    return f"jednosmerne · {_sk_cislo(km_spolu)} km"
+
+
+def _ciel_mimo_vychodiska(miesto: str) -> bool:
+    ciel = str(miesto or "").strip().casefold()
+    start = str(st.session_state.get("form_vychodisko") or "Bratislava").strip().casefold()
+    return bool(ciel) and ciel != start
+
+
+def _zasah_do_home_office(
+    datum: Any,
+    sluzba: str,
+    km: float,
+    cesta_h: float,
+    ubytovanie: float,
+    miesto: str,
+) -> tuple[bool, list[str]]:
+    """Jediné interaktívne pravidlo: piatok a zásah do Home Office."""
+    _ = sluzba
+    den = ako_datum(datum)
+    if den is None or den.weekday() != 4:
+        return False, []
+    casti: list[str] = []
+    if _ciel_mimo_vychodiska(miesto):
+        casti.append("cieľ mimo východiska")
+    if km > 0.0 or cesta_h > 0.0 or bool(_medzizastavky_ciste()):
+        casti.append("presun alebo kilometre")
+    if ubytovanie > 0.0:
+        casti.append("ubytovanie")
+    if not casti:
+        return False, []
+    return True, [f"Piatok je Home Office deň; zásah: {', '.join(casti)}."]
+
+
+def _audit_vynimky_formulara(
+    *,
+    datum: Any,
+    miesto: str,
+    sluzba: str,
+    hodiny: float,
+    cesta_h: float,
+    km: float,
+    ubytovanie: float,
+    krajina: str,
+    vynimka_potvrdena: bool,
+) -> dict[str, Any]:
+    try:
+        audit = EtienAsistentValidator().audit_request(
+            surovy_text=f"{miesto} {sluzba}".strip(),
+            hodiny=float(hodiny),
+            datum_obj=datum,
+            service_type=sluzba or "Supervízia",
+            krajina=krajina,
+            hodiny_cesta=float(cesta_h),
+            km=float(km),
+            ubytovanie_eur=float(ubytovanie),
+            ulozit_log=False,
+            vynimka_potvrdena=bool(vynimka_potvrdena),
+            partner_nazov=str(miesto or ""),
+        )
+        return audit if isinstance(audit, dict) else {}
+    except Exception:
+        return {}
+
+
+def _je_ticha_poznamka(text: str) -> bool:
+    nizke = str(text or "").lower()
+    if not nizke:
+        return False
+    if "hodinový výnos" in nizke or "hodinovy vynos" in nizke or "doplatok" in nizke:
+        return False
+    if "upresnite typ superv" in nizke:
+        return False
+    if "piatok" in nizke and "home office" in nizke:
+        return False
+    tokeny = (
+        "pondelok",
+        "víkend",
+        "vikend",
+        "ideál",
+        "ideal",
+        "denný rozsah",
+        "denny rozsah",
+        "denným minimom",
+        "dennym minimom",
+        "denný strop",
+        "denny strop",
+        "dlhý presun",
+        "dlhy presun",
+        "rezerv",
+        "zreťaz",
+        "zretaz",
+        "nocľah",
+        "noclah",
+    )
+    return any(tok in nizke for tok in tokeny)
+
+
+def _tiche_info_rezimu(datum: Any, audit: dict[str, Any], konflikt: bool, ma_ciel: bool) -> list[str]:
+    info: list[str] = []
+    den = ako_datum(datum)
+    if ma_ciel and den is not None and den.weekday() == 0:
+        info.append("Pondelok je obmedzený deň. Zápis nie je podmienený výnimkou.")
+    if ma_ciel and den is not None and den.weekday() >= 5:
+        info.append("Víkend je evidovaný ako informácia. Zápis nie je podmienený výnimkou.")
+    for w in audit.get("warnings") or []:
+        text = str(w or "").strip()
+        nizke = text.lower()
+        if "pondelok" in nizke and any("pondelok" in i.lower() for i in info):
+            continue
+        if ("víkend" in nizke or "vikend" in nizke) and any("víkend" in i.lower() or "vikend" in i.lower() for i in info):
+            continue
+        if text and text not in info and _je_ticha_poznamka(text):
+            info.append(text)
+    if konflikt:
+        info.append("Termín sa prekrýva s existujúcim záznamom. Zápis ostáva otvorený.")
+    return info
+
+
+def _rozhodnutie_zapisu(
+    *,
+    ma_ciel: bool,
+    piatok_zasah: bool,
+    dovody_piatok: list[str],
+    potvrdena: bool,
+    info: list[str],
+) -> dict[str, Any]:
+    """Jediný objekt zóny, requires_override a súhlasu pred tlačidlom zápisu."""
+    requires_override = bool(piatok_zasah)
+    suhlas = bool(potvrdena) if requires_override else False
+    if not ma_ciel:
+        zona = ZONA_ORANZOVA
+    elif requires_override and not suhlas:
+        zona = ZONA_CERVENA
+    elif info or suhlas:
+        zona = ZONA_ZLTA
+    else:
+        zona = ZONA_ZELENA
+    odznaky = {
+        ZONA_CERVENA: "🔴",
+        ZONA_ORANZOVA: "🟠",
+        ZONA_ZLTA: "🟡",
+        ZONA_ZELENA: "🟢",
+    }
+    return {
+        "zona": zona,
+        "odznak": odznaky.get(zona, "🟡"),
+        "requires_override": requires_override,
+        "vynimka_potvrdena": suhlas,
+        "blokovat_zapis": bool(requires_override and not suhlas),
+        "dovody": list(dovody_piatok) if requires_override else [],
+        "info": list(info),
+    }
+
+
+def _karta_je_rozpracovana() -> bool:
+    manual = st.session_state.get(PREDVOLBA_MANUAL_KEY) or set()
+    if manual:
+        return True
+    if str(st.session_state.get("form_miesto") or "").strip():
+        return True
+    if _cislo(st.session_state.get("form_km"), 0.0) > 0.0:
+        return True
+    return bool(_medzizastavky_ciste())
+
+
+def _ma_tvrdy_konflikt_terminu(datum: Any, miesto: str, krajina: str, zaciatok: str, koniec: str) -> bool:
+    if not str(miesto or "").strip():
+        return False
+    den = ako_datum(datum) or datetime.now().date()
+    try:
+        from moduly.gcal_sync_modul import skontroluj_kolizie_v_kalendari
+
+        kol_ui = skontroluj_kolizie_v_kalendari(
+            datum_str=den.strftime("%Y-%m-%d"),
+            zaciatok_str=zaciatok,
+            koniec_str=koniec,
+            krajina_kod=krajina,
+            dry_run=True,
+        )
+        if bool(isinstance(kol_ui, dict) and kol_ui.get("ma_koliziu_db")):
+            return True
+    except Exception:
+        pass
+    try:
+        with get_connection() as conn:
+            existuje = conn.execute(
+                """
+                SELECT 1 FROM dopyty
+                WHERE datum_akcie = ? AND lower(trim(miesto)) = lower(trim(?))
+                LIMIT 1
+                """,
+                (den.strftime("%Y-%m-%d"), str(miesto).strip()),
+            ).fetchone()
+            if not existuje:
+                existuje = conn.execute(
+                    """
+                    SELECT 1 FROM kniha_jazd
+                    WHERE datum_jazdy = ? AND lower(trim(ciel)) = lower(trim(?))
+                    LIMIT 1
+                    """,
+                    (den.strftime("%Y-%m-%d"), str(miesto).strip()),
+                ).fetchone()
+        return bool(existuje)
+    except Exception:
+        return False
+
+
+def _zobraz_blok_vynimky(dovody: list[str], kontext: str, uz_potvrdene: bool) -> bool:
+    st.markdown(
+        '<div class="etien-ho-check"><strong>Výnimka z pravidiel</strong><br>'
+        + "<br>".join(dovody or ["Dopyt vyžaduje ručné odsúhlasenie výnimky."])
+        + "</div>",
+        unsafe_allow_html=True,
+    )
+    widget_key = _kluc_widgetu_vynimky(kontext)
+    suhlas = st.checkbox(
+        "Odsúhlasujem výnimku na tomto dopyte",
+        key=widget_key,
+    )
+    st.session_state["chk_potvrd_vynimku"] = bool(suhlas)
+    if uz_potvrdene and suhlas:
+        st.caption("Výnimka je odsúhlasená pre aktuálny dátum a dopyt.")
+    return bool(suhlas)
 
 
 def _vypocitaj_kompletny_balík_sum(
@@ -734,6 +1258,11 @@ def _spusti_tichy_predstartovy_audit(
         zavazne.append("Zadané sú kilometre bez času na ceste – skontrolujte údaje pre výjazdy a kalendár.")
     if _cislo(hodiny, 0.0) == 0 and _cislo(cas_cesta_h, 0.0) == 0 and _cislo(celkova_suma, 0.0) == 0:
         zavazne.append("Chýba výkon aj výsledná suma – zadajte odpracované hodiny alebo parametre výjazdu.")
+    if _chyba_trasy_bez_km():
+        zavazne.append(
+            "CHYBA_TRASY: cieľ je mimo východiska a chýbajú kilometre alebo trasa. "
+            "Doplňte km ručne. Zhodné časy služby a cesty nie sú kompletný výjazd."
+        )
     return zavazne
 
 
@@ -900,6 +1429,7 @@ def _aktualny_sucet_hodin_z_riadkov() -> float:
 
 
 def _pridaj_riadok_sluzby() -> None:
+    _oznac_manualne_pole("sluzba")
     ponuka = _ziskaj_sluzby_moznosti()
     kraj_kod = _aktualna_krajina_kod()
     rows = st.session_state.get(SERVICE_ROWS_KEY)
@@ -918,6 +1448,7 @@ def _pridaj_riadok_sluzby() -> None:
 
 
 def _odstran_riadok_sluzby(row_id: str) -> None:
+    _oznac_manualne_pole("sluzba")
     rows = st.session_state.get(SERVICE_ROWS_KEY)
     if not isinstance(rows, list) or len(rows) <= 1:
         return
@@ -927,21 +1458,39 @@ def _odstran_riadok_sluzby(row_id: str) -> None:
         _prepocitaj_casy_sluzby_a_cesty(_aktualny_sucet_hodin_z_riadkov())
 
 
+def _manualne_polia() -> set[str]:
+    raw = st.session_state.get(PREDVOLBA_MANUAL_KEY) or []
+    if not isinstance(raw, (list, set, tuple)):
+        return set()
+    return {str(x) for x in raw}
+
+
+def _oznac_manualne_pole(pole: str) -> None:
+    pola = _manualne_polia()
+    pola.add(str(pole))
+    st.session_state[PREDVOLBA_MANUAL_KEY] = sorted(pola)
+
+
 def _on_riadok_sluzba_change(row_id: str) -> None:
+    _oznac_manualne_pole("sluzba")
     sl_val = str(st.session_state.get(f"row_sluzba_{row_id}") or "Individuálna supervízia (SI)")
     kraj_kod = _aktualna_krajina_kod()
     st.session_state[f"row_sadzba_{row_id}"] = _predvolena_sadzba_pre_sluzbu(sl_val, kraj_kod)
 
 
 def _on_riadok_hodiny_change() -> None:
+    _oznac_manualne_pole("hodiny")
     _prepocitaj_casy_sluzby_a_cesty(_aktualny_sucet_hodin_z_riadkov())
 
 
 def _on_sluzba_od_change() -> None:
+    _oznac_manualne_pole("casy")
     _prepocitaj_casy_sluzby_a_cesty(_aktualny_sucet_hodin_z_riadkov())
 
 
 def _on_sluzba_do_change() -> None:
+    _oznac_manualne_pole("casy")
+    _oznac_manualne_pole("hodiny")
     sl_od = st.session_state.get("form_sluzba_od") or time(9, 0)
     sl_do = st.session_state.get("form_sluzba_do") or time(15, 0)
     trvanie = _rozdiel_casov_v_hodinach(sl_od, sl_do)
@@ -953,14 +1502,42 @@ def _on_sluzba_do_change() -> None:
 
 
 def _on_km_alebo_rezim_change() -> None:
+    _oznac_manualne_pole("km")
     km_spolu = _aktualne_km_spolu()
-    odhad_h = _odhadni_cas_cesty_z_km(km_spolu)
-    st.session_state["form_cesta"] = odhad_h
-    _prepocitaj_casy_sluzby_a_cesty(_aktualny_sucet_hodin_z_riadkov())
+    if "cesta" not in _manualne_polia():
+        st.session_state["form_cesta"] = _odhadni_cas_cesty_z_km(km_spolu) if km_spolu > 0.0 else 0.0
+    if "casy" not in _manualne_polia():
+        _prepocitaj_casy_sluzby_a_cesty(_aktualny_sucet_hodin_z_riadkov())
 
 
 def _on_cesta_hodiny_change() -> None:
-    _prepocitaj_casy_sluzby_a_cesty(_aktualny_sucet_hodin_z_riadkov())
+    _oznac_manualne_pole("cesta")
+    if "casy" not in _manualne_polia():
+        _prepocitaj_casy_sluzby_a_cesty(_aktualny_sucet_hodin_z_riadkov())
+
+
+def _on_casy_cesty_change() -> None:
+    _oznac_manualne_pole("casy")
+
+
+def _on_vychodisko_change() -> None:
+    _oznac_manualne_pole("vychodisko")
+
+
+def _on_ubyt_change() -> None:
+    _oznac_manualne_pole("ubyt")
+
+
+def _on_korekcia_change() -> None:
+    _oznac_manualne_pole("korekcia")
+
+
+def _on_spotreba_change() -> None:
+    _oznac_manualne_pole("palivo")
+
+
+def _on_cena_paliva_change() -> None:
+    _oznac_manualne_pole("palivo")
 
 
 def _predvolene_palivo(kraj_kod: str) -> tuple[str, float]:
@@ -979,7 +1556,83 @@ def _km_tam_pre_miesto(miesto: str) -> float | None:
     return km if km > 0.0 else None
 
 
-def _aktualizuj_menu_a_legislativu() -> None:
+def _uzol_trasy(text: str) -> str:
+    najdene = najdi_trasu(text)
+    if najdene:
+        return str(najdene[0]).strip().casefold()
+    return str(text or "").strip().casefold()
+
+
+def _km_useku(odkial: str, kam: str) -> float | None:
+    u1 = _uzol_trasy(odkial)
+    u2 = _uzol_trasy(kam)
+    if not u1 or not u2:
+        return None
+    if u1 == u2:
+        return 0.0
+    if (u1, u2) in MEDZI_UZLY_KM:
+        return float(MEDZI_UZLY_KM[(u1, u2)])
+    if (u2, u1) in MEDZI_UZLY_KM:
+        return float(MEDZI_UZLY_KM[(u2, u1)])
+    km1 = float(KM_TAM.get(u1, 0))
+    km2 = float(KM_TAM.get(u2, 0))
+    if "bratislav" in u1 and km2 > 0:
+        return km2
+    if "bratislav" in u2 and km1 > 0:
+        return km1
+    if km1 > 0 and km2 > 0:
+        return max(15.0, abs(km2 - km1))
+    return None
+
+
+def _body_retaze() -> list[str]:
+    start = str(st.session_state.get("form_vychodisko") or "Bratislava").strip() or "Bratislava"
+    ciel = str(st.session_state.get("form_miesto") or "").strip()
+    body = [start]
+    for bod in _medzizastavky_ciste() + ([ciel] if ciel else []):
+        if bez_diakritiky(bod) != bez_diakritiky(body[-1]):
+            body.append(bod)
+    if len(body) < 2:
+        return body
+    if bool(st.session_state.get(NAVRAT_KEY, True)) and bez_diakritiky(body[-1]) != bez_diakritiky(body[0]):
+        body.append(body[0])
+    return body
+
+
+def _odhad_km_retaze() -> float | None:
+    """Súčet úsekov z tabuľky. None = jeden cieľ, nech platí Tam a späť."""
+    if not _medzizastavky_ciste():
+        return None
+    body = _body_retaze()
+    if len(body) < 2:
+        return 0.0
+    spolu = 0.0
+    for idx in range(len(body) - 1):
+        usek = _km_useku(body[idx], body[idx + 1])
+        if usek is None:
+            return 0.0
+        spolu += usek
+    return round(spolu, 1)
+
+
+def _chyba_trasy_bez_km() -> bool:
+    if _aktualne_km_spolu() > 0.0:
+        return False
+    start = str(st.session_state.get("form_vychodisko") or "Bratislava").strip().casefold()
+    ciel = str(st.session_state.get("form_miesto") or "").strip()
+    if ciel and ciel.casefold() != start:
+        return True
+    return any(bod.casefold() != start for bod in _medzizastavky_ciste())
+
+
+def _uvolni_km_pre_trasu() -> None:
+    pola = _manualne_polia()
+    if "km" in pola:
+        pola.discard("km")
+        st.session_state[PREDVOLBA_MANUAL_KEY] = sorted(pola)
+
+
+def _aktualizuj_menu_a_legislativu(*, prepis_palivo: bool = True) -> None:
     kraj_kod = _aktualna_krajina_kod()
     info = LEGISLATIVA.get(kraj_kod, LEGISLATIVA["SR"])
     st.session_state["form_mena"] = str(info.get("mena") or ("CZK" if kraj_kod == "ČR" else "EUR"))
@@ -991,30 +1644,141 @@ def _aktualizuj_menu_a_legislativu() -> None:
                 sl_val = str(st.session_state.get(f"row_sluzba_{rid}") or r.get("sluzba") or "Individuálna supervízia (SI)")
                 st.session_state[f"row_sadzba_{rid}"] = _predvolena_sadzba_pre_sluzbu(sl_val, kraj_kod)
 
-    nazov, cena = _predvolene_palivo(kraj_kod)
-    st.session_state["form_palivo_typ"] = nazov
-    st.session_state["form_cena_paliva"] = cena
-    st.session_state["form_spotreba_100km"] = DEFAULT_SPOTREBA_L_100KM
+    if prepis_palivo:
+        nazov, cena = _predvolene_palivo(kraj_kod)
+        st.session_state["form_palivo_typ"] = nazov
+        st.session_state["form_cena_paliva"] = cena
+        st.session_state["form_spotreba_100km"] = DEFAULT_SPOTREBA_L_100KM
 
 
-def _spusti_trasovanie_z_formulara(*, prepis_km: bool = True) -> None:
-    """Doplní km z cieľa. Pri 0 km alebo neznámej trase nenechá tichý prepočet z časového okna."""
-    miesto = str(st.session_state.get("form_miesto") or "").strip()
-    km_najdene = _km_tam_pre_miesto(miesto) if miesto else None
-    if prepis_km and km_najdene is not None:
-        st.session_state["form_km"] = float(km_najdene)
-        st.session_state["form_km_tam_a_spat"] = True
-    km_spolu = _aktualne_km_spolu()
-    if km_spolu <= 0.0:
-        st.session_state["form_cesta"] = 0.0
+def _spusti_trasovanie_z_formulara(*, prepis_km: bool = True, prepis_cestu: bool = True, prepis_casy: bool = True) -> None:
+    """Doplní km z tabuľky trás. Pri reťazi bodov nenasobí ×2; pri 0 km nechá ručný vstup."""
+    km_retaze = _odhad_km_retaze()
+    if km_retaze is not None:
+        if prepis_km:
+            st.session_state["form_km"] = float(km_retaze)
+            st.session_state["form_km_tam_a_spat"] = False
     else:
-        st.session_state["form_cesta"] = _odhadni_cas_cesty_z_km(km_spolu)
-    _prepocitaj_casy_sluzby_a_cesty(_aktualny_sucet_hodin_z_riadkov())
+        miesto = str(st.session_state.get("form_miesto") or "").strip()
+        km_najdene = _km_tam_pre_miesto(miesto) if miesto else None
+        if prepis_km and km_najdene is not None:
+            st.session_state["form_km"] = float(km_najdene)
+            st.session_state["form_km_tam_a_spat"] = True
+    km_spolu = _aktualne_km_spolu()
+    if prepis_cestu:
+        if km_spolu <= 0.0:
+            st.session_state["form_cesta"] = 0.0
+        else:
+            st.session_state["form_cesta"] = _odhadni_cas_cesty_z_km(km_spolu)
+    if prepis_casy:
+        _prepocitaj_casy_sluzby_a_cesty(_aktualny_sucet_hodin_z_riadkov())
 
 
 def _on_krajina_alebo_palivo_change() -> None:
     _aktualizuj_menu_a_legislativu()
     _spusti_trasovanie_z_formulara(prepis_km=True)
+
+
+def _pridaj_medzizastavku() -> None:
+    zoznam = _medzizastavky_zaznamy()
+    if len(zoznam) >= 4:
+        return
+    zid = f"cez_{datetime.now().strftime('%H%M%S%f')}"
+    zoznam.append({"id": zid, "nazov": ""})
+    st.session_state[CEZ_KEY] = zoznam
+    st.session_state.setdefault(NAVRAT_KEY, True)
+
+
+def _zmaz_medzizastavku(zid: str) -> None:
+    zoznam = [z for z in _medzizastavky_zaznamy() if z["id"] != zid]
+    st.session_state[CEZ_KEY] = zoznam
+    st.session_state.pop(f"form_cez_{zid}", None)
+    _uvolni_km_pre_trasu()
+    _spusti_trasovanie_z_formulara(prepis_km=True)
+
+
+def _on_cez_change(zid: str) -> None:
+    zoznam = _medzizastavky_zaznamy()
+    nazov = str(st.session_state.get(f"form_cez_{zid}") or "").strip()
+    for z in zoznam:
+        if z["id"] == zid:
+            z["nazov"] = nazov
+    st.session_state[CEZ_KEY] = zoznam
+    _uvolni_km_pre_trasu()
+    _spusti_trasovanie_z_formulara(prepis_km=True)
+
+
+def _on_navrat_change() -> None:
+    _uvolni_km_pre_trasu()
+    _spusti_trasovanie_z_formulara(prepis_km=True)
+
+
+def _vycisti_medzizastavky() -> None:
+    for z in _medzizastavky_zaznamy():
+        st.session_state.pop(f"form_cez_{z['id']}", None)
+    st.session_state[CEZ_KEY] = []
+    st.session_state[NAVRAT_KEY] = True
+
+
+def _sluzba_z_textu_zaznamu(text: str, fallback: str, moznosti: list[str]) -> str:
+    low = str(text or "").casefold()
+    for kod in moznosti:
+        if kod and kod.casefold() in low:
+            return kod
+    if "(ss)" in low or "skupinov" in low:
+        for kod in moznosti:
+            if "SS" in kod:
+                return kod
+    if "(si)" in low or "individu" in low:
+        for kod in moznosti:
+            if "SI" in kod:
+                return kod
+    return fallback
+
+
+def _posledny_zaznam_dopytu(miesto: str) -> dict[str, Any] | None:
+    """Len čítanie. Posledný dopyt s rovnakým cieľom, inak None."""
+    ciel = str(miesto or "").strip()
+    if not ciel:
+        return None
+    try:
+        with get_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT id, miesto, krajina, sluzby, hodiny, km, ubytovanie, cestovny_cas
+                FROM dopyty
+                WHERE lower(trim(coalesce(miesto, ''))) = lower(trim(?))
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (ciel,),
+            ).fetchone()
+    except Exception:
+        return None
+    if not row or not hasattr(row, "keys"):
+        return None
+    return {str(k): row[k] for k in row.keys()}
+
+
+def _dopln_riadky_predvolby(sluzba: str | None, hodiny: float | None, kraj: str, moznosti: list[str]) -> None:
+    rows = st.session_state.get(SERVICE_ROWS_KEY)
+    if not isinstance(rows, list) or len(rows) != 1:
+        return
+    rid = rows[0].get("id")
+    if not rid:
+        return
+    if sluzba:
+        rows[0]["sluzba"] = sluzba
+        st.session_state[f"row_sluzba_{rid}"] = sluzba
+        sadzba = _predvolena_sadzba_pre_sluzbu(sluzba, kraj)
+        rows[0]["sadzba"] = sadzba
+        st.session_state[f"row_sadzba_{rid}"] = sadzba
+    if hodiny is not None:
+        h_val = max(0.0, min(24.0, round(float(hodiny), 1)))
+        rows[0]["hodiny"] = h_val
+        st.session_state[f"row_hodiny_{rid}"] = h_val
+    st.session_state[SERVICE_ROWS_KEY] = rows
+    _ = moznosti
 
 
 def _aplikuj_rychlu_predvolbu_formulara(nazov: str) -> None:
@@ -1024,21 +1788,85 @@ def _aplikuj_rychlu_predvolbu_formulara(nazov: str) -> None:
     kraj = "ČR" if str(data.get("krajina") or "").strip().upper() in {"CZ", "ČR", "CR", "CZK"} else "SR"
     moznosti = _ziskaj_sluzby_moznosti()
     miesto = str(data.get("miesto") or data.get("partner") or "").strip()
+    manual = _manualne_polia()
+    zaznam = _posledny_zaznam_dopytu(miesto)
     sluzba = str(data.get("sluzba") or moznosti[0]).strip()
     hodiny = max(0.0, min(24.0, _cislo(data.get("hodiny"), 6.0)))
+    km = max(0.0, _cislo(data.get("vzdialenost_km"), 0.0))
+    km_je_spolu = False
+    cesta_db: float | None = None
+    if zaznam:
+        sluzba = _sluzba_z_textu_zaznamu(str(zaznam.get("sluzby") or ""), sluzba, moznosti)
+        hod_db = _cislo(zaznam.get("hodiny"), 0.0)
+        if hod_db > 0.0:
+            hodiny = max(0.0, min(24.0, hod_db))
+        km_db = _cislo(zaznam.get("km"), 0.0)
+        if km_db > 0.0:
+            km = km_db
+            km_je_spolu = True
+        cesta_raw = _cislo(zaznam.get("cestovny_cas"), 0.0)
+        if cesta_raw > 0.0:
+            cesta_db = max(0.0, min(24.0, cesta_raw))
     st.session_state["cmd_dotaz_in"] = miesto
     st.session_state["form_miesto"] = miesto
+    st.session_state.pop(AKTIVNY_DOPYT_ID_KEY, None)
     st.session_state["form_krajina_sel"] = kraj
-    st.session_state["form_vychodisko"] = "Bratislava"
-    _inicializuj_riadky_sluzieb([sluzba], hodiny, kraj, moznosti)
-    st.session_state["form_km"] = max(0.0, _cislo(data.get("vzdialenost_km"), 0.0))
-    st.session_state["form_km_tam_a_spat"] = bool(data.get("tam_a_spat", True))
+    if "vychodisko" not in manual:
+        st.session_state["form_vychodisko"] = "Bratislava"
+    rows_teraz = st.session_state.get(SERVICE_ROWS_KEY) or []
+    viac_riadkov = isinstance(rows_teraz, list) and len(rows_teraz) > 1
+    if viac_riadkov or "sluzba" in manual or "hodiny" in manual:
+        if not viac_riadkov:
+            _dopln_riadky_predvolby(
+                None if "sluzba" in manual else sluzba,
+                None if "hodiny" in manual else hodiny,
+                kraj,
+                moznosti,
+            )
+    else:
+        _inicializuj_riadky_sluzieb([sluzba], hodiny, kraj, moznosti)
+    if "km" not in manual:
+        st.session_state["form_km"] = km
+        st.session_state["form_km_tam_a_spat"] = False if km_je_spolu else bool(data.get("tam_a_spat", True))
+    if zaznam and "ubyt" not in manual:
+        st.session_state["form_ubyt"] = max(0.0, _cislo(zaznam.get("ubytovanie"), 0.0))
     st.session_state[MISSING_TARGET_ATTEMPT_KEY] = False
-    _aktualizuj_menu_a_legislativu()
-    _spusti_trasovanie_z_formulara(prepis_km=False)
+    _vycisti_medzizastavky()
+    _aktualizuj_menu_a_legislativu(prepis_palivo="palivo" not in manual)
+    pouzi_cestu_db = cesta_db is not None and "cesta" not in manual and _aktualne_km_spolu() > 0.0
+    _spusti_trasovanie_z_formulara(
+        prepis_km=False,
+        prepis_cestu="cesta" not in manual and not pouzi_cestu_db,
+        prepis_casy="casy" not in manual,
+    )
+    if pouzi_cestu_db:
+        st.session_state["form_cesta"] = float(cesta_db)
+        if "casy" not in manual:
+            _prepocitaj_casy_sluzby_a_cesty(_aktualny_sucet_hodin_z_riadkov())
+    preskocene = [
+        stitok
+        for nazov_pola, stitok in (
+            ("km", "km"),
+            ("cesta", "čas cesty"),
+            ("hodiny", "hodiny"),
+            ("sluzba", "služba"),
+            ("ubyt", "ubytovanie"),
+            ("korekcia", "korekcia"),
+            ("palivo", "palivo"),
+            ("vychodisko", "východisko"),
+            ("casy", "časy"),
+        )
+        if nazov_pola in manual or (viac_riadkov and nazov_pola == "sluzba")
+    ]
+    zdroj = "posledný záznam z DB" if zaznam else "predvolený fallback"
+    text = f"{miesto} · {zdroj}"
+    if preskocene:
+        text += " · ručné úpravy ostali: " + ", ".join(preskocene)
+    st.session_state[PREDVOLBA_STAV_KEY] = text
 
 
 def _on_typ_paliva_change() -> None:
+    _oznac_manualne_pole("palivo")
     kraj_kod = _aktualna_krajina_kod()
     paliva = REFERENCNE_CENY_PALIV.get(kraj_kod, REFERENCNE_CENY_PALIV["SR"])
     vybrany = str(st.session_state.get("form_palivo_typ") or "")
@@ -1060,6 +1888,7 @@ def _vycisti_kartu_dopytu() -> None:
     st.session_state["form_km"] = 0.0
     st.session_state["form_km_tam_a_spat"] = False
     st.session_state["form_cesta"] = 0.0
+    _vycisti_medzizastavky()
     st.session_state["form_spotreba_100km"] = DEFAULT_SPOTREBA_L_100KM
     st.session_state["form_palivo_typ"] = prvy_p
     st.session_state["form_cena_paliva"] = predvolena_cena
@@ -1067,9 +1896,14 @@ def _vycisti_kartu_dopytu() -> None:
     st.session_state["form_korekcia"] = 0.0
     st.session_state["form_ubyt"] = 0.0
     st.session_state["chk_potvrd_vynimku"] = False
+    st.session_state[VYNIMKA_KONTEXT_KEY] = ""
+    st.session_state.pop(AKTIVNY_DOPYT_ID_KEY, None)
+    st.session_state.pop(VYNIMKA_KEEP_PREFILL_KEY, None)
     st.session_state[MISSING_TARGET_ATTEMPT_KEY] = False
     st.session_state.pop(LAST_AUTO_PARTNER_SIG_KEY, None)
     st.session_state.pop(LAST_AUTO_PARTNER_INFO_KEY, None)
+    st.session_state.pop(PREDVOLBA_MANUAL_KEY, None)
+    st.session_state.pop(PREDVOLBA_STAV_KEY, None)
     _prepocitaj_casy_sluzby_a_cesty(6.0)
 
 
@@ -1114,6 +1948,14 @@ def prenes_dopyt_do_etien_command(polozka: dict[str, Any], prepni_na_mostik: boo
         km_tam=km_v,
         spatocna=False,
     )
+    ciel_id = d.get("id")
+    aktivny = st.session_state.get(AKTIVNY_DOPYT_ID_KEY)
+    if _karta_je_rozpracovana() and str(aktivny or "") != str(ciel_id or ""):
+        st.session_state[FRAGMENT_AKCIA_KEY] = (
+            f"Rozpracovaná karta ostáva. Prenos dopytu #{ciel_id} sa nepoužil."
+        )
+        return
+    st.session_state[FRAGMENT_AKCIA_KEY] = f"Do karty je prenesený dopyt #{ciel_id}."
     stav_txt = str(d.get("stav") or "").upper()
     vyn_potvrdena = bool(
         d.get("vynimka_potvrdena", False) or ("VÝNIMKA" in stav_txt) or ("VYNIMKA" in stav_txt)
@@ -1130,6 +1972,7 @@ def prenes_dopyt_do_etien_command(polozka: dict[str, Any], prepni_na_mostik: boo
         "krajina": kraj,
         "mena": info["mena"],
         "vynimka_potvrdena": vyn_potvrdena,
+        "dopyt_id": d.get("id"),
     }
     sig = json.dumps(payload, ensure_ascii=False, sort_keys=True) + f"|{datetime.now().timestamp()}"
     st.session_state[ETIEN_COMMAND_PREFILL_KEY] = {"sig": sig, "data": payload}
@@ -1171,7 +2014,16 @@ def _aplikuj_predvyplnenie_etien_command(sluzby_moznosti: list[str]) -> None:
     st.session_state["form_cesta"] = cesta_val
     st.session_state["form_km"] = km_val
     st.session_state["form_ubyt"] = ubyt_val
-    st.session_state["chk_potvrd_vynimku"] = vynimka_val
+    dopyt_id = prefill.get("dopyt_id")
+    if dopyt_id not in (None, "", 0, "0"):
+        st.session_state[AKTIVNY_DOPYT_ID_KEY] = dopyt_id
+    else:
+        st.session_state.pop(AKTIVNY_DOPYT_ID_KEY, None)
+    kontext_vynimky = _kontext_vynimky(parsed_dt, partner_val)
+    st.session_state[VYNIMKA_KONTEXT_KEY] = kontext_vynimky
+    st.session_state[_kluc_widgetu_vynimky(kontext_vynimky)] = bool(vynimka_val)
+    st.session_state["chk_potvrd_vynimku"] = bool(vynimka_val)
+    st.session_state[VYNIMKA_KEEP_PREFILL_KEY] = True
     st.session_state[MISSING_TARGET_ATTEMPT_KEY] = False
     _prepocitaj_casy_sluzby_a_cesty(hod_val)
     st.session_state[ETIEN_COMMAND_PREFILL_APPLIED_KEY] = sig
@@ -1422,8 +2274,18 @@ def _obnov_bezpecny_gcal_rezim() -> None:
         pass
 
 
-def _vykresli_stavovy_pas() -> None:
-    st.markdown("**feat/dispatch-evolve-v4-v5**")
+def _nazov_git_vetvy() -> str:
+    """Vráti názov aktuálnej Git vetvy. Iba čítanie, bez zápisu."""
+    try:
+        head_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".git", "HEAD")
+        with open(head_path, encoding="utf-8") as head_file:
+            head = head_file.read().strip()
+    except OSError:
+        return ""
+    prefix = "ref: refs/heads/"
+    if head.startswith(prefix):
+        return head[len(prefix):].strip()
+    return head[:12]
 
 
 def _vykresli_navrhy_rieseni(packet: dict[str, Any] | None) -> None:
@@ -1747,6 +2609,8 @@ st.session_state.setdefault("form_cesta_do", time(16, 0))
 st.session_state.setdefault("form_cesta", 0.0)
 st.session_state.setdefault("form_km", 0.0)
 st.session_state.setdefault("form_km_tam_a_spat", False)
+st.session_state.setdefault(CEZ_KEY, [])
+st.session_state.setdefault(NAVRAT_KEY, True)
 st.session_state.setdefault("form_spotreba_100km", DEFAULT_SPOTREBA_L_100KM)
 st.session_state.setdefault("form_palivo_typ", DEFAULT_PALIVO_TYP["SR"])
 st.session_state.setdefault("form_cena_paliva", 1.80)
@@ -1822,6 +2686,22 @@ tyzden_h = _cislo(w_status.get("hodiny"), 0.0)
 
 with st.sidebar.expander("Nástroje / Diagnostika", expanded=False):
     st.caption("Pomocné prehľady ostávajú mimo bežného dispečingu. Skryté moduly tu nič nezapisujú.")
+    git_vetva = _nazov_git_vetvy()
+    if git_vetva:
+        st.caption(f"Git vetva: {git_vetva}")
+    st.text_input(
+        "Požiadavka / partner / skratka / trasa",
+        placeholder="napr. Piešťany SI + SS 22.12.2026, SS Trnava, 15.12.2026 Brno...",
+        key="cmd_dotaz_in",
+        on_change=_on_cmd_partner_change,
+    )
+    st.button(
+        "🧹 Vyčistiť",
+        use_container_width=True,
+        help="Vráti kartu do čistého stavu",
+        key="btn_vycistit_kartu_dopytu",
+        on_click=_vycisti_kartu_dopytu,
+    )
     if st.button("🧬 Radar (len čítanie)", use_container_width=True, key="btn_diag_radar"):
         st.session_state[NAV_DIAG_KEY] = "radar"
         st.rerun()
@@ -1944,7 +2824,6 @@ elif diag_view == "gcal":
 elif diag_view == "retazec":
     st.header("🔗 Reťazec objednávky")
     st.caption("Textový parser a simulácia sú v diagnostike. Hlavný formulár dopytu ostáva na Veliteľskom mostíku.")
-    _vykresli_stavovy_pas()
     with st.form("etien_retazec_form", clear_on_submit=False):
         retazec_text = st.text_area(
             "Text objednávky",
@@ -2090,23 +2969,54 @@ elif "Veliteľský mostík" in menu:
     st.markdown(
         """
         <div class="neuro-banner">
-            <h1 style="color: #ffffff !important; margin: 0; font-size: 1.9rem; letter-spacing: -0.01em;">🧠 Etien AI – Veliteľský Mostík</h1>
+            <h1 style="color: #ffffff !important; margin: 0; font-size: 1.9rem; letter-spacing: -0.01em;">🧠 Etien AI</h1>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    _vykresli_stavovy_pas()
+    @st.fragment(run_every="30s")
+    def _sekcia_databazovy_dopyt() -> None:
+        try:
+            pocet_novych = int(pocet_novych_dopytov())
+        except Exception:
+            pocet_novych = 0
+        if pocet_novych < 0:
+            pocet_novych = 0
 
-    with st.expander("Databázový dopyt", expanded=False):
-        q1, q2 = st.columns([2, 1])
-        stav_filter = q1.selectbox(
-            "Filter stavu",
-            ["VŠETKY"] + STAVY_DOPYTU,
-            key="q_stav_select",
-        )
-        limit_rows = q2.number_input("Počet riadkov", min_value=5, max_value=200, value=20, step=5, key="q_limit_num")
-        if st.button("🔍 Načítať záznamy z DB", key="btn_query_db"):
+        with st.container(key="db_query_toolbar"):
+            q_title, q_btn, q_filter, q_limit = st.columns(
+                [2.2, 1.3, 1.5, 1.1],
+                vertical_alignment="center",
+                gap="small",
+                wrap=True,
+            )
+            if pocet_novych > 0:
+                q_title.markdown(
+                    f'<div class="db-query-title"><span class="db-query-badge db-query-badge-alert">Databázový dopyt · {pocet_novych}</span></div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                q_title.markdown(
+                    '<div class="db-query-title"><span class="db-query-badge db-query-badge-idle">Databázový dopyt · 0</span></div>',
+                    unsafe_allow_html=True,
+                )
+            nacitat = q_btn.button("Načítať záznam", key="btn_query_db", use_container_width=True)
+            stav_filter = q_filter.selectbox(
+                "Filter stavu",
+                ["VŠETKY"] + STAVY_DOPYTU,
+                key="q_stav_select",
+            )
+            limit_rows = q_limit.number_input(
+                "Počet riadkov",
+                min_value=5,
+                max_value=200,
+                value=20,
+                step=5,
+                key="q_limit_num",
+            )
+
+        if nacitat:
             st.session_state["db_query_df"] = _bezpecne_volaj_dirigenta(
                 neuro,
                 "query_dopyty_db",
@@ -2129,7 +3039,7 @@ elif "Veliteľský mostík" in menu:
                         pass
             if valid_ids:
                 st.markdown("**Spracovanie / prenos / vymazanie vybraného dopytu (podľa ID):**")
-                ac1, ac2, ac3, ac4, ac5 = st.columns([1.1, 1.8, 1.1, 1.1, 1.0])
+                ac1, ac2, ac3, ac4, ac5 = st.columns([1.1, 1.8, 1.1, 1.1, 1.0], wrap=True)
                 vybrane_id = ac1.selectbox("ID dopytu", valid_ids, key="act_dopyt_id")
                 novy_stav = ac2.selectbox(
                     "Nový stav",
@@ -2137,6 +3047,9 @@ elif "Veliteľský mostík" in menu:
                     key="act_dopyt_stav",
                 )
                 if ac3.button("✅ Spracovať", key="btn_spracovat_dopyt"):
+                    st.session_state[FRAGMENT_AKCIA_KEY] = (
+                        f"Dopyt #{vybrane_id} mení stav v databáze. Rozpracovaná karta ostáva."
+                    )
                     if _bezpecne_volaj_dirigenta(neuro, "update_dopyt_stav_db", False, vybrane_id, novy_stav):
                         st.session_state["db_query_df"] = _bezpecne_volaj_dirigenta(
                             neuro,
@@ -2162,6 +3075,9 @@ elif "Veliteľský mostík" in menu:
                         st.warning(f"Nepodarilo sa načítať údaje dopytu #{vybrane_id}.")
 
                 if ac5.button("🗑️ Vymazať", key="btn_vymazat_dopyt"):
+                    st.session_state[FRAGMENT_AKCIA_KEY] = (
+                        f"Dopyt #{vybrane_id} sa maže z databázy. Rozpracovaná karta ostáva."
+                    )
                     if _bezpecne_volaj_dirigenta(neuro, "delete_dopyt_db", False, vybrane_id):
                         st.session_state["db_query_df"] = _bezpecne_volaj_dirigenta(
                             neuro,
@@ -2175,6 +3091,12 @@ elif "Veliteľský mostík" in menu:
                     else:
                         st.warning(f"Dopyt #{vybrane_id} sa nepodarilo vymazať.")
 
+        akcia_fragmentu = str(st.session_state.get(FRAGMENT_AKCIA_KEY) or "").strip()
+        if akcia_fragmentu:
+            st.caption(akcia_fragmentu)
+
+    _sekcia_databazovy_dopyt()
+
     # ==========================================
     # ETIEN-COMMAND & KARTA DOPYTU
     # ==========================================
@@ -2185,22 +3107,12 @@ elif "Veliteľský mostík" in menu:
         p2.button("SR Piešťany", key="btn_predvolba_sr_piestany", use_container_width=True, on_click=_aplikuj_rychlu_predvolbu_formulara, args=("SR Piešťany SS",))
         p3.button("CZ Brno", key="btn_predvolba_cz_brno", use_container_width=True, on_click=_aplikuj_rychlu_predvolbu_formulara, args=("CZ Brno SI",))
         p4.button("CZ Praha", key="btn_predvolba_cz_praha", use_container_width=True, on_click=_aplikuj_rychlu_predvolbu_formulara, args=("CZ Praha SS",))
-
-        top_c1, top_c2 = st.columns([4.4, 1.0])
-        top_c1.text_input(
-            "Požiadavka / partner / skratka / trasa",
-            placeholder="napr. Piešťany SI + SS 22.12.2026, SS Trnava, 15.12.2026 Brno...",
-            key="cmd_dotaz_in",
-            on_change=_on_cmd_partner_change,
-        )
-        top_c2.markdown('<div style="padding-top:1.72rem;"></div>', unsafe_allow_html=True)
-        top_c2.button(
-            "🧹 Vyčistiť",
-            use_container_width=True,
-            help="Vráti kartu do čistého stavu",
-            key="btn_vycistit_kartu_dopytu",
-            on_click=_vycisti_kartu_dopytu,
-        )
+        stav_predvolby = str(st.session_state.get(PREDVOLBA_STAV_KEY) or "").strip()
+        if stav_predvolby:
+            st.markdown(
+                f'<p class="etien-predvolba-stav">{html.escape(stav_predvolby)}</p>',
+                unsafe_allow_html=True,
+            )
 
         f1, f2, f3, f4 = st.columns([1.05, 1.85, 1.15, 0.75])
         cmd_datum = f1.date_input("Dátum akcie", key="form_datum_akcie")
@@ -2212,6 +3124,7 @@ elif "Veliteľský mostík" in menu:
         form_vychodisko = f3.text_input(
             "Východisko (štart)",
             key="form_vychodisko",
+            on_change=_on_vychodisko_change,
         )
         kraj_kod = f4.selectbox(
             "Krajina",
@@ -2225,122 +3138,185 @@ elif "Veliteľský mostík" in menu:
             _aktualizuj_menu_a_legislativu()
             mena_kod = LEGISLATIVA[kraj_kod]["mena"]
             sym_kod = LEGISLATIVA[kraj_kod]["symbol"]
-        palivo_info = str(st.session_state.get("form_palivo_typ") or DEFAULT_PALIVO_TYP.get(kraj_kod, DEFAULT_PALIVO_TYP["SR"]))
-        cena_info = max(0.0, _cislo(st.session_state.get("form_cena_paliva"), _predvolene_palivo(kraj_kod)[1]))
-        st.caption(
-            f"Krajina {kraj_kod} · mena {mena_kod} · legislatíva {'ČR / CZK' if kraj_kod == 'ČR' else 'SR / EUR'} · "
-            f"{palivo_info} · {cena_info:g} {sym_kod}/l · spotreba {DEFAULT_SPOTREBA_L_100KM:g} l/100 km"
-        )
 
-        den_nazov = DNI_SK[cmd_datum.weekday()]
-        rezim_dna_txt = (
-            "Víkend (len vzdelávanie/supervízia)"
-            if cmd_datum.weekday() >= 5
-            else ("Home Office režim" if cmd_datum.weekday() in {0, 4} else "Terénny pracovný deň")
+        with st.container(key="cez_panel"):
+            cez_zaznamy = _medzizastavky_zaznamy()
+            ma_cez = bool(_medzizastavky_ciste())
+            c_cez, c_nav, c_info = st.columns([0.62, 1.45, 2.9], vertical_alignment="center")
+            c_cez.button(
+                "+ Cez",
+                key="btn_pridaj_cez",
+                type="tertiary",
+                on_click=_pridaj_medzizastavku,
+                disabled=len(cez_zaznamy) >= 4,
+            )
+            if ma_cez:
+                c_nav.checkbox(
+                    "Návrat do východiska",
+                    key=NAVRAT_KEY,
+                    on_change=_on_navrat_change,
+                )
+                body = _body_retaze()
+                odhad = _odhad_km_retaze()
+                trasa_txt = " → ".join(body)
+                if odhad and odhad > 0:
+                    c_info.markdown(
+                        f'<p class="etien-trasa-stav">{html.escape(trasa_txt)} · {odhad:g} km z tabuľky</p>',
+                        unsafe_allow_html=True,
+                    )
+                else:
+                    c_info.markdown(
+                        '<p class="etien-trasa-stav">Úsek nie je v tabuľke. Kilometre doplňte ručne, bez násobenia ×2.</p>',
+                        unsafe_allow_html=True,
+                    )
+            for z in cez_zaznamy:
+                zid = z["id"]
+                st.session_state.setdefault(f"form_cez_{zid}", z["nazov"])
+                c_in, c_del = st.columns([5.2, 0.45], vertical_alignment="bottom")
+                c_in.text_input(
+                    "Cez",
+                    key=f"form_cez_{zid}",
+                    label_visibility="collapsed",
+                    placeholder="Cez (medzizastávka)",
+                    on_change=_on_cez_change,
+                    args=(zid,),
+                )
+                c_del.button("✕", key=f"btn_zmaz_cez_{zid}", on_click=_zmaz_medzizastavku, args=(zid,))
+
+        with st.container(key="time_row_box"):
+            t1, t2, t3, t4, t5 = st.columns([0.96, 0.96, 1.02, 1.02, 1.28], gap="small")
+            sluzba_od_val = t1.time_input(
+                "Začiatok služby",
+                key="form_sluzba_od",
+                on_change=_on_sluzba_od_change,
+            )
+            sluzba_do_val = t2.time_input(
+                "Koniec služby",
+                key="form_sluzba_do",
+                on_change=_on_sluzba_do_change,
+            )
+            cesta_od_val = t3.time_input(
+                "Začiatok cesty (odchod)",
+                key="form_cesta_od",
+                on_change=_on_casy_cesty_change,
+            )
+            cesta_do_val = t4.time_input(
+                "Koniec cesty (návrat)",
+                key="form_cesta_do",
+                on_change=_on_casy_cesty_change,
+            )
+            form_cesta = t5.number_input(
+                "Čas na ceste tam+späť (h)",
+                min_value=0.0,
+                max_value=24.0,
+                step=0.5,
+                key="form_cesta",
+                on_change=_on_cesta_hodiny_change,
+            )
+
+        kontext_vynimky = _kontext_vynimky(cmd_datum, form_miesto)
+        potvrdena_vynimka = _synchronizuj_suhlas_vynimky(kontext_vynimky)
+        sluzba_pre_kontrolu = _sluzba_z_riadkov_formulara()
+        km_pre_kontrolu = _aktualne_km_spolu()
+        cesta_pre_kontrolu = 0.0 if km_pre_kontrolu <= 0.0 else max(0.0, _cislo(form_cesta, 0.0))
+        ubyt_pre_kontrolu = max(0.0, _cislo(st.session_state.get("form_ubyt"), 0.0))
+        zasah_ho, dovody_ho = _zasah_do_home_office(
+            cmd_datum,
+            sluzba_pre_kontrolu,
+            km_pre_kontrolu,
+            cesta_pre_kontrolu,
+            ubyt_pre_kontrolu,
+            form_miesto,
         )
-        st.markdown(
-            f'<div class="etien-day-badge">📅 {den_nazov} • {cmd_datum.strftime("%d.%m.%Y")} — {rezim_dna_txt}</div>',
-            unsafe_allow_html=True,
+        audit_vynimky = _audit_vynimky_formulara(
+            datum=cmd_datum,
+            miesto=form_miesto,
+            sluzba=sluzba_pre_kontrolu,
+            hodiny=_aktualny_sucet_hodin_z_riadkov(),
+            cesta_h=cesta_pre_kontrolu,
+            km=km_pre_kontrolu,
+            ubytovanie=ubyt_pre_kontrolu,
+            krajina=kraj_kod,
+            vynimka_potvrdena=bool(potvrdena_vynimka and zasah_ho),
         )
 
         rows_state = st.session_state.get(SERVICE_ROWS_KEY) or []
         polozky_s_hodinami_a_sadzbou: list[tuple[str, float, float]] = []
         odstranit_id: str | None = None
 
-        for idx_r, r_item in enumerate(rows_state):
-            rid = str(r_item.get("id") or f"srv_{idx_r}")
-            st.session_state.setdefault(f"row_sluzba_{rid}", r_item.get("sluzba") or sluzby_moznosti[0])
-            st.session_state.setdefault(f"row_hodiny_{rid}", _cislo(r_item.get("hodiny"), 1.0))
-            st.session_state.setdefault(
-                f"row_sadzba_{rid}",
-                _cislo(
-                    r_item.get("sadzba"),
-                    _predvolena_sadzba_pre_sluzbu(str(st.session_state[f"row_sluzba_{rid}"]), kraj_kod),
-                ),
-            )
+        with st.container(key="service_rows_block"):
+            for idx_r, r_item in enumerate(rows_state):
+                rid = str(r_item.get("id") or f"srv_{idx_r}")
+                st.session_state.setdefault(f"row_sluzba_{rid}", r_item.get("sluzba") or sluzby_moznosti[0])
+                st.session_state.setdefault(f"row_hodiny_{rid}", _cislo(r_item.get("hodiny"), 1.0))
+                st.session_state.setdefault(
+                    f"row_sadzba_{rid}",
+                    _cislo(
+                        r_item.get("sadzba"),
+                        _predvolena_sadzba_pre_sluzbu(str(st.session_state[f"row_sluzba_{rid}"]), kraj_kod),
+                    ),
+                )
 
-            if idx_r == 0:
-                c_sl, c_hd, c_sz, c_rst, c_sub = st.columns([2.25, 0.95, 1.15, 0.45, 1.15])
-            else:
-                c_sl, c_hd, c_sz, c_rst, c_sub, c_del = st.columns([2.1, 0.9, 1.1, 0.45, 1.1, 0.45])
+                if idx_r == 0:
+                    c_sl, c_hd, c_sz, c_sub = st.columns(
+                        [2.5, 0.9, 1.15, 1.05],
+                        vertical_alignment="center",
+                        gap="small",
+                        wrap=True,
+                    )
+                else:
+                    c_sl, c_hd, c_sz, c_sub, c_del = st.columns(
+                        [2.3, 0.85, 1.1, 1.0, 0.42],
+                        vertical_alignment="center",
+                        gap="small",
+                        wrap=True,
+                    )
 
-            sl_sel = c_sl.selectbox(
-                f"Služba {idx_r + 1}",
-                sluzby_moznosti,
-                key=f"row_sluzba_{rid}",
-                on_change=_on_riadok_sluzba_change,
-                args=(rid,),
-            )
-            hd_val = c_hd.number_input(
-                "Hodiny (h)",
-                min_value=0.0,
-                max_value=24.0,
-                step=0.5,
-                key=f"row_hodiny_{rid}",
-                on_change=_on_riadok_hodiny_change,
-            )
-            sz_val = c_sz.number_input(
-                f"Cena / 1h ({sym_kod})",
-                min_value=0.0,
-                step=5.0,
-                key=f"row_sadzba_{rid}",
-            )
-            c_rst.markdown('<div style="padding-top:1.72rem;"></div>', unsafe_allow_html=True)
-            if c_rst.button("↺", key=f"btn_rst_rate_{rid}", help="Obnoviť cenníkovú sadzbu"):
-                st.session_state[f"row_sadzba_{rid}"] = _predvolena_sadzba_pre_sluzbu(str(sl_sel), kraj_kod)
+                sl_sel = c_sl.selectbox(
+                    f"Služba {idx_r + 1}",
+                    sluzby_moznosti,
+                    key=f"row_sluzba_{rid}",
+                    on_change=_on_riadok_sluzba_change,
+                    args=(rid,),
+                )
+                hd_val = c_hd.number_input(
+                    "Hodiny (h)",
+                    min_value=0.0,
+                    max_value=24.0,
+                    step=0.5,
+                    key=f"row_hodiny_{rid}",
+                    on_change=_on_riadok_hodiny_change,
+                )
+                sz_val = c_sz.number_input(
+                    f"Cena / 1h ({sym_kod})",
+                    min_value=0.0,
+                    step=5.0,
+                    key=f"row_sadzba_{rid}",
+                )
+
+                medzisucet_r = round(max(0.0, _cislo(hd_val, 0.0)) * max(0.0, _cislo(sz_val, 0.0)), 2)
+                c_sub.markdown(
+                    f'<div class="etien-line-subtotal">{peniaze(medzisucet_r, mena_kod)}</div>',
+                    unsafe_allow_html=True,
+                )
+                if idx_r > 0:
+                    if c_del.button("✕", key=f"btn_del_row_{rid}", help="Odstrániť tento riadok služby"):
+                        odstranit_id = rid
+
+                polozky_s_hodinami_a_sadzbou.append((str(sl_sel), max(0.0, _cislo(hd_val, 0.0)), max(0.0, _cislo(sz_val, 0.0))))
+
+            if odstranit_id is not None:
+                _odstran_riadok_sluzby(odstranit_id)
                 st.rerun()
 
-            medzisucet_r = round(max(0.0, _cislo(hd_val, 0.0)) * max(0.0, _cislo(sz_val, 0.0)), 2)
-            c_sub.markdown(
-                f'<div style="padding-top:1.72rem;"><div class="etien-line-subtotal">{peniaze(medzisucet_r, mena_kod)}</div></div>',
-                unsafe_allow_html=True,
-            )
-            if idx_r > 0:
-                c_del.markdown('<div style="padding-top:1.72rem;"></div>', unsafe_allow_html=True)
-                if c_del.button("✕", key=f"btn_del_row_{rid}", help="Odstrániť tento riadok služby"):
-                    odstranit_id = rid
-
-            polozky_s_hodinami_a_sadzbou.append((str(sl_sel), max(0.0, _cislo(hd_val, 0.0)), max(0.0, _cislo(sz_val, 0.0))))
-
-        if odstranit_id is not None:
-            _odstran_riadok_sluzby(odstranit_id)
-            st.rerun()
-
-        st.button(
-            "➕ Pridať ďalšiu službu",
-            key="btn_pridaj_sluzbu_riadok",
-            on_click=_pridaj_riadok_sluzby,
-        )
-
-        st.markdown('<div class="etien-section-box">', unsafe_allow_html=True)
-        t1, t2, t3, t4, t5 = st.columns([1.05, 1.05, 1.05, 1.05, 1.1])
-        sluzba_od_val = t1.time_input(
-            "Začiatok služby",
-            key="form_sluzba_od",
-            on_change=_on_sluzba_od_change,
-        )
-        sluzba_do_val = t2.time_input(
-            "Koniec služby",
-            key="form_sluzba_do",
-            on_change=_on_sluzba_do_change,
-        )
-        cesta_od_val = t3.time_input(
-            "Začiatok cesty (odchod)",
-            key="form_cesta_od",
-        )
-        cesta_do_val = t4.time_input(
-            "Koniec cesty (návrat)",
-            key="form_cesta_do",
-        )
-        form_cesta = t5.number_input(
-            "Čas na ceste tam+späť (h)",
-            min_value=0.0,
-            max_value=24.0,
-            step=0.5,
-            key="form_cesta",
-            on_change=_on_cesta_hodiny_change,
-        )
-        st.markdown("</div>", unsafe_allow_html=True)
+            with st.container(key="add_service_wrap"):
+                add_col, _add_rest = st.columns([1.55, 3.45])
+                add_col.button(
+                    "➕ Pridať ďalšiu službu",
+                    key="btn_pridaj_sluzbu_riadok",
+                    type="tertiary",
+                    on_click=_pridaj_riadok_sluzby,
+                )
 
         st.markdown('<div class="etien-section-box">', unsafe_allow_html=True)
         k1, k2, k6 = st.columns([1.2, 1.0, 1.0])
@@ -2352,19 +3328,27 @@ elif "Veliteľský mostík" in menu:
             on_change=_on_km_alebo_rezim_change,
         )
         k2.markdown('<div style="padding-top:1.85rem;"></div>', unsafe_allow_html=True)
-        km_tam_a_spat = k2.checkbox(
-            "Tam a späť (×2)",
-            key="form_km_tam_a_spat",
-            on_change=_on_km_alebo_rezim_change,
-        )
+        if _medzizastavky_ciste():
+            km_tam_a_spat = False
+            k2.caption("Súčet úsekov, bez ×2.")
+        else:
+            km_tam_a_spat = k2.checkbox(
+                "Tam a späť (×2)",
+                key="form_km_tam_a_spat",
+                on_change=_on_km_alebo_rezim_change,
+            )
         form_ubyt = k6.number_input(
             f"Ubytovanie ({sym_kod})",
             min_value=0.0,
             step=5.0,
             key="form_ubyt",
+            on_change=_on_ubyt_change,
         )
-        if form_km <= 0.0:
-            st.warning("CHYBA_TRASY: chýbajú kilometre alebo trasa. Čas cesty a náklady sa nepočítajú z časového okna.")
+        if _chyba_trasy_bez_km():
+            st.warning(
+                "CHYBA_TRASY: cieľ je mimo východiska a chýbajú kilometre alebo trasa. "
+                "Zhodné časy služby a cesty sa nepočítajú ako kompletný výjazd."
+            )
         st.markdown("</div>", unsafe_allow_html=True)
 
         with st.expander("Úprava výpočtu, palivo, cena a spotreba", expanded=True):
@@ -2373,6 +3357,7 @@ elif "Veliteľský mostík" in menu:
                 "Úprava / korekcia sumy",
                 step=1.0,
                 key="form_korekcia",
+                on_change=_on_korekcia_change,
             )
             u2.number_input(
                 "Spotreba (l/100 km)",
@@ -2380,6 +3365,7 @@ elif "Veliteľský mostík" in menu:
                 max_value=50.0,
                 step=0.1,
                 key="form_spotreba_100km",
+                on_change=_on_spotreba_change,
             )
             paliva_kraj = REFERENCNE_CENY_PALIV.get(kraj_kod, REFERENCNE_CENY_PALIV["SR"])
             if str(st.session_state.get("form_palivo_typ") or "") not in paliva_kraj:
@@ -2397,6 +3383,7 @@ elif "Veliteľský mostík" in menu:
                 min_value=0.0,
                 step=0.02,
                 key="form_cena_paliva",
+                on_change=_on_cena_paliva_change,
             )
 
         form_spotreba = max(0.0, _cislo(st.session_state.get("form_spotreba_100km"), DEFAULT_SPOTREBA_L_100KM))
@@ -2409,8 +3396,9 @@ elif "Veliteľský mostík" in menu:
         spolu_hodiny = round(sum(hd for _, hd, _ in polozky_s_hodinami_a_sadzbou), 1)
         sluzba_kombi = " + ".join(naz for naz, _, _ in polozky_s_hodinami_a_sadzbou if naz) or sluzby_moznosti[0]
         rozpis_sluzieb_txt = " + ".join(
-            f"{naz} ({hd:g}h × {sz:g}{sym_kod}/1h)" for naz, hd, sz in polozky_s_hodinami_a_sadzbou
+            f"{naz} ({_sk_cislo(hd, 1)} h × {peniaze(sz, mena_kod)}/h)" for naz, hd, sz in polozky_s_hodinami_a_sadzbou
         )
+        text_km = _text_rezie_km(float(form_km), km_spolu_efektivne, bool(km_tam_a_spat))
 
         balík = _vypocitaj_kompletny_balík_sum(
             polozky_s_hodinami_a_sadzbou=polozky_s_hodinami_a_sadzbou,
@@ -2435,30 +3423,54 @@ elif "Veliteľský mostík" in menu:
         cesta_cas_str = f"{cesta_od_val.strftime('%H:%M')}–{cesta_do_val.strftime('%H:%M')}"
         okno_cesty_h = _rozdiel_casov_v_hodinach(cesta_od_val, cesta_do_val)
         rezerva_okna_h = round(max(0.0, okno_cesty_h - float(spolu_hodiny) - float(form_cesta_pre_vypocet)), 2)
+        priame_naklady_val = round(float(balík["suma_km"]) + float(balík["suma_ubytovanie"]), 2)
+        cisty_vynos_val = round(float(celkova_suma_balika) - priame_naklady_val, 2)
+        hodnota_cesty_val = float(balík["suma_cesta"])
+        if spolu_hodiny > 0:
+            realny_hod_vynos_val = round((cisty_vynos_val - hodnota_cesty_val) / float(spolu_hodiny), 2)
+        else:
+            realny_hod_vynos_val = 0.0
 
         st.markdown(
             f"""
             <div class="etien-summary-bar">
-                <div class="etien-summary-grid">
-                    <span><strong>Čas služby:</strong> {sluzba_cas_str} ({spolu_hodiny:g} h)</span>
-                    <span><strong>Čas cesty:</strong> {cesta_cas_str} (okno {okno_cesty_h:g} h = služba {spolu_hodiny:g} h + cesta {form_cesta_pre_vypocet:g} h + rezerva {rezerva_okna_h:g} h)</span>
-                    <span><strong>Služby ({rozpis_sluzieb_txt}):</strong> {peniaze(balík["suma_sluzba"], mena_kod)}</span>
-                    <span><strong>Cesta (čas):</strong> {peniaze(balík["suma_cesta"], mena_kod)}</span>
-                    <span><strong>Cesta (palivo/km, {km_spolu_efektivne:g} km · {form_spotreba:g}l/100km · {form_cena_paliva:g}{sym_kod}/l):</strong> {peniaze(balík["suma_km"], mena_kod)}</span>
-                    <span><strong>Ubytovanie:</strong> {peniaze(balík["suma_ubytovanie"], mena_kod)}</span>
-                    <span><strong>Korekcia:</strong> {peniaze(form_korekcia, mena_kod)}</span>
-                    <span><strong>Súčet položiek:</strong> {peniaze(balík["suma_sluzba"], mena_kod)} + {peniaze(balík["suma_cesta"], mena_kod)} + {peniaze(balík["suma_km"], mena_kod)} + {peniaze(balík["suma_ubytovanie"], mena_kod)} + {peniaze(form_korekcia, mena_kod)} = {peniaze(sucet_poloziek, mena_kod)}</span>
-                    <span class="etien-summary-total">Spolu: {peniaze(celkova_suma_balika, mena_kod)}</span>
+                <div class="etien-summary-detail">
+                    <span>Čas služby: {sluzba_cas_str} ({_sk_cislo(spolu_hodiny, 1)} h)</span>
+                    <span>Čas cesty: {cesta_cas_str} (okno {_sk_cislo(okno_cesty_h, 1)} h = služba {_sk_cislo(spolu_hodiny, 1)} h + cesta {_sk_cislo(form_cesta_pre_vypocet, 1)} h + rezerva {_sk_cislo(rezerva_okna_h, 1)} h)</span>
+                    <span>Trasa: {html.escape(text_km)}</span>
+                    <span>Služby ({html.escape(rozpis_sluzieb_txt)}): {peniaze(balík["suma_sluzba"], mena_kod)}</span>
+                    <span>Cesta (čas): {peniaze(balík["suma_cesta"], mena_kod)}</span>
+                    <span>Cesta (palivo/km, {_sk_cislo(km_spolu_efektivne)} km · {_sk_cislo(form_spotreba)} l/100 km · {peniaze(form_cena_paliva, mena_kod)}/l): {peniaze(balík["suma_km"], mena_kod)}</span>
+                    <span>Ubytovanie: {peniaze(balík["suma_ubytovanie"], mena_kod)}</span>
+                    <span>Korekcia: {peniaze(form_korekcia, mena_kod)}</span>
+                    <span>Súčet položiek: {peniaze(balík["suma_sluzba"], mena_kod)} + {peniaze(balík["suma_cesta"], mena_kod)} + {peniaze(balík["suma_km"], mena_kod)} + {peniaze(balík["suma_ubytovanie"], mena_kod)} + {peniaze(form_korekcia, mena_kod)} = {peniaze(sucet_poloziek, mena_kod)}</span>
+                </div>
+                <div class="etien-summary-result">
+                    <span class="etien-summary-total">Spolu {peniaze(celkova_suma_balika, mena_kod)}</span>
+                    <span class="etien-summary-yield">Reálny výnos / h {peniaze(realny_hod_vynos_val, mena_kod)}</span>
                 </div>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
-        potvrdena_vynimka = bool(st.session_state.get("chk_potvrd_vynimku", False))
         ma_vyplneny_ciel = bool(str(form_miesto or "").strip())
-
-        ekon_raw = _bezpecne_volaj_dirigenta(
+        tvrdy_konflikt = _ma_tvrdy_konflikt_terminu(
+            cmd_datum,
+            form_miesto,
+            kraj_kod,
+            cesta_od_val.strftime("%H:%M"),
+            sluzba_do_val.strftime("%H:%M"),
+        )
+        info_rezimu = _tiche_info_rezimu(cmd_datum, audit_vynimky, tvrdy_konflikt, ma_vyplneny_ciel)
+        rozhodnutie = _rozhodnutie_zapisu(
+            ma_ciel=ma_vyplneny_ciel,
+            piatok_zasah=zasah_ho,
+            dovody_piatok=dovody_ho,
+            potvrdena=bool(st.session_state.get("chk_potvrd_vynimku", False)),
+            info=info_rezimu,
+        )
+        _bezpecne_volaj_dirigenta(
             neuro,
             "evaluate_schedule_and_economics",
             {},
@@ -2470,135 +3482,33 @@ elif "Veliteľský mostík" in menu:
             km=km_spolu_efektivne,
             ubytovanie_eur=form_ubyt,
             krajina=kraj_kod,
-            vynimka_potvrdena=potvrdena_vynimka,
+            vynimka_potvrdena=bool(rozhodnutie["vynimka_potvrdena"]),
             partner_nazov=form_miesto,
             mena_vstupu=mena_kod,
         )
-        ekon = ekon_raw if isinstance(ekon_raw, dict) else {}
-
-        surove_vynimky = [str(v) for v in (ekon.get("vynimky") or []) if str(v).strip()]
-        je_konkretna_supervizia = any(tok in str(sluzba_kombi).lower() for tok in ("(si)", "(ss)", "individuáln", "skupinov"))
-        vynimky_filtrovane: list[str] = []
-        for v_str in surove_vynimky:
-            nizke = v_str.lower()
-            if je_konkretna_supervizia and "upresnite typ supervízie" in nizke:
-                continue
-            if "hodinový výnos" in nizke or "hodinovy vynos" in nizke or "doplatok" in nizke:
-                continue
-            vynimky_filtrovane.append(v_str)
-
-        doplatok_val = _cislo(ekon.get("odporucany_doplatok"), 0.0)
-        doplatok_txt = peniaze(doplatok_val, mena_kod)
-        vynimky_ciste: list[str] = []
-        for v_str in vynimky_filtrovane:
-            if doplatok_val > 0 and ("odporúčaná úprava" in v_str.lower() or "doplatok" in v_str.lower()):
-                v_str = re.sub(
-                    r"(odporúčaná\\s+úprava/doplatok:\\s*)\+?[0-9\\s.,]+\\s*(?:€|EUR|Kč|CZK)",
-                    rf"\1+{doplatok_txt}",
-                    v_str,
-                    flags=re.IGNORECASE,
-                )
-            vynimky_ciste.append(v_str)
-
-        je_kriza_stav = bool(ekon.get("je_kriza"))
-        ma_realnu_vynimku = bool(vynimky_ciste)
-        if not ma_vyplneny_ciel and not je_kriza_stav:
-            zobrazena_zona = ZONA_ORANZOVA
-            zobrazeny_odznak = "🟠"
-        elif je_kriza_stav or (ma_realnu_vynimku and not potvrdena_vynimka):
-            zobrazena_zona = ZONA_CERVENA
-            zobrazeny_odznak = "🔴"
-        else:
-            semafor_dict = ekon.get("semafor") if isinstance(ekon.get("semafor"), dict) else {}
-            zobrazena_zona = str(semafor_dict.get("zona") or ZONA_ZLTA)
-            if zobrazena_zona == ZONA_CERVENA and not ma_realnu_vynimku:
-                zobrazena_zona = ZONA_ZLTA
-            zobrazeny_odznak = "🟢" if zobrazena_zona == "ZELENÁ" else ("🟠" if zobrazena_zona == ZONA_ORANZOVA else "🟡")
-
-        ekon_balik = balík.get("ekonomika") if isinstance(balík.get("ekonomika"), dict) else {}
-        priame_naklady_val = round(float(balík["suma_km"]) + float(balík["suma_ubytovanie"]), 2)
-        cisty_vynos_val = round(float(celkova_suma_balika) - priame_naklady_val, 2)
-        hodnota_cesty_val = float(balík["suma_cesta"])
-        if spolu_hodiny > 0:
-            realny_hod_vynos_val = round((cisty_vynos_val - hodnota_cesty_val) / float(spolu_hodiny), 2)
-        else:
-            realny_hod_vynos_val = 0.0
-        _ = ekon_balik
-
-        zobraz_ekon_hlasenie = bool(
-            ma_vyplneny_ciel and (ma_realnu_vynimku or je_kriza_stav or bool(ekon.get("vyzaduje_schvalenie")))
-        )
-        if zobraz_ekon_hlasenie:
-            st.markdown(
-                f"{zobrazeny_odznak} **Zóna: {zobrazena_zona}** — "
-                f"**Čistý výnos:** {peniaze(cisty_vynos_val, mena_kod)} "
-                f"(Spolu {peniaze(celkova_suma_balika, mena_kod)} − priame náklady {peniaze(priame_naklady_val, mena_kod)}) | "
-                f"**Priame náklady:** {peniaze(priame_naklady_val, mena_kod)} | "
-                f"**Reálny výnos:** {peniaze(realny_hod_vynos_val, mena_kod)}/h "
-                f"((čistý výnos − cesta čas {peniaze(hodnota_cesty_val, mena_kod)}) / {spolu_hodiny:g} h)"
-            )
-
-        tvrdy_konflikt = False
-        if ma_vyplneny_ciel:
-            try:
-                from moduly.gcal_sync_modul import skontroluj_kolizie_v_kalendari
-
-                kol_ui = skontroluj_kolizie_v_kalendari(
-                    datum_str=cmd_datum.strftime("%Y-%m-%d"),
-                    zaciatok_str=cesta_od_val.strftime("%H:%M"),
-                    koniec_str=sluzba_do_val.strftime("%H:%M"),
-                    krajina_kod=kraj_kod,
-                    dry_run=True,
-                )
-                tvrdy_konflikt = bool(isinstance(kol_ui, dict) and kol_ui.get("ma_koliziu_db"))
-            except Exception:
-                tvrdy_konflikt = False
-            if not tvrdy_konflikt:
-                try:
-                    with get_connection() as conn:
-                        existuje = conn.execute(
-                            """
-                            SELECT 1 FROM dopyty
-                            WHERE datum_akcie = ? AND lower(trim(miesto)) = lower(trim(?))
-                            LIMIT 1
-                            """,
-                            (cmd_datum.strftime("%Y-%m-%d"), str(form_miesto).strip()),
-                        ).fetchone()
-                        if not existuje:
-                            existuje = conn.execute(
-                                """
-                                SELECT 1 FROM kniha_jazd
-                                WHERE datum_jazdy = ? AND lower(trim(ciel)) = lower(trim(?))
-                                LIMIT 1
-                                """,
-                                (cmd_datum.strftime("%Y-%m-%d"), str(form_miesto).strip()),
-                            ).fetchone()
-                    tvrdy_konflikt = bool(existuje)
-                except Exception:
-                    tvrdy_konflikt = False
-
-        if tvrdy_konflikt:
-            st.warning("Konflikt termínu.")
-
+        if ma_vyplneny_ciel or rozhodnutie["requires_override"]:
+            st.markdown(f"{rozhodnutie['odznak']} **Zóna: {rozhodnutie['zona']}**")
         if bool(st.session_state.get(MISSING_TARGET_ATTEMPT_KEY, False)) and not ma_vyplneny_ciel:
             st.warning("🟠 Doplňte cieľ, partnera alebo región.")
-
-        if ma_vyplneny_ciel and vynimky_ciste and not tvrdy_konflikt:
-            prehraj_zvuk_vynimky(zvuk_vynimky)
-            for v in vynimky_ciste:
-                st.warning(f"⚠️ **Výnimka:** {v}")
-
-        potvrdena_vynimka_val = False
-        if tvrdy_konflikt:
-            potvrdena_vynimka_val = st.checkbox(
-                "Potvrdzujem výnimku",
-                value=potvrdena_vynimka,
-                key="chk_potvrd_vynimku",
+        if rozhodnutie["requires_override"]:
+            _zobraz_blok_vynimky(list(rozhodnutie["dovody"]), kontext_vynimky, bool(rozhodnutie["vynimka_potvrdena"]))
+            rozhodnutie = _rozhodnutie_zapisu(
+                ma_ciel=ma_vyplneny_ciel,
+                piatok_zasah=True,
+                dovody_piatok=dovody_ho,
+                potvrdena=bool(st.session_state.get("chk_potvrd_vynimku", False)),
+                info=info_rezimu,
             )
+        for poznamka in rozhodnutie["info"]:
+            st.caption(poznamka)
+        if rozhodnutie["blokovat_zapis"]:
+            prehraj_zvuk_vynimky(zvuk_vynimky)
 
-        blokovane_bez_potvrdenia = bool(tvrdy_konflikt and not potvrdena_vynimka_val)
+        blokovane_bez_potvrdenia = bool(rozhodnutie["blokovat_zapis"])
+        vyzaduje_odsuhlasenie = bool(rozhodnutie["requires_override"])
+        potvrdena_vynimka_val = bool(rozhodnutie["vynimka_potvrdena"])
 
-        sync_col, fa_col = st.columns(2)
+        sync_col, fa_col, _sync_rest = st.columns([1.15, 1.4, 2.45])
         with sync_col:
             sync_do_gcal = st.checkbox(
                 "Sync do GCal",
@@ -2630,7 +3540,11 @@ elif "Veliteľský mostík" in menu:
             elif blokovane_bez_potvrdenia:
                 st.warning("Tento záznam vyžaduje potvrdenie výnimky.")
             else:
-                stav_zapisu = "SCHVÁLENÉ (VÝNIMKA)" if potvrdena_vynimka_val else "SCHVÁLENÉ"
+                stav_zapisu = (
+                    "SCHVÁLENÉ (VÝNIMKA)"
+                    if (vyzaduje_odsuhlasenie and potvrdena_vynimka_val)
+                    else "SCHVÁLENÉ"
+                )
                 odmena_v_mene = round(max(0.0, float(celkova_suma_balika)), 2)
                 ubyt_v_mene = round(max(0.0, float(form_ubyt)), 2)
                 sluzba_na_zapis = _rozpoznaj_sluzbu_zo_skratky_alebo_textu(
@@ -2647,8 +3561,10 @@ elif "Veliteľský mostík" in menu:
                 datum_akcie_str = cmd_datum.strftime("%Y-%m-%d")
                 poznamka_zapis = (
                     f"Služba: {sluzba_cas_str} | Cesta: {cesta_cas_str} ({form_cesta:.1f}h) | "
-                    f"Rozpis: {rozpis_sluzieb_txt} | Palivo: {form_spotreba:g}l/100km × {form_cena_paliva:g}{sym_kod}/l "
-                    f"({balík['suma_km']:.2f} {sym_kod}) | Buffer: {buffer_min}min | Ubytovanie: {ubyt_v_mene:.2f} {sym_kod}"
+                    f"Rozpis: {rozpis_sluzieb_txt} | Trasa: {text_km} | "
+                    f"Palivo: {_sk_cislo(form_spotreba)} l/100 km × {peniaze(form_cena_paliva, mena_kod)}/l "
+                    f"({peniaze(balík['suma_km'], mena_kod)}) | Buffer: {buffer_min} min | "
+                    f"Ubytovanie: {peniaze(ubyt_v_mene, mena_kod)}"
                 )
 
                 novy_id = vloz_dopyt(
@@ -2679,7 +3595,15 @@ elif "Veliteľský mostík" in menu:
                         "krajina": kraj_kod,
                         "ucel": sluzba_na_zapis,
                         "km_spolu": km_spolu_efektivne,
-                        "rezim_trasy": "Tam a späť" if km_tam_a_spat else "Zadané km spolu",
+                        "rezim_trasy": (
+                            (
+                                "Cez "
+                                + ", ".join(_medzizastavky_ciste())
+                                + (" · návrat" if bool(st.session_state.get(NAVRAT_KEY, True)) else " · bez návratu")
+                            )
+                            if _medzizastavky_ciste()
+                            else ("Tam a späť" if km_tam_a_spat else "Zadané km spolu")
+                        ),
                         "spotreba_l_100km": form_spotreba,
                         "palivo_typ": palivo_typ_sel,
                         "cena_paliva": form_cena_paliva,
