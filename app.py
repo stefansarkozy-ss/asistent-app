@@ -1069,8 +1069,7 @@ def _tiche_info_rezimu(datum: Any, audit: dict[str, Any], konflikt: bool, ma_cie
             continue
         if text and text not in info and _je_ticha_poznamka(text):
             info.append(text)
-    if konflikt:
-        info.append("Termín sa prekrýva s existujúcim záznamom. Zápis ostáva otvorený.")
+    _ = konflikt
     return info
 
 
@@ -1121,46 +1120,29 @@ def _karta_je_rozpracovana() -> bool:
     return bool(_medzizastavky_ciste())
 
 
-def _ma_tvrdy_konflikt_terminu(datum: Any, miesto: str, krajina: str, zaciatok: str, koniec: str) -> bool:
+def _over_prekrytie_terminu(datum: Any, miesto: str, krajina: str, zaciatok: str, koniec: str) -> dict[str, Any]:
+    prazdne = {
+        "gcal_dostupny": False,
+        "gcal_kolizie": [],
+        "lokalne_diagnostiky": [],
+        "dovod": "",
+    }
     if not str(miesto or "").strip():
-        return False
+        return prazdne
     den = ako_datum(datum) or datetime.now().date()
     try:
-        from moduly.gcal_sync_modul import skontroluj_kolizie_v_kalendari
+        from moduly.gcal_sync_modul import over_prekrytie_gcal_readonly
 
-        kol_ui = skontroluj_kolizie_v_kalendari(
+        vysledok = over_prekrytie_gcal_readonly(
             datum_str=den.strftime("%Y-%m-%d"),
             zaciatok_str=zaciatok,
             koniec_str=koniec,
             krajina_kod=krajina,
-            dry_run=True,
         )
-        if bool(isinstance(kol_ui, dict) and kol_ui.get("ma_koliziu_db")):
-            return True
+        return vysledok if isinstance(vysledok, dict) else prazdne
     except Exception:
-        pass
-    try:
-        with get_connection() as conn:
-            existuje = conn.execute(
-                """
-                SELECT 1 FROM dopyty
-                WHERE datum_akcie = ? AND lower(trim(miesto)) = lower(trim(?))
-                LIMIT 1
-                """,
-                (den.strftime("%Y-%m-%d"), str(miesto).strip()),
-            ).fetchone()
-            if not existuje:
-                existuje = conn.execute(
-                    """
-                    SELECT 1 FROM kniha_jazd
-                    WHERE datum_jazdy = ? AND lower(trim(ciel)) = lower(trim(?))
-                    LIMIT 1
-                    """,
-                    (den.strftime("%Y-%m-%d"), str(miesto).strip()),
-                ).fetchone()
-        return bool(existuje)
-    except Exception:
-        return False
+        prazdne["dovod"] = "Google Kalendár sa nepodarilo overiť."
+        return prazdne
 
 
 def _zobraz_blok_vynimky(dovody: list[str], kontext: str, uz_potvrdene: bool) -> bool:
@@ -3455,14 +3437,14 @@ elif "Veliteľský mostík" in menu:
         )
 
         ma_vyplneny_ciel = bool(str(form_miesto or "").strip())
-        tvrdy_konflikt = _ma_tvrdy_konflikt_terminu(
+        prekrytie = _over_prekrytie_terminu(
             cmd_datum,
             form_miesto,
             kraj_kod,
             cesta_od_val.strftime("%H:%M"),
             sluzba_do_val.strftime("%H:%M"),
         )
-        info_rezimu = _tiche_info_rezimu(cmd_datum, audit_vynimky, tvrdy_konflikt, ma_vyplneny_ciel)
+        info_rezimu = _tiche_info_rezimu(cmd_datum, audit_vynimky, False, ma_vyplneny_ciel)
         rozhodnutie = _rozhodnutie_zapisu(
             ma_ciel=ma_vyplneny_ciel,
             piatok_zasah=zasah_ho,
@@ -3501,6 +3483,24 @@ elif "Veliteľský mostík" in menu:
             )
         for poznamka in rozhodnutie["info"]:
             st.caption(poznamka)
+        if ma_vyplneny_ciel:
+            gcal_kolizie = prekrytie.get("gcal_kolizie") if isinstance(prekrytie.get("gcal_kolizie"), list) else []
+            if gcal_kolizie:
+                for kolizia in gcal_kolizie:
+                    if not isinstance(kolizia, dict):
+                        continue
+                    od_k = str(kolizia.get("od") or "").strip()
+                    do_k = str(kolizia.get("do") or "").strip()
+                    cas_k = f"{od_k}–{do_k}" if do_k else od_k
+                    nazov_k = str(kolizia.get("nazov") or "Udalosť").strip()
+                    st.warning(f"Google Kalendár: {cas_k} · {nazov_k}")
+            elif not bool(prekrytie.get("gcal_dostupny")):
+                st.caption(str(prekrytie.get("dovod") or "Google Kalendár sa nepodarilo overiť."))
+            if not gcal_kolizie:
+                for diagnostika in prekrytie.get("lokalne_diagnostiky") or []:
+                    text_diag = str(diagnostika or "").strip()
+                    if text_diag:
+                        st.caption(text_diag)
         if rozhodnutie["blokovat_zapis"]:
             prehraj_zvuk_vynimky(zvuk_vynimky)
 

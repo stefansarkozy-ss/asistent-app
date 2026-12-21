@@ -587,6 +587,187 @@ def skontroluj_kolizie_v_kalendari(
     }
 
 
+def _hhmm_na_minuty(cas_str: str | None, fallback: int) -> int:
+    hod, minuta = _parse_hhmm(cas_str, default_hod=fallback // 60, default_min=fallback % 60)
+    return hod * 60 + minuta
+
+
+def _okna_sa_prekryvaju(od_a: int, do_a: int, od_b: int, do_b: int) -> bool:
+    if do_a <= od_a:
+        do_a = od_a + 1
+    if do_b <= od_b:
+        do_b = od_b + 1
+    return od_a < do_b and od_b < do_a
+
+
+def _lokalne_diagnostiky_terminu(
+    datum_iso: str,
+    zaciatok_min: int,
+    koniec_min: int,
+) -> list[str]:
+    """Read-only zoznam interných záznamov. Nie je to tvrdé prekrytie termínu."""
+    riadky: list[str] = []
+    try:
+        with get_connection() as conn:
+            cur = conn.cursor()
+            tabulky = {
+                str(r[0])
+                for r in cur.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            }
+            if "dopyty" in tabulky:
+                stlpce = {str(r[1]) for r in cur.execute("PRAGMA table_info(dopyty)").fetchall()}
+                cas_od = "odchod" if "odchod" in stlpce else ("cas" if "cas" in stlpce else None)
+                select_cas = f", {cas_od}" if cas_od else ""
+                for row in cur.execute(
+                    f"SELECT id, miesto, sluzby{select_cas} FROM dopyty WHERE datum_akcie = ? ORDER BY id DESC LIMIT 20",
+                    (datum_iso,),
+                ).fetchall():
+                    cas_txt = str(row[3] or "").strip()[:5] if cas_od else ""
+                    if cas_txt:
+                        od_m = _hhmm_na_minuty(cas_txt, zaciatok_min)
+                        if not _okna_sa_prekryvaju(zaciatok_min, koniec_min, od_m, od_m + 60):
+                            continue
+                    popis_casu = f", {cas_txt}" if cas_txt else ""
+                    riadky.append(
+                        f"Diagnostika dopyt #{row[0]}: {row[2] or 'dopyt'} · {row[1] or '—'}{popis_casu}."
+                    )
+            if "kniha_jazd" in tabulky:
+                stlpce = {str(r[1]) for r in cur.execute("PRAGMA table_info(kniha_jazd)").fetchall()}
+                od_col = "odchod_cas" if "odchod_cas" in stlpce else None
+                do_col = "prichod_cas" if "prichod_cas" in stlpce else None
+                ciel_col = "ciel" if "ciel" in stlpce else None
+                if od_col and do_col and ciel_col:
+                    for row in cur.execute(
+                        f"SELECT id, {ciel_col}, {od_col}, {do_col} FROM kniha_jazd WHERE datum_jazdy = ? ORDER BY id DESC LIMIT 20",
+                        (datum_iso,),
+                    ).fetchall():
+                        od_txt = str(row[2] or "").strip()[:5]
+                        do_txt = str(row[3] or "").strip()[:5]
+                        if od_txt and do_txt:
+                            od_m = _hhmm_na_minuty(od_txt, zaciatok_min)
+                            do_m = _hhmm_na_minuty(do_txt, koniec_min)
+                            if not _okna_sa_prekryvaju(zaciatok_min, koniec_min, od_m, do_m):
+                                continue
+                            riadky.append(
+                                f"Diagnostika kniha jázd #{row[0]}: {row[1] or '—'} · {od_txt}–{do_txt}."
+                            )
+                        else:
+                            riadky.append(f"Diagnostika kniha jázd #{row[0]}: {row[1] or '—'} · rovnaký deň.")
+            if "vnutorne_faktury" in tabulky and "dopyty" in tabulky:
+                for row in cur.execute(
+                    """
+                    SELECT f.id, f.odberatel, f.stav_podkladu
+                    FROM vnutorne_faktury f
+                    JOIN dopyty d ON d.id = f.dopyt_id
+                    WHERE d.datum_akcie = ?
+                      AND upper(COALESCE(f.stav_podkladu, '')) LIKE '%DRAFT%'
+                    ORDER BY f.id DESC
+                    LIMIT 10
+                    """,
+                    (datum_iso,),
+                ).fetchall():
+                    riadky.append(
+                        f"Diagnostika koncept FA #{row[0]}: {row[1] or '—'} · {row[2] or 'DRAFT'}."
+                    )
+    except Exception:
+        return riadky
+    return riadky
+
+
+def over_prekrytie_gcal_readonly(
+    datum_str: str,
+    zaciatok_str: str,
+    koniec_str: str,
+    krajina_kod: str = "SR",
+) -> dict[str, Any]:
+    """Read-only kontrola okna v Google Kalendári. Do kalendára ani do schémy nezapisuje."""
+    vysledok: dict[str, Any] = {
+        "gcal_dostupny": False,
+        "gcal_kolizie": [],
+        "lokalne_diagnostiky": [],
+        "dovod": "",
+    }
+    try:
+        krajina_norm = _normalizuj_krajinu(krajina_kod)
+        tz = _timezone_pre_krajinu(krajina_norm)
+        d_iso = _normalizuj_datum_iso(datum_str)
+        zaciatok_min = _hhmm_na_minuty(zaciatok_str, 9 * 60)
+        koniec_min = _hhmm_na_minuty(koniec_str, 15 * 60)
+        if koniec_min <= zaciatok_min:
+            koniec_min = zaciatok_min + 60
+        vysledok["lokalne_diagnostiky"] = _lokalne_diagnostiky_terminu(d_iso, zaciatok_min, koniec_min)
+
+        service, dovod_sluzby = _ziskaj_gcal_sluzbu(allow_interactive_auth=False)
+        if service is None:
+            vysledok["dovod"] = "Google Kalendár sa nepodarilo overiť. Chýba token alebo kalendár nie je dostupný."
+            _ = dovod_sluzby
+            return vysledok
+
+        calendar_id = str(os.getenv("ETIEN_GCAL_CALENDAR_ID") or "primary").strip() or "primary"
+        den = dt.date.fromisoformat(d_iso)
+        day_start = dt.datetime.combine(den, dt.time(0, 0), tzinfo=tz).isoformat()
+        day_end = dt.datetime.combine(den, dt.time(23, 59, 59), tzinfo=tz).isoformat()
+        items = (
+            service.events()
+            .list(
+                calendarId=calendar_id,
+                timeMin=day_start,
+                timeMax=day_end,
+                singleEvents=True,
+            )
+            .execute()
+            .get("items")
+            or []
+        )
+        kolizie: list[dict[str, str]] = []
+        for ev in items:
+            if not isinstance(ev, dict) or ev.get("status") == "cancelled":
+                continue
+            start = ev.get("start") if isinstance(ev.get("start"), dict) else {}
+            end = ev.get("end") if isinstance(ev.get("end"), dict) else {}
+            nazov = str(ev.get("summary") or "Udalosť").strip() or "Udalosť"
+            s_raw = str(start.get("dateTime") or "")
+            e_raw = str(end.get("dateTime") or "")
+            if s_raw and e_raw:
+                try:
+                    ev_s = dt.datetime.fromisoformat(s_raw.replace("Z", "+00:00")).astimezone(tz)
+                    ev_e = dt.datetime.fromisoformat(e_raw.replace("Z", "+00:00")).astimezone(tz)
+                except Exception:
+                    continue
+                od_m = ev_s.hour * 60 + ev_s.minute
+                do_m = ev_e.hour * 60 + ev_e.minute
+                if ev_e.date() > ev_s.date():
+                    do_m = 24 * 60
+                if not _okna_sa_prekryvaju(zaciatok_min, koniec_min, od_m, do_m):
+                    continue
+                kolizie.append(
+                    {
+                        "zdroj": "Google Kalendár",
+                        "nazov": nazov,
+                        "od": ev_s.strftime("%H:%M"),
+                        "do": ev_e.strftime("%H:%M"),
+                    }
+                )
+                continue
+            den_udalosti = str(start.get("date") or "")
+            if den_udalosti == d_iso:
+                kolizie.append(
+                    {
+                        "zdroj": "Google Kalendár",
+                        "nazov": nazov,
+                        "od": "celý deň",
+                        "do": "",
+                    }
+                )
+        vysledok["gcal_dostupny"] = True
+        vysledok["gcal_kolizie"] = kolizie
+        return vysledok
+    except Exception:
+        vysledok["gcal_dostupny"] = False
+        vysledok["dovod"] = "Google Kalendár sa nepodarilo overiť."
+        return vysledok
+
+
 def _vyhodnot_kalendarove_pravidla(
     datum_str: str,
     zaciatok_str: str,
