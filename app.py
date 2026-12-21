@@ -363,18 +363,33 @@ st.markdown(
         margin: 0.55rem 0 0.7rem 0;
         color: #0f172a;
     }
-    .etien-summary-grid {
+    .etien-summary-detail {
         display: flex;
-        flex-wrap: wrap;
-        gap: 0.65rem 1.2rem;
-        align-items: center;
-        font-size: 0.88rem;
+        flex-direction: column;
+        gap: 0.22rem;
+        font-size: 0.8rem;
+        line-height: 1.35;
+        color: #64748b;
+    }
+    .etien-summary-result {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 1rem;
+        margin-top: 0.6rem;
+        padding-top: 0.55rem;
+        border-top: 1px solid #cbd5e1;
     }
     .etien-summary-total {
-        margin-left: auto;
-        font-size: 1.03rem;
-        font-weight: 700;
+        font-size: 1.16rem;
+        font-weight: 800;
         color: #0f172a;
+    }
+    .etien-summary-yield {
+        font-size: 1.02rem;
+        font-weight: 700;
+        color: #0369a1;
+        text-align: right;
     }
     .neuro-banner {
         background: linear-gradient(135deg, #090d16 0%, #1e1b4b 55%, #0369a1 100%);
@@ -953,6 +968,48 @@ def _synchronizuj_suhlas_vynimky(kontext: str) -> bool:
 def _je_ho_text_vynimky(text: str) -> bool:
     nizke = str(text or "").lower()
     return any(tok in nizke for tok in HO_VAROVANIE_TOKENY)
+
+
+def _je_dovod_interaktivnej_vynimky(text: str) -> bool:
+    nizke = str(text or "").lower()
+    if not nizke:
+        return False
+    if "hodinový výnos" in nizke or "hodinovy vynos" in nizke or "doplatok" in nizke:
+        return False
+    if "upresnite typ superv" in nizke:
+        return False
+    if "obmedzený deň" in nizke or "obmedzeny den" in nizke:
+        return False
+    rozsah = (
+        "ideálneho pásma",
+        "idealneho pasma",
+        "denný rozsah",
+        "denny rozsah",
+        "denným minimom",
+        "dennym minimom",
+        "denný strop",
+        "denny strop",
+    )
+    vikend = ("nesúladná služba", "nesuladna sluzba", "víkend je otvorený", "vikend je otvoreny")
+    ho_zasah = ("zasahuje", "výjazd", "vyjazd", "presun", "ubytovan", "terén", "teren")
+    if any(tok in nizke for tok in rozsah + vikend):
+        return True
+    if _je_ho_text_vynimky(text) and any(tok in nizke for tok in ho_zasah):
+        return True
+    return "konflikt termínu" in nizke or "konflikt terminu" in nizke
+
+
+def _sk_cislo(hodnota: float, desatiny: int = 2) -> str:
+    return f"{float(hodnota):,.{desatiny}f}".replace(",", " ").replace(".", ",")
+
+
+def _text_rezie_km(km_jednosmerne: float, km_spolu: float, tam_a_spat: bool) -> str:
+    if _medzizastavky_ciste():
+        navrat = "návrat do východiska" if bool(st.session_state.get(NAVRAT_KEY, True)) else "bez návratu"
+        return f"súčet úsekov · {navrat} · {_sk_cislo(km_spolu)} km"
+    if tam_a_spat:
+        return f"Tam a späť (×2) · {_sk_cislo(km_jednosmerne)} km × 2 = {_sk_cislo(km_spolu)} km"
+    return f"jednosmerne · {_sk_cislo(km_spolu)} km"
 
 
 def _zasah_do_home_office(
@@ -3175,12 +3232,6 @@ elif "Veliteľský mostík" in menu:
             dovody_bloku.append("Konflikt termínu s existujúcim záznamom.")
         vyzaduje_odsuhlasenie = bool(zasah_ho or iny_override or tvrdy_konflikt_vcas or bool(audit_vynimky.get("requires_override") and zasah_ho))
         blok_vynimky_zobrazeny = False
-        if vyzaduje_odsuhlasenie:
-            potvrdena_vynimka = _zobraz_blok_vynimky(dovody_bloku, kontext_vynimky, potvrdena_vynimka)
-            blok_vynimky_zobrazeny = True
-        else:
-            st.session_state["chk_potvrd_vynimku"] = False
-            potvrdena_vynimka = False
 
         rows_state = st.session_state.get(SERVICE_ROWS_KEY) or []
         polozky_s_hodinami_a_sadzbou: list[tuple[str, float, float]] = []
@@ -3338,8 +3389,9 @@ elif "Veliteľský mostík" in menu:
         spolu_hodiny = round(sum(hd for _, hd, _ in polozky_s_hodinami_a_sadzbou), 1)
         sluzba_kombi = " + ".join(naz for naz, _, _ in polozky_s_hodinami_a_sadzbou if naz) or sluzby_moznosti[0]
         rozpis_sluzieb_txt = " + ".join(
-            f"{naz} ({hd:g}h × {sz:g}{sym_kod}/1h)" for naz, hd, sz in polozky_s_hodinami_a_sadzbou
+            f"{naz} ({_sk_cislo(hd, 1)} h × {peniaze(sz, mena_kod)}/h)" for naz, hd, sz in polozky_s_hodinami_a_sadzbou
         )
+        text_km = _text_rezie_km(float(form_km), km_spolu_efektivne, bool(km_tam_a_spat))
 
         balík = _vypocitaj_kompletny_balík_sum(
             polozky_s_hodinami_a_sadzbou=polozky_s_hodinami_a_sadzbou,
@@ -3364,20 +3416,31 @@ elif "Veliteľský mostík" in menu:
         cesta_cas_str = f"{cesta_od_val.strftime('%H:%M')}–{cesta_do_val.strftime('%H:%M')}"
         okno_cesty_h = _rozdiel_casov_v_hodinach(cesta_od_val, cesta_do_val)
         rezerva_okna_h = round(max(0.0, okno_cesty_h - float(spolu_hodiny) - float(form_cesta_pre_vypocet)), 2)
+        priame_naklady_val = round(float(balík["suma_km"]) + float(balík["suma_ubytovanie"]), 2)
+        cisty_vynos_val = round(float(celkova_suma_balika) - priame_naklady_val, 2)
+        hodnota_cesty_val = float(balík["suma_cesta"])
+        if spolu_hodiny > 0:
+            realny_hod_vynos_val = round((cisty_vynos_val - hodnota_cesty_val) / float(spolu_hodiny), 2)
+        else:
+            realny_hod_vynos_val = 0.0
 
         st.markdown(
             f"""
             <div class="etien-summary-bar">
-                <div class="etien-summary-grid">
-                    <span><strong>Čas služby:</strong> {sluzba_cas_str} ({spolu_hodiny:g} h)</span>
-                    <span><strong>Čas cesty:</strong> {cesta_cas_str} (okno {okno_cesty_h:g} h = služba {spolu_hodiny:g} h + cesta {form_cesta_pre_vypocet:g} h + rezerva {rezerva_okna_h:g} h)</span>
-                    <span><strong>Služby ({rozpis_sluzieb_txt}):</strong> {peniaze(balík["suma_sluzba"], mena_kod)}</span>
-                    <span><strong>Cesta (čas):</strong> {peniaze(balík["suma_cesta"], mena_kod)}</span>
-                    <span><strong>Cesta (palivo/km, {km_spolu_efektivne:g} km · {form_spotreba:g}l/100km · {form_cena_paliva:g}{sym_kod}/l):</strong> {peniaze(balík["suma_km"], mena_kod)}</span>
-                    <span><strong>Ubytovanie:</strong> {peniaze(balík["suma_ubytovanie"], mena_kod)}</span>
-                    <span><strong>Korekcia:</strong> {peniaze(form_korekcia, mena_kod)}</span>
-                    <span><strong>Súčet položiek:</strong> {peniaze(balík["suma_sluzba"], mena_kod)} + {peniaze(balík["suma_cesta"], mena_kod)} + {peniaze(balík["suma_km"], mena_kod)} + {peniaze(balík["suma_ubytovanie"], mena_kod)} + {peniaze(form_korekcia, mena_kod)} = {peniaze(sucet_poloziek, mena_kod)}</span>
-                    <span class="etien-summary-total">Spolu: {peniaze(celkova_suma_balika, mena_kod)}</span>
+                <div class="etien-summary-detail">
+                    <span>Čas služby: {sluzba_cas_str} ({_sk_cislo(spolu_hodiny, 1)} h)</span>
+                    <span>Čas cesty: {cesta_cas_str} (okno {_sk_cislo(okno_cesty_h, 1)} h = služba {_sk_cislo(spolu_hodiny, 1)} h + cesta {_sk_cislo(form_cesta_pre_vypocet, 1)} h + rezerva {_sk_cislo(rezerva_okna_h, 1)} h)</span>
+                    <span>Trasa: {html.escape(text_km)}</span>
+                    <span>Služby ({html.escape(rozpis_sluzieb_txt)}): {peniaze(balík["suma_sluzba"], mena_kod)}</span>
+                    <span>Cesta (čas): {peniaze(balík["suma_cesta"], mena_kod)}</span>
+                    <span>Cesta (palivo/km, {_sk_cislo(km_spolu_efektivne)} km · {_sk_cislo(form_spotreba)} l/100 km · {peniaze(form_cena_paliva, mena_kod)}/l): {peniaze(balík["suma_km"], mena_kod)}</span>
+                    <span>Ubytovanie: {peniaze(balík["suma_ubytovanie"], mena_kod)}</span>
+                    <span>Korekcia: {peniaze(form_korekcia, mena_kod)}</span>
+                    <span>Súčet položiek: {peniaze(balík["suma_sluzba"], mena_kod)} + {peniaze(balík["suma_cesta"], mena_kod)} + {peniaze(balík["suma_km"], mena_kod)} + {peniaze(balík["suma_ubytovanie"], mena_kod)} + {peniaze(form_korekcia, mena_kod)} = {peniaze(sucet_poloziek, mena_kod)}</span>
+                </div>
+                <div class="etien-summary-result">
+                    <span class="etien-summary-total">Spolu {peniaze(celkova_suma_balika, mena_kod)}</span>
+                    <span class="etien-summary-yield">Reálny výnos / h {peniaze(realny_hod_vynos_val, mena_kod)}</span>
                 </div>
             </div>
             """,
@@ -3445,28 +3508,11 @@ elif "Veliteľský mostík" in menu:
                 zobrazena_zona = ZONA_ZLTA
             zobrazeny_odznak = "🟢" if zobrazena_zona == "ZELENÁ" else ("🟠" if zobrazena_zona == ZONA_ORANZOVA else "🟡")
 
-        ekon_balik = balík.get("ekonomika") if isinstance(balík.get("ekonomika"), dict) else {}
-        priame_naklady_val = round(float(balík["suma_km"]) + float(balík["suma_ubytovanie"]), 2)
-        cisty_vynos_val = round(float(celkova_suma_balika) - priame_naklady_val, 2)
-        hodnota_cesty_val = float(balík["suma_cesta"])
-        if spolu_hodiny > 0:
-            realny_hod_vynos_val = round((cisty_vynos_val - hodnota_cesty_val) / float(spolu_hodiny), 2)
-        else:
-            realny_hod_vynos_val = 0.0
-        _ = ekon_balik
-
         zobraz_ekon_hlasenie = bool(
             ma_vyplneny_ciel and (ma_realnu_vynimku or je_kriza_stav or bool(ekon.get("vyzaduje_schvalenie")))
         )
         if zobraz_ekon_hlasenie:
-            st.markdown(
-                f"{zobrazeny_odznak} **Zóna: {zobrazena_zona}** — "
-                f"**Čistý výnos:** {peniaze(cisty_vynos_val, mena_kod)} "
-                f"(Spolu {peniaze(celkova_suma_balika, mena_kod)} − priame náklady {peniaze(priame_naklady_val, mena_kod)}) | "
-                f"**Priame náklady:** {peniaze(priame_naklady_val, mena_kod)} | "
-                f"**Reálny výnos:** {peniaze(realny_hod_vynos_val, mena_kod)}/h "
-                f"((čistý výnos − cesta čas {peniaze(hodnota_cesty_val, mena_kod)}) / {spolu_hodiny:g} h)"
-            )
+            st.markdown(f"{zobrazeny_odznak} **Zóna: {zobrazena_zona}**")
 
         tvrdy_konflikt = _ma_tvrdy_konflikt_terminu(
             cmd_datum,
@@ -3476,34 +3522,32 @@ elif "Veliteľský mostík" in menu:
             sluzba_do_val.strftime("%H:%M"),
         )
 
-        if tvrdy_konflikt:
-            st.warning("Konflikt termínu.")
-
         if bool(st.session_state.get(MISSING_TARGET_ATTEMPT_KEY, False)) and not ma_vyplneny_ciel:
             st.warning("🟠 Doplňte cieľ, partnera alebo región.")
 
-        vyzaduje_odsuhlasenie = bool(
-            vyzaduje_odsuhlasenie or tvrdy_konflikt or zasah_ho or iny_override
-        )
-        if vyzaduje_odsuhlasenie and not blok_vynimky_zobrazeny:
-            dovody_neskoro = list(dovody_bloku)
-            if tvrdy_konflikt and "Konflikt termínu s existujúcim záznamom." not in dovody_neskoro:
-                dovody_neskoro.append("Konflikt termínu s existujúcim záznamom.")
-            potvrdena_vynimka = _zobraz_blok_vynimky(dovody_neskoro, kontext_vynimky, potvrdena_vynimka)
+        dovody_interaktivne: list[str] = []
+        for zdroj in (dovody_bloku, (audit_vynimky.get("warnings") or []), vynimky_ciste):
+            for dovod in zdroj:
+                text_dovodu = str(dovod or "").strip()
+                if not text_dovodu or text_dovodu in dovody_interaktivne:
+                    continue
+                if text_dovodu in dovody_bloku or _je_dovod_interaktivnej_vynimky(text_dovodu):
+                    dovody_interaktivne.append(text_dovodu)
+        if tvrdy_konflikt and "Konflikt termínu s existujúcim záznamom." not in dovody_interaktivne:
+            dovody_interaktivne.append("Konflikt termínu s existujúcim záznamom.")
+        if (zasah_ho or iny_override or tvrdy_konflikt or requires_override) and not dovody_interaktivne:
+            dovody_interaktivne.append("Dopyt vyžaduje ručné odsúhlasenie výnimky.")
+        vyzaduje_odsuhlasenie = bool(dovody_interaktivne)
+        if dovody_interaktivne:
+            potvrdena_vynimka = _zobraz_blok_vynimky(dovody_interaktivne, kontext_vynimky, potvrdena_vynimka)
             blok_vynimky_zobrazeny = True
-
-        if ma_vyplneny_ciel and vynimky_ciste and not tvrdy_konflikt and not blok_vynimky_zobrazeny:
-            prehraj_zvuk_vynimky(zvuk_vynimky)
-            for v in vynimky_ciste:
-                if zasah_ho or not _je_ho_text_vynimky(v):
-                    st.warning(f"⚠️ **Výnimka:** {v}")
-        elif vyzaduje_odsuhlasenie and not potvrdena_vynimka:
+        if vyzaduje_odsuhlasenie and not potvrdena_vynimka:
             prehraj_zvuk_vynimky(zvuk_vynimky)
 
         potvrdena_vynimka_val = bool(st.session_state.get("chk_potvrd_vynimku", False))
         blokovane_bez_potvrdenia = bool(vyzaduje_odsuhlasenie and not potvrdena_vynimka_val)
 
-        sync_col, fa_col = st.columns(2)
+        sync_col, fa_col, _sync_rest = st.columns([1.15, 1.4, 2.45])
         with sync_col:
             sync_do_gcal = st.checkbox(
                 "Sync do GCal",
@@ -3556,8 +3600,10 @@ elif "Veliteľský mostík" in menu:
                 datum_akcie_str = cmd_datum.strftime("%Y-%m-%d")
                 poznamka_zapis = (
                     f"Služba: {sluzba_cas_str} | Cesta: {cesta_cas_str} ({form_cesta:.1f}h) | "
-                    f"Rozpis: {rozpis_sluzieb_txt} | Palivo: {form_spotreba:g}l/100km × {form_cena_paliva:g}{sym_kod}/l "
-                    f"({balík['suma_km']:.2f} {sym_kod}) | Buffer: {buffer_min}min | Ubytovanie: {ubyt_v_mene:.2f} {sym_kod}"
+                    f"Rozpis: {rozpis_sluzieb_txt} | Trasa: {text_km} | "
+                    f"Palivo: {_sk_cislo(form_spotreba)} l/100 km × {peniaze(form_cena_paliva, mena_kod)}/l "
+                    f"({peniaze(balík['suma_km'], mena_kod)}) | Buffer: {buffer_min} min | "
+                    f"Ubytovanie: {peniaze(ubyt_v_mene, mena_kod)}"
                 )
 
                 novy_id = vloz_dopyt(
