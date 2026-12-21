@@ -15,7 +15,7 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from databaze import get_connection, vloz_dopyt
+from databaze import get_connection, pocet_novych_dopytov, vloz_dopyt
 from dirigent import (
     STAVY_DOPYTU,
     EtienNeurosytemConductor,
@@ -287,6 +287,38 @@ st.markdown(
         margin-bottom: 1.0rem;
         border: 1px solid rgba(56, 189, 248, 0.35);
         box-shadow: 0 12px 26px -10px rgba(15, 23, 42, 0.32);
+    }
+    .db-query-title {
+        min-height: 2.4rem;
+        display: flex;
+        align-items: center;
+        font-size: 1.02rem;
+        font-weight: 650;
+        color: #334155;
+        line-height: 1.3;
+        overflow-wrap: anywhere;
+    }
+    .db-query-title-alert {
+        display: inline-flex;
+        align-items: center;
+        max-width: 100%;
+        padding: 0.28rem 0.62rem;
+        border-radius: 999px;
+        background: #fef3c7;
+        border: 1px solid #f59e0b;
+        color: #92400e;
+        font-weight: 700;
+        overflow-wrap: anywhere;
+    }
+    @media (max-width: 768px) {
+        .st-key-db_query_toolbar [data-testid="stHorizontalBlock"] {
+            flex-wrap: wrap !important;
+        }
+        .st-key-db_query_toolbar [data-testid="stColumn"],
+        .st-key-db_query_toolbar [data-testid="column"] {
+            min-width: min(100%, 10.5rem) !important;
+            flex: 1 1 10.5rem !important;
+        }
     }
     </style>
     """,
@@ -2098,15 +2130,47 @@ elif "Veliteľský mostík" in menu:
 
     _vykresli_stavovy_pas()
 
-    with st.expander("Databázový dopyt", expanded=False):
-        q1, q2 = st.columns([2, 1])
-        stav_filter = q1.selectbox(
-            "Filter stavu",
-            ["VŠETKY"] + STAVY_DOPYTU,
-            key="q_stav_select",
-        )
-        limit_rows = q2.number_input("Počet riadkov", min_value=5, max_value=200, value=20, step=5, key="q_limit_num")
-        if st.button("🔍 Načítať záznamy z DB", key="btn_query_db"):
+    @st.fragment(run_every="30s")
+    def _sekcia_databazovy_dopyt() -> None:
+        try:
+            pocet_novych = int(pocet_novych_dopytov())
+        except Exception:
+            pocet_novych = 0
+        if pocet_novych < 0:
+            pocet_novych = 0
+
+        with st.container(key="db_query_toolbar"):
+            q_title, q_filter, q_limit, q_btn = st.columns(
+                [2.3, 1.5, 1.1, 1.7],
+                vertical_alignment="bottom",
+                wrap=True,
+            )
+            if pocet_novych > 0:
+                q_title.markdown(
+                    f'<div class="db-query-title"><span class="db-query-title-alert">Databázový dopyt — {pocet_novych}</span></div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                q_title.markdown(
+                    f'<div class="db-query-title">Databázový dopyt — {pocet_novych}</div>',
+                    unsafe_allow_html=True,
+                )
+            stav_filter = q_filter.selectbox(
+                "Filter stavu",
+                ["VŠETKY"] + STAVY_DOPYTU,
+                key="q_stav_select",
+            )
+            limit_rows = q_limit.number_input(
+                "Počet riadkov",
+                min_value=5,
+                max_value=200,
+                value=20,
+                step=5,
+                key="q_limit_num",
+            )
+            nacitat = q_btn.button("Načítať záznamy z DB", key="btn_query_db", use_container_width=True)
+
+        if nacitat:
             st.session_state["db_query_df"] = _bezpecne_volaj_dirigenta(
                 neuro,
                 "query_dopyty_db",
@@ -2129,7 +2193,7 @@ elif "Veliteľský mostík" in menu:
                         pass
             if valid_ids:
                 st.markdown("**Spracovanie / prenos / vymazanie vybraného dopytu (podľa ID):**")
-                ac1, ac2, ac3, ac4, ac5 = st.columns([1.1, 1.8, 1.1, 1.1, 1.0])
+                ac1, ac2, ac3, ac4, ac5 = st.columns([1.1, 1.8, 1.1, 1.1, 1.0], wrap=True)
                 vybrane_id = ac1.selectbox("ID dopytu", valid_ids, key="act_dopyt_id")
                 novy_stav = ac2.selectbox(
                     "Nový stav",
@@ -2174,6 +2238,8 @@ elif "Veliteľský mostík" in menu:
                         st.rerun()
                     else:
                         st.warning(f"Dopyt #{vybrane_id} sa nepodarilo vymazať.")
+
+    _sekcia_databazovy_dopyt()
 
     # ==========================================
     # ETIEN-COMMAND & KARTA DOPYTU
