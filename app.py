@@ -23,12 +23,15 @@ from dirigent import (
     na_eur,
 )
 from pravidla import (
+    KM_TAM,
     LEGISLATIVA,
+    MEDZI_UZLY_KM,
     ZONA_CERVENA,
     ZONA_ORANZOVA,
     ZONA_ZLTA,
     _cislo,
     ako_datum,
+    bez_diakritiky,
     najdi_datum_v_texte,
     najdi_trasu,
     kod_krajiny,
@@ -77,6 +80,8 @@ VYNIMKA_KEEP_PREFILL_KEY = "etien_vynimka_keep_prefill"
 AKTIVNY_DOPYT_ID_KEY = "etien_aktivny_dopyt_id"
 PREDVOLBA_MANUAL_KEY = "etien_manualne_polia"
 PREDVOLBA_STAV_KEY = "etien_predvolba_stav"
+CEZ_KEY = "etien_medzizastavky"
+NAVRAT_KEY = "form_navrat_do_vychodiska"
 HO_VAROVANIE_TOKENY = (
     "home office",
     "prácu z domu",
@@ -286,11 +291,29 @@ st.markdown(
         width: 100%;
         max-width: 100%;
     }
-    .etien-predvolba-stav {
+    .etien-predvolba-stav,
+    .etien-trasa-stav {
         color: #64748b;
         font-size: 0.78rem;
         line-height: 1.3;
         margin: 0.05rem 0 0.35rem 0;
+    }
+    [data-testid="stAppViewContainer"] .st-key-cez_panel .stButton > button,
+    [data-testid="stAppViewContainer"] .st-key-cez_panel .stButton > button * {
+        background: #f8fafc !important;
+        color: #475569 !important;
+        border-color: #e2e8f0 !important;
+        box-shadow: none !important;
+        font-weight: 500 !important;
+    }
+    [data-testid="stAppViewContainer"] .st-key-cez_panel .stButton > button {
+        border: 1px solid #e2e8f0 !important;
+        min-height: 1.7rem !important;
+        padding: 0.12rem 0.65rem !important;
+    }
+    [data-testid="stAppViewContainer"] .st-key-cez_panel .stButton > button * {
+        background: transparent !important;
+        border: none !important;
     }
     .st-key-btn_pridaj_sluzbu_riadok {
         margin: 0.05rem 0 0.2rem 0;
@@ -838,8 +861,30 @@ def _aktualna_krajina_kod() -> str:
     return kod_krajiny(miesto) if miesto else "SR"
 
 
+def _medzizastavky_zaznamy() -> list[dict[str, str]]:
+    raw = st.session_state.get(CEZ_KEY) or []
+    if not isinstance(raw, list):
+        return []
+    zoznam: list[dict[str, str]] = []
+    for idx, polozka in enumerate(raw):
+        if isinstance(polozka, dict):
+            zid = str(polozka.get("id") or f"cez_{idx}")
+            nazov = str(polozka.get("nazov") or "")
+        else:
+            zid = f"cez_{idx}"
+            nazov = str(polozka or "")
+        zoznam.append({"id": zid, "nazov": nazov})
+    return zoznam
+
+
+def _medzizastavky_ciste() -> list[str]:
+    return [z["nazov"].strip() for z in _medzizastavky_zaznamy() if z["nazov"].strip()]
+
+
 def _aktualne_km_spolu() -> float:
     km_zadane = max(0.0, _cislo(st.session_state.get("form_km"), 0.0))
+    if _medzizastavky_ciste():
+        return round(km_zadane, 2)
     tam_a_spat = bool(st.session_state.get("form_km_tam_a_spat", False))
     return round(km_zadane * 2.0 if tam_a_spat else km_zadane, 2)
 
@@ -926,7 +971,7 @@ def _zasah_do_home_office(
     harm = vyhodnot_harmonogram(den, hodiny, sluzba, km_tam=km)
     dovody: list[str] = []
     ma_ciel = bool(str(miesto or "").strip())
-    ma_presun = km > 0.0 or cesta_h > 0.0
+    ma_presun = km > 0.0 or cesta_h > 0.0 or bool(_medzizastavky_ciste())
     ma_ubyt = ubytovanie > 0.0
     teren = ma_ciel or ma_presun or ma_ubyt
 
@@ -1149,6 +1194,11 @@ def _spusti_tichy_predstartovy_audit(
         zavazne.append("Zadané sú kilometre bez času na ceste – skontrolujte údaje pre výjazdy a kalendár.")
     if _cislo(hodiny, 0.0) == 0 and _cislo(cas_cesta_h, 0.0) == 0 and _cislo(celkova_suma, 0.0) == 0:
         zavazne.append("Chýba výkon aj výsledná suma – zadajte odpracované hodiny alebo parametre výjazdu.")
+    if _chyba_trasy_bez_km():
+        zavazne.append(
+            "CHYBA_TRASY: cieľ je mimo východiska a chýbajú kilometre alebo trasa. "
+            "Doplňte km ručne. Zhodné časy služby a cesty nie sú kompletný výjazd."
+        )
     return zavazne
 
 
@@ -1442,6 +1492,82 @@ def _km_tam_pre_miesto(miesto: str) -> float | None:
     return km if km > 0.0 else None
 
 
+def _uzol_trasy(text: str) -> str:
+    najdene = najdi_trasu(text)
+    if najdene:
+        return str(najdene[0]).strip().casefold()
+    return str(text or "").strip().casefold()
+
+
+def _km_useku(odkial: str, kam: str) -> float | None:
+    u1 = _uzol_trasy(odkial)
+    u2 = _uzol_trasy(kam)
+    if not u1 or not u2:
+        return None
+    if u1 == u2:
+        return 0.0
+    if (u1, u2) in MEDZI_UZLY_KM:
+        return float(MEDZI_UZLY_KM[(u1, u2)])
+    if (u2, u1) in MEDZI_UZLY_KM:
+        return float(MEDZI_UZLY_KM[(u2, u1)])
+    km1 = float(KM_TAM.get(u1, 0))
+    km2 = float(KM_TAM.get(u2, 0))
+    if "bratislav" in u1 and km2 > 0:
+        return km2
+    if "bratislav" in u2 and km1 > 0:
+        return km1
+    if km1 > 0 and km2 > 0:
+        return max(15.0, abs(km2 - km1))
+    return None
+
+
+def _body_retaze() -> list[str]:
+    start = str(st.session_state.get("form_vychodisko") or "Bratislava").strip() or "Bratislava"
+    ciel = str(st.session_state.get("form_miesto") or "").strip()
+    body = [start]
+    for bod in _medzizastavky_ciste() + ([ciel] if ciel else []):
+        if bez_diakritiky(bod) != bez_diakritiky(body[-1]):
+            body.append(bod)
+    if len(body) < 2:
+        return body
+    if bool(st.session_state.get(NAVRAT_KEY, True)) and bez_diakritiky(body[-1]) != bez_diakritiky(body[0]):
+        body.append(body[0])
+    return body
+
+
+def _odhad_km_retaze() -> float | None:
+    """Súčet úsekov z tabuľky. None = jeden cieľ, nech platí Tam a späť."""
+    if not _medzizastavky_ciste():
+        return None
+    body = _body_retaze()
+    if len(body) < 2:
+        return 0.0
+    spolu = 0.0
+    for idx in range(len(body) - 1):
+        usek = _km_useku(body[idx], body[idx + 1])
+        if usek is None:
+            return 0.0
+        spolu += usek
+    return round(spolu, 1)
+
+
+def _chyba_trasy_bez_km() -> bool:
+    if _aktualne_km_spolu() > 0.0:
+        return False
+    start = str(st.session_state.get("form_vychodisko") or "Bratislava").strip().casefold()
+    ciel = str(st.session_state.get("form_miesto") or "").strip()
+    if ciel and ciel.casefold() != start:
+        return True
+    return any(bod.casefold() != start for bod in _medzizastavky_ciste())
+
+
+def _uvolni_km_pre_trasu() -> None:
+    pola = _manualne_polia()
+    if "km" in pola:
+        pola.discard("km")
+        st.session_state[PREDVOLBA_MANUAL_KEY] = sorted(pola)
+
+
 def _aktualizuj_menu_a_legislativu(*, prepis_palivo: bool = True) -> None:
     kraj_kod = _aktualna_krajina_kod()
     info = LEGISLATIVA.get(kraj_kod, LEGISLATIVA["SR"])
@@ -1462,12 +1588,18 @@ def _aktualizuj_menu_a_legislativu(*, prepis_palivo: bool = True) -> None:
 
 
 def _spusti_trasovanie_z_formulara(*, prepis_km: bool = True, prepis_cestu: bool = True, prepis_casy: bool = True) -> None:
-    """Doplní km z cieľa. Pri 0 km alebo neznámej trase nenechá tichý prepočet z časového okna."""
-    miesto = str(st.session_state.get("form_miesto") or "").strip()
-    km_najdene = _km_tam_pre_miesto(miesto) if miesto else None
-    if prepis_km and km_najdene is not None:
-        st.session_state["form_km"] = float(km_najdene)
-        st.session_state["form_km_tam_a_spat"] = True
+    """Doplní km z tabuľky trás. Pri reťazi bodov nenasobí ×2; pri 0 km nechá ručný vstup."""
+    km_retaze = _odhad_km_retaze()
+    if km_retaze is not None:
+        if prepis_km:
+            st.session_state["form_km"] = float(km_retaze)
+            st.session_state["form_km_tam_a_spat"] = False
+    else:
+        miesto = str(st.session_state.get("form_miesto") or "").strip()
+        km_najdene = _km_tam_pre_miesto(miesto) if miesto else None
+        if prepis_km and km_najdene is not None:
+            st.session_state["form_km"] = float(km_najdene)
+            st.session_state["form_km_tam_a_spat"] = True
     km_spolu = _aktualne_km_spolu()
     if prepis_cestu:
         if km_spolu <= 0.0:
@@ -1481,6 +1613,47 @@ def _spusti_trasovanie_z_formulara(*, prepis_km: bool = True, prepis_cestu: bool
 def _on_krajina_alebo_palivo_change() -> None:
     _aktualizuj_menu_a_legislativu()
     _spusti_trasovanie_z_formulara(prepis_km=True)
+
+
+def _pridaj_medzizastavku() -> None:
+    zoznam = _medzizastavky_zaznamy()
+    if len(zoznam) >= 4:
+        return
+    zid = f"cez_{datetime.now().strftime('%H%M%S%f')}"
+    zoznam.append({"id": zid, "nazov": ""})
+    st.session_state[CEZ_KEY] = zoznam
+    st.session_state.setdefault(NAVRAT_KEY, True)
+
+
+def _zmaz_medzizastavku(zid: str) -> None:
+    zoznam = [z for z in _medzizastavky_zaznamy() if z["id"] != zid]
+    st.session_state[CEZ_KEY] = zoznam
+    st.session_state.pop(f"form_cez_{zid}", None)
+    _uvolni_km_pre_trasu()
+    _spusti_trasovanie_z_formulara(prepis_km=True)
+
+
+def _on_cez_change(zid: str) -> None:
+    zoznam = _medzizastavky_zaznamy()
+    nazov = str(st.session_state.get(f"form_cez_{zid}") or "").strip()
+    for z in zoznam:
+        if z["id"] == zid:
+            z["nazov"] = nazov
+    st.session_state[CEZ_KEY] = zoznam
+    _uvolni_km_pre_trasu()
+    _spusti_trasovanie_z_formulara(prepis_km=True)
+
+
+def _on_navrat_change() -> None:
+    _uvolni_km_pre_trasu()
+    _spusti_trasovanie_z_formulara(prepis_km=True)
+
+
+def _vycisti_medzizastavky() -> None:
+    for z in _medzizastavky_zaznamy():
+        st.session_state.pop(f"form_cez_{z['id']}", None)
+    st.session_state[CEZ_KEY] = []
+    st.session_state[NAVRAT_KEY] = True
 
 
 def _sluzba_z_textu_zaznamu(text: str, fallback: str, moznosti: list[str]) -> str:
@@ -1594,6 +1767,7 @@ def _aplikuj_rychlu_predvolbu_formulara(nazov: str) -> None:
     if zaznam and "ubyt" not in manual:
         st.session_state["form_ubyt"] = max(0.0, _cislo(zaznam.get("ubytovanie"), 0.0))
     st.session_state[MISSING_TARGET_ATTEMPT_KEY] = False
+    _vycisti_medzizastavky()
     _aktualizuj_menu_a_legislativu(prepis_palivo="palivo" not in manual)
     pouzi_cestu_db = cesta_db is not None and "cesta" not in manual and _aktualne_km_spolu() > 0.0
     _spusti_trasovanie_z_formulara(
@@ -1650,6 +1824,7 @@ def _vycisti_kartu_dopytu() -> None:
     st.session_state["form_km"] = 0.0
     st.session_state["form_km_tam_a_spat"] = False
     st.session_state["form_cesta"] = 0.0
+    _vycisti_medzizastavky()
     st.session_state["form_spotreba_100km"] = DEFAULT_SPOTREBA_L_100KM
     st.session_state["form_palivo_typ"] = prvy_p
     st.session_state["form_cena_paliva"] = predvolena_cena
@@ -2362,6 +2537,8 @@ st.session_state.setdefault("form_cesta_do", time(16, 0))
 st.session_state.setdefault("form_cesta", 0.0)
 st.session_state.setdefault("form_km", 0.0)
 st.session_state.setdefault("form_km_tam_a_spat", False)
+st.session_state.setdefault(CEZ_KEY, [])
+st.session_state.setdefault(NAVRAT_KEY, True)
 st.session_state.setdefault("form_spotreba_100km", DEFAULT_SPOTREBA_L_100KM)
 st.session_state.setdefault("form_palivo_typ", DEFAULT_PALIVO_TYP["SR"])
 st.session_state.setdefault("form_cena_paliva", 1.80)
@@ -2880,6 +3057,50 @@ elif "Veliteľský mostík" in menu:
             mena_kod = LEGISLATIVA[kraj_kod]["mena"]
             sym_kod = LEGISLATIVA[kraj_kod]["symbol"]
 
+        with st.container(key="cez_panel"):
+            cez_zaznamy = _medzizastavky_zaznamy()
+            ma_cez = bool(_medzizastavky_ciste())
+            c_cez, c_nav, c_info = st.columns([0.62, 1.45, 2.9], vertical_alignment="center")
+            c_cez.button(
+                "+ Cez",
+                key="btn_pridaj_cez",
+                type="tertiary",
+                on_click=_pridaj_medzizastavku,
+                disabled=len(cez_zaznamy) >= 4,
+            )
+            if ma_cez:
+                c_nav.checkbox(
+                    "Návrat do východiska",
+                    key=NAVRAT_KEY,
+                    on_change=_on_navrat_change,
+                )
+                body = _body_retaze()
+                odhad = _odhad_km_retaze()
+                trasa_txt = " → ".join(body)
+                if odhad and odhad > 0:
+                    c_info.markdown(
+                        f'<p class="etien-trasa-stav">{html.escape(trasa_txt)} · {odhad:g} km z tabuľky</p>',
+                        unsafe_allow_html=True,
+                    )
+                else:
+                    c_info.markdown(
+                        '<p class="etien-trasa-stav">Úsek nie je v tabuľke. Kilometre doplňte ručne, bez násobenia ×2.</p>',
+                        unsafe_allow_html=True,
+                    )
+            for z in cez_zaznamy:
+                zid = z["id"]
+                st.session_state.setdefault(f"form_cez_{zid}", z["nazov"])
+                c_in, c_del = st.columns([5.2, 0.45], vertical_alignment="bottom")
+                c_in.text_input(
+                    "Cez",
+                    key=f"form_cez_{zid}",
+                    label_visibility="collapsed",
+                    placeholder="Cez (medzizastávka)",
+                    on_change=_on_cez_change,
+                    args=(zid,),
+                )
+                c_del.button("✕", key=f"btn_zmaz_cez_{zid}", on_click=_zmaz_medzizastavku, args=(zid,))
+
         with st.container(key="time_row_box"):
             t1, t2, t3, t4, t5 = st.columns([0.96, 0.96, 1.02, 1.02, 1.28], gap="small")
             sluzba_od_val = t1.time_input(
@@ -3049,11 +3270,15 @@ elif "Veliteľský mostík" in menu:
             on_change=_on_km_alebo_rezim_change,
         )
         k2.markdown('<div style="padding-top:1.85rem;"></div>', unsafe_allow_html=True)
-        km_tam_a_spat = k2.checkbox(
-            "Tam a späť (×2)",
-            key="form_km_tam_a_spat",
-            on_change=_on_km_alebo_rezim_change,
-        )
+        if _medzizastavky_ciste():
+            km_tam_a_spat = False
+            k2.caption("Súčet úsekov, bez ×2.")
+        else:
+            km_tam_a_spat = k2.checkbox(
+                "Tam a späť (×2)",
+                key="form_km_tam_a_spat",
+                on_change=_on_km_alebo_rezim_change,
+            )
         form_ubyt = k6.number_input(
             f"Ubytovanie ({sym_kod})",
             min_value=0.0,
@@ -3061,9 +3286,7 @@ elif "Veliteľský mostík" in menu:
             key="form_ubyt",
             on_change=_on_ubyt_change,
         )
-        ciel_mimo = str(form_miesto or "").strip()
-        start_jazdy = str(form_vychodisko or "Bratislava").strip()
-        if ciel_mimo and ciel_mimo.casefold() != start_jazdy.casefold() and form_km <= 0.0:
+        if _chyba_trasy_bez_km():
             st.warning(
                 "CHYBA_TRASY: cieľ je mimo východiska a chýbajú kilometre alebo trasa. "
                 "Zhodné časy služby a cesty sa nepočítajú ako kompletný výjazd."
@@ -3365,7 +3588,15 @@ elif "Veliteľský mostík" in menu:
                         "krajina": kraj_kod,
                         "ucel": sluzba_na_zapis,
                         "km_spolu": km_spolu_efektivne,
-                        "rezim_trasy": "Tam a späť" if km_tam_a_spat else "Zadané km spolu",
+                        "rezim_trasy": (
+                            (
+                                "Cez "
+                                + ", ".join(_medzizastavky_ciste())
+                                + (" · návrat" if bool(st.session_state.get(NAVRAT_KEY, True)) else " · bez návratu")
+                            )
+                            if _medzizastavky_ciste()
+                            else ("Tam a späť" if km_tam_a_spat else "Zadané km spolu")
+                        ),
                         "spotreba_l_100km": form_spotreba,
                         "palivo_typ": palivo_typ_sel,
                         "cena_paliva": form_cena_paliva,
