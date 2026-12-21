@@ -289,26 +289,35 @@ st.markdown(
         box-shadow: 0 12px 26px -10px rgba(15, 23, 42, 0.32);
     }
     .db-query-title {
-        min-height: 2.4rem;
+        min-height: 2.7rem;
         display: flex;
         align-items: center;
-        font-size: 1.02rem;
-        font-weight: 650;
-        color: #334155;
-        line-height: 1.3;
         overflow-wrap: anywhere;
     }
-    .db-query-title-alert {
+    .db-query-badge {
         display: inline-flex;
         align-items: center;
         max-width: 100%;
-        padding: 0.28rem 0.62rem;
-        border-radius: 999px;
-        background: #fef3c7;
-        border: 1px solid #f59e0b;
-        color: #92400e;
-        font-weight: 700;
+        min-height: 2.45rem;
+        padding: 0.45rem 0.9rem;
+        border-radius: 12px;
+        font-size: 0.95rem;
+        line-height: 1.25;
         overflow-wrap: anywhere;
+    }
+    .db-query-badge-idle {
+        background: #e2e8f0;
+        border: 1px solid #cbd5e1;
+        color: #475569;
+        font-weight: 600;
+    }
+    .db-query-badge-alert {
+        background: linear-gradient(135deg, #dc2626 0%, #ea580c 100%);
+        border: 2px solid #7f1d1d;
+        color: #ffffff;
+        font-weight: 800;
+        letter-spacing: 0.04em;
+        box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.35), 0 10px 22px rgba(185, 28, 28, 0.32);
     }
     @media (max-width: 768px) {
         .st-key-db_query_toolbar [data-testid="stHorizontalBlock"] {
@@ -1454,8 +1463,18 @@ def _obnov_bezpecny_gcal_rezim() -> None:
         pass
 
 
-def _vykresli_stavovy_pas() -> None:
-    st.markdown("**feat/dispatch-evolve-v4-v5**")
+def _nazov_git_vetvy() -> str:
+    """Vráti názov aktuálnej Git vetvy. Iba čítanie, bez zápisu."""
+    try:
+        head_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".git", "HEAD")
+        with open(head_path, encoding="utf-8") as head_file:
+            head = head_file.read().strip()
+    except OSError:
+        return ""
+    prefix = "ref: refs/heads/"
+    if head.startswith(prefix):
+        return head[len(prefix):].strip()
+    return head[:12]
 
 
 def _vykresli_navrhy_rieseni(packet: dict[str, Any] | None) -> None:
@@ -1854,6 +1873,9 @@ tyzden_h = _cislo(w_status.get("hodiny"), 0.0)
 
 with st.sidebar.expander("Nástroje / Diagnostika", expanded=False):
     st.caption("Pomocné prehľady ostávajú mimo bežného dispečingu. Skryté moduly tu nič nezapisujú.")
+    git_vetva = _nazov_git_vetvy()
+    if git_vetva:
+        st.caption(f"Git vetva: {git_vetva}")
     if st.button("🧬 Radar (len čítanie)", use_container_width=True, key="btn_diag_radar"):
         st.session_state[NAV_DIAG_KEY] = "radar"
         st.rerun()
@@ -1976,7 +1998,6 @@ elif diag_view == "gcal":
 elif diag_view == "retazec":
     st.header("🔗 Reťazec objednávky")
     st.caption("Textový parser a simulácia sú v diagnostike. Hlavný formulár dopytu ostáva na Veliteľskom mostíku.")
-    _vykresli_stavovy_pas()
     with st.form("etien_retazec_form", clear_on_submit=False):
         retazec_text = st.text_area(
             "Text objednávky",
@@ -2122,13 +2143,11 @@ elif "Veliteľský mostík" in menu:
     st.markdown(
         """
         <div class="neuro-banner">
-            <h1 style="color: #ffffff !important; margin: 0; font-size: 1.9rem; letter-spacing: -0.01em;">🧠 Etien AI – Veliteľský Mostík</h1>
+            <h1 style="color: #ffffff !important; margin: 0; font-size: 1.9rem; letter-spacing: -0.01em;">🧠 Etien AI</h1>
         </div>
         """,
         unsafe_allow_html=True,
     )
-
-    _vykresli_stavovy_pas()
 
     @st.fragment(run_every="30s")
     def _sekcia_databazovy_dopyt() -> None:
@@ -2141,18 +2160,18 @@ elif "Veliteľský mostík" in menu:
 
         with st.container(key="db_query_toolbar"):
             q_title, q_filter, q_limit, q_btn = st.columns(
-                [2.3, 1.5, 1.1, 1.7],
-                vertical_alignment="bottom",
+                [2.4, 1.5, 1.1, 1.7],
+                vertical_alignment="center",
                 wrap=True,
             )
             if pocet_novych > 0:
                 q_title.markdown(
-                    f'<div class="db-query-title"><span class="db-query-title-alert">Databázový dopyt — {pocet_novych}</span></div>',
+                    f'<div class="db-query-title"><span class="db-query-badge db-query-badge-alert">NOVÝ DOPYT · {pocet_novych}</span></div>',
                     unsafe_allow_html=True,
                 )
             else:
                 q_title.markdown(
-                    f'<div class="db-query-title">Databázový dopyt — {pocet_novych}</div>',
+                    '<div class="db-query-title"><span class="db-query-badge db-query-badge-idle">Databázový dopyt · 0</span></div>',
                     unsafe_allow_html=True,
                 )
             stav_filter = q_filter.selectbox(
