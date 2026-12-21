@@ -1957,6 +1957,19 @@ with st.sidebar.expander("Nástroje / Diagnostika", expanded=False):
     git_vetva = _nazov_git_vetvy()
     if git_vetva:
         st.caption(f"Git vetva: {git_vetva}")
+    st.text_input(
+        "Požiadavka / partner / skratka / trasa",
+        placeholder="napr. Piešťany SI + SS 22.12.2026, SS Trnava, 15.12.2026 Brno...",
+        key="cmd_dotaz_in",
+        on_change=_on_cmd_partner_change,
+    )
+    st.button(
+        "🧹 Vyčistiť",
+        use_container_width=True,
+        help="Vráti kartu do čistého stavu",
+        key="btn_vycistit_kartu_dopytu",
+        on_click=_vycisti_kartu_dopytu,
+    )
     if st.button("🧬 Radar (len čítanie)", use_container_width=True, key="btn_diag_radar"):
         st.session_state[NAV_DIAG_KEY] = "radar"
         st.rerun()
@@ -2352,22 +2365,6 @@ elif "Veliteľský mostík" in menu:
         p2.button("SR Piešťany", key="btn_predvolba_sr_piestany", use_container_width=True, on_click=_aplikuj_rychlu_predvolbu_formulara, args=("SR Piešťany SS",))
         p3.button("CZ Brno", key="btn_predvolba_cz_brno", use_container_width=True, on_click=_aplikuj_rychlu_predvolbu_formulara, args=("CZ Brno SI",))
         p4.button("CZ Praha", key="btn_predvolba_cz_praha", use_container_width=True, on_click=_aplikuj_rychlu_predvolbu_formulara, args=("CZ Praha SS",))
-
-        top_c1, top_c2 = st.columns([4.4, 1.0])
-        top_c1.text_input(
-            "Požiadavka / partner / skratka / trasa",
-            placeholder="napr. Piešťany SI + SS 22.12.2026, SS Trnava, 15.12.2026 Brno...",
-            key="cmd_dotaz_in",
-            on_change=_on_cmd_partner_change,
-        )
-        top_c2.markdown('<div style="padding-top:1.72rem;"></div>', unsafe_allow_html=True)
-        top_c2.button(
-            "🧹 Vyčistiť",
-            use_container_width=True,
-            help="Vráti kartu do čistého stavu",
-            key="btn_vycistit_kartu_dopytu",
-            on_click=_vycisti_kartu_dopytu,
-        )
 
         f1, f2, f3, f4 = st.columns([1.05, 1.85, 1.15, 0.75])
         cmd_datum = f1.date_input("Dátum akcie", key="form_datum_akcie")
