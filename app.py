@@ -271,6 +271,26 @@ st.markdown(
         padding: 0.55rem 0.75rem;
         margin: 0.2rem 0 0.4rem 0;
     }
+    .st-key-btn_pridaj_sluzbu_riadok {
+        margin: 0.05rem 0 0.2rem 0;
+    }
+    [data-testid="stAppViewContainer"] .st-key-btn_pridaj_sluzbu_riadok .stButton > button,
+    [data-testid="stAppViewContainer"] .st-key-btn_pridaj_sluzbu_riadok .stButton > button * {
+        background: #f8fafc !important;
+        color: #475569 !important;
+        border-color: #e2e8f0 !important;
+        box-shadow: none !important;
+        font-weight: 500 !important;
+    }
+    [data-testid="stAppViewContainer"] .st-key-btn_pridaj_sluzbu_riadok .stButton > button {
+        border: 1px solid #e2e8f0 !important;
+        min-height: 1.7rem !important;
+        padding: 0.12rem 0.7rem !important;
+    }
+    [data-testid="stAppViewContainer"] .st-key-btn_pridaj_sluzbu_riadok .stButton > button * {
+        background: transparent !important;
+        border: none !important;
+    }
     .etien-line-subtotal {
         display: flex;
         align-items: center;
@@ -2655,18 +2675,42 @@ elif "Veliteľský mostík" in menu:
             _aktualizuj_menu_a_legislativu()
             mena_kod = LEGISLATIVA[kraj_kod]["mena"]
             sym_kod = LEGISLATIVA[kraj_kod]["symbol"]
-        palivo_info = str(st.session_state.get("form_palivo_typ") or DEFAULT_PALIVO_TYP.get(kraj_kod, DEFAULT_PALIVO_TYP["SR"]))
-        cena_info = max(0.0, _cislo(st.session_state.get("form_cena_paliva"), _predvolene_palivo(kraj_kod)[1]))
-        st.caption(
-            f"Krajina {kraj_kod} · mena {mena_kod} · legislatíva {'ČR / CZK' if kraj_kod == 'ČR' else 'SR / EUR'} · "
-            f"{palivo_info} · {cena_info:g} {sym_kod}/l · spotreba {DEFAULT_SPOTREBA_L_100KM:g} l/100 km"
+
+        st.markdown('<div class="etien-section-box">', unsafe_allow_html=True)
+        t1, t2, t3, t4, t5 = st.columns([1.05, 1.05, 1.05, 1.05, 1.1])
+        sluzba_od_val = t1.time_input(
+            "Začiatok služby",
+            key="form_sluzba_od",
+            on_change=_on_sluzba_od_change,
         )
+        sluzba_do_val = t2.time_input(
+            "Koniec služby",
+            key="form_sluzba_do",
+            on_change=_on_sluzba_do_change,
+        )
+        cesta_od_val = t3.time_input(
+            "Začiatok cesty (odchod)",
+            key="form_cesta_od",
+        )
+        cesta_do_val = t4.time_input(
+            "Koniec cesty (návrat)",
+            key="form_cesta_do",
+        )
+        form_cesta = t5.number_input(
+            "Čas na ceste tam+späť (h)",
+            min_value=0.0,
+            max_value=24.0,
+            step=0.5,
+            key="form_cesta",
+            on_change=_on_cesta_hodiny_change,
+        )
+        st.markdown("</div>", unsafe_allow_html=True)
 
         kontext_vynimky = _kontext_vynimky(cmd_datum, form_miesto)
         potvrdena_vynimka = _synchronizuj_suhlas_vynimky(kontext_vynimky)
         sluzba_pre_kontrolu = _sluzba_z_riadkov_formulara()
         km_pre_kontrolu = _aktualne_km_spolu()
-        cesta_pre_kontrolu = 0.0 if km_pre_kontrolu <= 0.0 else max(0.0, _cislo(st.session_state.get("form_cesta"), 0.0))
+        cesta_pre_kontrolu = 0.0 if km_pre_kontrolu <= 0.0 else max(0.0, _cislo(form_cesta, 0.0))
         ubyt_pre_kontrolu = max(0.0, _cislo(st.session_state.get("form_ubyt"), 0.0))
         zasah_ho, dovody_ho = _zasah_do_home_office(
             cmd_datum,
@@ -2688,10 +2732,8 @@ elif "Veliteľský mostík" in menu:
             vynimka_potvrdena=potvrdena_vynimka,
         )
         iny_override, dovody_override = _iny_priznak_vynimky(audit_vynimky, zasah_ho)
-        zaciatok_kolizie = st.session_state.get("form_cesta_od")
-        koniec_kolizie = st.session_state.get("form_sluzba_do")
-        zaciatok_txt = zaciatok_kolizie.strftime("%H:%M") if hasattr(zaciatok_kolizie, "strftime") else "08:00"
-        koniec_txt = koniec_kolizie.strftime("%H:%M") if hasattr(koniec_kolizie, "strftime") else "15:00"
+        zaciatok_txt = cesta_od_val.strftime("%H:%M")
+        koniec_txt = sluzba_do_val.strftime("%H:%M")
         tvrdy_konflikt_vcas = _ma_tvrdy_konflikt_terminu(
             cmd_datum,
             form_miesto,
@@ -2783,41 +2825,14 @@ elif "Veliteľský mostík" in menu:
                 _odstran_riadok_sluzby(odstranit_id)
                 st.rerun()
 
-            st.button(
-                "➕ Pridať ďalšiu službu",
-                key="btn_pridaj_sluzbu_riadok",
-                on_click=_pridaj_riadok_sluzby,
-            )
-
-        st.markdown('<div class="etien-section-box">', unsafe_allow_html=True)
-        t1, t2, t3, t4, t5 = st.columns([1.05, 1.05, 1.05, 1.05, 1.1])
-        sluzba_od_val = t1.time_input(
-            "Začiatok služby",
-            key="form_sluzba_od",
-            on_change=_on_sluzba_od_change,
-        )
-        sluzba_do_val = t2.time_input(
-            "Koniec služby",
-            key="form_sluzba_do",
-            on_change=_on_sluzba_do_change,
-        )
-        cesta_od_val = t3.time_input(
-            "Začiatok cesty (odchod)",
-            key="form_cesta_od",
-        )
-        cesta_do_val = t4.time_input(
-            "Koniec cesty (návrat)",
-            key="form_cesta_do",
-        )
-        form_cesta = t5.number_input(
-            "Čas na ceste tam+späť (h)",
-            min_value=0.0,
-            max_value=24.0,
-            step=0.5,
-            key="form_cesta",
-            on_change=_on_cesta_hodiny_change,
-        )
-        st.markdown("</div>", unsafe_allow_html=True)
+            with st.container(key="add_service_wrap"):
+                add_col, _add_rest = st.columns([1.55, 3.45])
+                add_col.button(
+                    "➕ Pridať ďalšiu službu",
+                    key="btn_pridaj_sluzbu_riadok",
+                    type="tertiary",
+                    on_click=_pridaj_riadok_sluzby,
+                )
 
         st.markdown('<div class="etien-section-box">', unsafe_allow_html=True)
         k1, k2, k6 = st.columns([1.2, 1.0, 1.0])
