@@ -288,22 +288,61 @@ st.markdown(
         border: 1px solid rgba(56, 189, 248, 0.35);
         box-shadow: 0 12px 26px -10px rgba(15, 23, 42, 0.32);
     }
+    .st-key-db_query_toolbar [data-testid="stHorizontalBlock"] {
+        align-items: center !important;
+    }
+    .st-key-db_query_toolbar [data-testid="stHorizontalBlock"] > [data-testid="stColumn"],
+    .st-key-db_query_toolbar [data-testid="stHorizontalBlock"] > [data-testid="column"] {
+        align-self: stretch !important;
+    }
+    .st-key-db_query_toolbar [data-testid="stColumn"]:first-child,
+    .st-key-db_query_toolbar [data-testid="column"]:first-child {
+        display: flex !important;
+        flex-direction: column !important;
+        justify-content: flex-start !important;
+        align-items: center !important;
+    }
+    .st-key-db_query_toolbar [data-testid="stMarkdownContainer"] {
+        margin-bottom: 0 !important;
+    }
+    .st-key-db_query_toolbar [data-testid="stColumn"]:last-child [data-testid="stVerticalBlock"],
+    .st-key-db_query_toolbar [data-testid="column"]:last-child [data-testid="stVerticalBlock"] {
+        gap: 0 !important;
+    }
+    .db-query-label-spacer {
+        display: block;
+        width: 100%;
+        height: 1.5rem;
+        margin: 0 0 0.25rem 0;
+        visibility: hidden;
+        pointer-events: none;
+    }
     .db-query-title {
-        min-height: 2.7rem;
+        width: 100%;
+        min-height: 2.5rem;
         display: flex;
         align-items: center;
+        justify-content: center;
         overflow-wrap: anywhere;
     }
     .db-query-badge {
         display: inline-flex;
         align-items: center;
+        justify-content: center;
+        box-sizing: border-box;
         max-width: 100%;
-        min-height: 2.45rem;
+        min-height: 2.5rem;
+        height: 2.5rem;
         padding: 0.45rem 0.9rem;
         border-radius: 12px;
         font-size: 0.95rem;
         line-height: 1.25;
         overflow-wrap: anywhere;
+        text-align: center;
+    }
+    .st-key-db_query_toolbar .stButton > button {
+        min-height: 2.5rem !important;
+        height: 2.5rem !important;
     }
     .db-query-badge-idle {
         background: #e2e8f0;
@@ -2162,15 +2201,18 @@ elif "Veliteľský mostík" in menu:
             q_title, q_filter, q_limit, q_btn = st.columns(
                 [2.4, 1.5, 1.1, 1.7],
                 vertical_alignment="center",
+                gap="medium",
                 wrap=True,
             )
             if pocet_novych > 0:
                 q_title.markdown(
-                    f'<div class="db-query-title"><span class="db-query-badge db-query-badge-alert">NOVÝ DOPYT · {pocet_novych}</span></div>',
+                    '<div class="db-query-label-spacer" aria-hidden="true">.</div>'
+                    f'<div class="db-query-title"><span class="db-query-badge db-query-badge-alert">Databázový dopyt · {pocet_novych}</span></div>',
                     unsafe_allow_html=True,
                 )
             else:
                 q_title.markdown(
+                    '<div class="db-query-label-spacer" aria-hidden="true">.</div>'
                     '<div class="db-query-title"><span class="db-query-badge db-query-badge-idle">Databázový dopyt · 0</span></div>',
                     unsafe_allow_html=True,
                 )
@@ -2186,6 +2228,10 @@ elif "Veliteľský mostík" in menu:
                 value=20,
                 step=5,
                 key="q_limit_num",
+            )
+            q_btn.markdown(
+                '<div class="db-query-label-spacer" aria-hidden="true">.</div>',
+                unsafe_allow_html=True,
             )
             nacitat = q_btn.button("Načítať záznamy z DB", key="btn_query_db", use_container_width=True)
 
