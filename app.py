@@ -7,14 +7,37 @@ from __future__ import annotations
 
 import html
 import importlib
+import importlib.util
 import json
 import os
 import re
+import sys
 from datetime import datetime, time, timedelta
 from typing import Any
 
 import pandas as pd
 import streamlit as st
+
+# Streamlit Cloud spúšťa app z koreňa repozitára, ale sys.path nemusí obsahovať
+# priečinok app.py. Lokálny modul databaze.py preto načítame vedľa tohto súboru.
+_APP_ROOT = os.path.dirname(os.path.abspath(__file__))
+if _APP_ROOT not in sys.path:
+    sys.path.insert(0, _APP_ROOT)
+
+_DATABAZE_PATH = os.path.join(_APP_ROOT, "databaze.py")
+if "databaze" not in sys.modules:
+    if not os.path.isfile(_DATABAZE_PATH):
+        raise ImportError(f"Chýba databaze.py vedľa app.py: {_DATABAZE_PATH}")
+    _databaze_spec = importlib.util.spec_from_file_location("databaze", _DATABAZE_PATH)
+    if _databaze_spec is None or _databaze_spec.loader is None:
+        raise ImportError(f"Nepodarilo sa načítať databaze.py: {_DATABAZE_PATH}")
+    _databaze_mod = importlib.util.module_from_spec(_databaze_spec)
+    sys.modules["databaze"] = _databaze_mod
+    try:
+        _databaze_spec.loader.exec_module(_databaze_mod)
+    except Exception:
+        sys.modules.pop("databaze", None)
+        raise
 
 from databaze import get_connection, pocet_novych_dopytov, vloz_dopyt
 from dirigent import (

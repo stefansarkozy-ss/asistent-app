@@ -9,6 +9,14 @@ import sqlite3
 from datetime import datetime
 from typing import Any
 
+__all__ = [
+    "get_connection",
+    "init_all_tables",
+    "init_db",
+    "pocet_novych_dopytov",
+    "vloz_dopyt",
+]
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "asistent.db")
 
