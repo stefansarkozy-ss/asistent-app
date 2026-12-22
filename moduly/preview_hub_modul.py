@@ -338,7 +338,20 @@ def render_preview_hub(ctx: DispatchContext | dict[str, Any] | None) -> dict[str
 
     kontext = ctx if isinstance(ctx, DispatchContext) else kontext_z_formulara(ctx if isinstance(ctx, dict) else {})
     st.markdown("**Náhľady pred odoslaním**")
-    st.caption("Texty sú len na kontrolu. E-mail, SMS ani WhatsApp sa automaticky neodosielajú.")
+    st.caption("Najprv náhľad. Ostré odoslanie e-mailu ide len po výbere režimu a potvrdení človekom.")
+    rezim_ui = st.radio(
+        "Režim odoslania",
+        ["Koncept / Dry-run", "Odoslať (vyžaduje potvrdenie)"],
+        horizontal=True,
+        key="preview_odoslanie_rezim",
+    )
+    potvrdene = False
+    if rezim_ui == "Odoslať (vyžaduje potvrdenie)":
+        potvrdene = st.checkbox(
+            "Potvrdzujem odoslanie vybranej správy",
+            value=False,
+            key="preview_odoslanie_potvrdene",
+        )
     c_mail, c_tel = st.columns(2)
     with c_mail:
         st.text_input("E-mail klienta", key=PREVIEW_EMAIL_KEY, placeholder="klient@example.com")
@@ -356,20 +369,29 @@ def render_preview_hub(ctx: DispatchContext | dict[str, Any] | None) -> dict[str
         ["E-mail (Text / HTML)", "SMS", "WhatsApp", "Report"]
     )
     with tab_mail:
-        _vykresli_kanal(st, nahlady["email"], stav, ukaz_html=True)
+        _vykresli_kanal(st, nahlady["email"], stav, ukaz_html=True, rezim_ui=rezim_ui, potvrdene=potvrdene, kontext=kontext)
     with tab_sms:
-        _vykresli_kanal(st, nahlady["sms"], stav, ukaz_html=False)
+        _vykresli_kanal(st, nahlady["sms"], stav, ukaz_html=False, rezim_ui=rezim_ui, potvrdene=potvrdene, kontext=kontext)
     with tab_wa:
-        _vykresli_kanal(st, nahlady["whatsapp"], stav, ukaz_html=False)
+        _vykresli_kanal(st, nahlady["whatsapp"], stav, ukaz_html=False, rezim_ui=rezim_ui, potvrdene=potvrdene, kontext=kontext)
         odkaz = str((nahlady["whatsapp"].meta or {}).get("wa_url") or "")
         if odkaz:
             st.caption(odkaz)
     with tab_rep:
-        _vykresli_kanal(st, nahlady["report"], stav, ukaz_html=False)
+        _vykresli_kanal(st, nahlady["report"], stav, ukaz_html=False, rezim_ui=rezim_ui, potvrdene=False, kontext=kontext)
     return nahlady
 
 
-def _vykresli_kanal(st: Any, nahlad: ChannelPreview, stav: dict[str, Any], *, ukaz_html: bool) -> None:
+def _vykresli_kanal(
+    st: Any,
+    nahlad: ChannelPreview,
+    stav: dict[str, Any],
+    *,
+    ukaz_html: bool,
+    rezim_ui: str = "Koncept / Dry-run",
+    potvrdene: bool = False,
+    kontext: DispatchContext | None = None,
+) -> None:
     for warning in nahlad.warnings:
         st.caption(warning)
     if nahlad.subject:
@@ -395,11 +417,13 @@ def _vykresli_kanal(st: Any, nahlad: ChannelPreview, stav: dict[str, Any], *, uk
         st.session_state[PREVIEW_STAV_KEY] = stav
         st.rerun()
     if nahlad.channel in {"email", "sms", "whatsapp"}:
-        if st.button("Pripraviť koncept do fronty", key=f"btn_preview_draft_{nahlad.channel}"):
+        if st.button("Zaradiť do outboxu", key=f"btn_preview_draft_{nahlad.channel}"):
             try:
-                from moduly.outbox_modul import queue_channel_draft
+                from moduly.connectors_modul import zarad_a_skus_kanal
 
-                queue_channel_draft(
+                live = rezim_ui == "Odoslať (vyžaduje potvrdenie)"
+                ctx = kontext if isinstance(kontext, DispatchContext) else DispatchContext()
+                job = zarad_a_skus_kanal(
                     nahlad.channel,
                     st.session_state.get("etien_aktivny_dopyt_id") or "preview",
                     {
@@ -407,13 +431,29 @@ def _vykresli_kanal(st: Any, nahlad: ChannelPreview, stav: dict[str, Any], *, uk
                         "text": nahlad.text,
                         "html": nahlad.html,
                         "copy_text": nahlad.copy_text,
+                        "to": ctx.email,
+                        "email": ctx.email,
+                        "telefon": ctx.telefon_e164,
+                        "partner": ctx.klient,
+                        "miesto": ctx.klient,
+                        "datum": ctx.datum,
+                        "cas": ctx.cas_od,
+                        "koniec": ctx.cas_do,
                     },
+                    rezim="live" if live else "draft",
+                    potvrdene_clovekom=bool(potvrdene) if live else False,
                 )
                 stav[nahlad.channel] = "pripravené"
                 st.session_state[PREVIEW_STAV_KEY] = stav
-                st.caption("Koncept je vo fronte. Ostré odosielanie ostáva vypnuté.")
+                dovod = str(job.get("last_error") or "").strip()
+                if job.get("status") == "SENT":
+                    st.caption("Správa bola odoslaná a zapísaná vo fronte.")
+                elif dovod:
+                    st.caption(dovod)
+                else:
+                    st.caption("Akcia je vo fronte. Náhľad ostáva pred odoslaním.")
             except Exception as exc:
-                st.caption(f"Koncept sa nepodarilo pripraviť: {type(exc).__name__}: {exc}")
+                st.caption(f"Zaradenie do fronty sa nepodarilo: {type(exc).__name__}: {exc}")
 
 
 def kontext_z_formulara(data: dict[str, Any] | None) -> DispatchContext:

@@ -85,6 +85,11 @@ def _kanonicky_payload(payload: dict[str, Any] | None) -> dict[str, Any]:
         "koniec": str(data.get("koniec") or "").strip(),
         "odchod": str(data.get("odchod") or "").strip(),
         "krajina": str(data.get("krajina") or "").strip(),
+        "to": str(data.get("to") or data.get("email") or "").strip(),
+        "telefon": str(data.get("telefon") or data.get("telefon_e164") or "").strip(),
+        "subject": str(data.get("subject") or "").strip(),
+        "text": str(data.get("text") or data.get("copy_text") or "").strip(),
+        "rezim": str(data.get("rezim") or "").strip(),
     }
 
 
@@ -261,7 +266,15 @@ def _cititelny_dovod(vysledok: dict[str, Any] | None, vynimka: BaseException | N
 def _je_parkovanie(dovod: str, vysledok: dict[str, Any] | None = None) -> bool:
     data = vysledok if isinstance(vysledok, dict) else {}
     reason = str(data.get("reason") or data.get("status") or "").strip().lower()
-    if reason in {"dry_run", "chranena_vazba", "vynimka_nepotvrdena"}:
+    if reason in {
+        "dry_run",
+        "chranena_vazba",
+        "vynimka_nepotvrdena",
+        "draft",
+        "preview_only",
+        "chyba_potvrdenie",
+        "neplatny_prijemca",
+    }:
         return True
     nizke = dovod.lower()
     park_tokeny = (
@@ -278,6 +291,16 @@ def _je_parkovanie(dovod: str, vysledok: dict[str, Any] | None = None) -> bool:
         "opravnenie",
         "chránené väzby",
         "chranene vazby",
+        "koncept",
+        "draft",
+        "preview_only",
+        "queued_draft",
+        "potvrdenie človekom",
+        "potvrdenie clovekom",
+        "neplatný e-mail",
+        "neplatny e-mail",
+        "príjemcu",
+        "prijemcu",
     )
     return any(tok in nizke for tok in park_tokeny)
 
@@ -346,6 +369,10 @@ def spracuj_job(
             vysledok = odosielatel(job) or {}
         elif kanal == "gcal":
             vysledok = _predvoleny_gcal_odosielatel(job)
+        elif kanal in {"email", "sms", "whatsapp"}:
+            from moduly.connectors_modul import spracuj_kanalovy_job
+
+            vysledok = spracuj_kanalovy_job(job)
         else:
             vysledok = {
                 "ok": False,
@@ -426,6 +453,7 @@ def queue_channel_draft(
     payload: dict[str, Any] | None,
     *,
     db_path: str | None = None,
+    last_error: str | None = None,
 ) -> dict[str, Any]:
     """
     Pripraví koncept e-mailu / SMS / WhatsApp vo fronte.
@@ -445,7 +473,7 @@ def queue_channel_draft(
         int(job["id"]),
         status="PARKED",
         attempts=int(job.get("attempts") or 0),
-        last_error=KONCEPT_DOVOD,
+        last_error=str(last_error or KONCEPT_DOVOD),
         db_path=db_path,
     )
     job["ok"] = True
