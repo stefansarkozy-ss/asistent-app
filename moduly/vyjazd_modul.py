@@ -1390,11 +1390,41 @@ def uloz_vyjazd(
 
     blok = vypocet.get("kalendar_blok")
     if isinstance(blok, dict):
-        DispecerEngine.zapis_do_google_kalendara_pri_ulozeni(
-            vyjazd_id=vyjazd_id or None,
-            blok=blok,
-            krajina_kod=str(vypocet.get("krajina") or "SR"),
-        )
+        try:
+            from moduly.outbox_modul import zarad_a_skus_gcal
+
+            gcal_write_enabled = False
+            dry_run = True
+            schvalene_clovekom = False
+            try:
+                import streamlit as st
+
+                gcal_write_enabled = st.session_state.get("gcal_write_enabled") is True
+                dry_run = st.session_state.get("gcal_dry_run") is not False
+                schvalene_clovekom = st.session_state.get("gcal_schvalene_clovekom") is True
+            except Exception:
+                pass
+            zarad_a_skus_gcal(
+                entity_id=f"vyjazd-{vyjazd_id}",
+                payload={
+                    "partner": str(blok.get("organizacia") or vypocet.get("partner") or ""),
+                    "miesto": str(blok.get("miesto_vykonu") or vypocet.get("lokalita") or ""),
+                    "sluzba": str(blok.get("sluzba") or vypocet.get("typ_sluzby") or "Výjazd"),
+                    "datum": str(blok.get("datum") or vypocet.get("datum_vyjazdu") or ""),
+                    "cas": str(blok.get("zaciatok_sluzby") or vypocet.get("cas_vyjazdu") or "09:00"),
+                    "koniec": str(blok.get("koniec_sluzby") or vypocet.get("cas_koniec") or "15:00"),
+                    "odchod": str(blok.get("navrhovany_odchod") or vypocet.get("cesta_od") or ""),
+                    "krajina": str(vypocet.get("krajina") or "SR"),
+                    "poznamka": str(blok.get("popis") or ""),
+                    "vyzaduje_vynimku": bool(vypocet.get("vyzaduje_vynimku")),
+                    "vynimka_potvrdena": bool(vypocet.get("vynimka_potvrdena")),
+                },
+                gcal_write_enabled=gcal_write_enabled,
+                dry_run=dry_run,
+                schvalene_clovekom=schvalene_clovekom,
+            )
+        except Exception:
+            pass
 
     if preniest_do_dopytov_a_faktur:
         _zapis_do_dopytov_a_faktur(vypocet, stav=stav, poznamka=poznamka, vyjazd_id=vyjazd_id)

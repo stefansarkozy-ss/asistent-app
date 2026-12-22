@@ -2719,6 +2719,34 @@ with st.sidebar.expander("Nástroje / Diagnostika", expanded=False):
         st.session_state[NAV_DIAG_KEY] = "retazec"
         st.rerun()
 
+    st.markdown("**Outbox externých akcií**")
+    try:
+        from moduly.outbox_modul import retry_job, zoznam_jobov
+
+        outbox_joby = zoznam_jobov(limit=8)
+        if not outbox_joby:
+            st.caption("Fronta je prázdna.")
+        else:
+            for job in outbox_joby:
+                kanal = str(job.get("channel") or "")
+                stav = str(job.get("status") or "")
+                pokusy = int(job.get("attempts") or 0)
+                max_pokusy = int(job.get("max_attempts") or 0)
+                st.caption(f"#{job.get('id')} · {kanal} · {stav} · pokusy {pokusy}/{max_pokusy}")
+                dovod = str(job.get("last_error") or "").strip()
+                if dovod:
+                    st.caption(dovod)
+                if stav in {"FAILED_RETRY", "PENDING"}:
+                    if st.button(
+                        "Skúsiť znova (Retry)",
+                        use_container_width=True,
+                        key=f"btn_outbox_retry_{job.get('id')}",
+                    ):
+                        retry_job(int(job.get("id") or 0))
+                        st.rerun()
+    except Exception as exc:
+        st.caption(f"Outbox sa nepodarilo načítať: {type(exc).__name__}: {exc}")
+
     st.markdown("**Štatistiky & prehľad výkonu**")
     s_m1, s_m2 = st.columns(2)
     s_m1.metric("Všetky dopyty", metriky.get("pocet_vsetky", 0))
@@ -3641,9 +3669,11 @@ elif "Veliteľský mostík" in menu:
                 gcal_msg = ""
                 if sync_do_gcal:
                     try:
-                        gcal_obj = naplanuj_a_zapis(
-                            {
-                                "id": int(novy_id),
+                        from moduly.outbox_modul import zarad_a_skus_gcal
+
+                        gcal_job = zarad_a_skus_gcal(
+                            entity_id=int(novy_id),
+                            payload={
                                 "partner": ciel_cisty,
                                 "miesto": ciel_cisty,
                                 "sluzba": sluzba_na_zapis,
@@ -3655,19 +3685,19 @@ elif "Veliteľský mostík" in menu:
                                 "km": float(km_spolu_efektivne),
                                 "krajina": kraj_kod,
                                 "poznamka": poznamka_zapis,
-                                "schvalene_clovekom": True,
-                                "gcal_write_enabled": True,
+                                "vyzaduje_vynimku": bool(vyzaduje_odsuhlasenie),
                                 "vynimka_potvrdena": bool(potvrdena_vynimka_val),
                             },
-                            dry_run=False,
+                            gcal_write_enabled=st.session_state.get("gcal_write_enabled") is True,
+                            dry_run=st.session_state.get("gcal_dry_run") is not False,
+                            schvalene_clovekom=st.session_state.get("gcal_schvalene_clovekom") is True,
                         )
-                        dispecing_gcal = gcal_obj.get("dispecing") if isinstance(gcal_obj.get("dispecing"), dict) else {}
-                        if dispecing_gcal.get("zapisane_do_kalendara") is True:
+                        if gcal_job.get("status") == "SENT":
                             gcal_msg = " + GCal"
                         else:
-                            dovod_gcal = str(dispecing_gcal.get("dovod") or dispecing_gcal.get("gcal_status") or "GCal zápis sa nepodaril.")
-                            _zapis_gcal_log(novy_id, str(dispecing_gcal.get("gcal_status") or "CHYBA"), dovod_gcal)
-                            gcal_msg = " + GCal sa nepodaril (DB ostáva uložená)"
+                            dovod_gcal = str(gcal_job.get("last_error") or "GCal ostáva vo fronte.")
+                            _zapis_gcal_log(novy_id, str(gcal_job.get("status") or "CHYBA"), dovod_gcal)
+                            gcal_msg = " + GCal čaká vo fronte (DB ostáva uložená)"
                     except Exception as exc:
                         _zapis_gcal_log(novy_id, "CHYBA", f"{type(exc).__name__}: {exc}")
                         gcal_msg = " + GCal sa nepodaril (DB ostáva uložená)"
