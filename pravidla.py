@@ -973,6 +973,27 @@ def je_krizovy_text(text: str | None) -> bool:
     return any(bez_diakritiky(slovo) in norm for slovo in KRIZOVE_VYRAZY)
 
 
+def rozhodnutie_dna(datum_obj: Any) -> dict[str, Any]:
+    """Jediný zdroj: Po–Št voľný režim, Pi–Ne len schválenie času a práce."""
+    den = datum_obj if isinstance(datum_obj, date) else ako_datum(datum_obj)
+    if den is None:
+        return {
+            "volny_rezim": True,
+            "pi_ne": False,
+            "vyzaduje_schvalenie": False,
+            "vyzaduje_vynimku": False,
+            "requires_override": False,
+        }
+    pi_ne = den.weekday() >= 4
+    return {
+        "volny_rezim": not pi_ne,
+        "pi_ne": pi_ne,
+        "vyzaduje_schvalenie": pi_ne,
+        "vyzaduje_vynimku": pi_ne,
+        "requires_override": pi_ne,
+    }
+
+
 def vyhodnot_harmonogram(
     datum_obj: date,
     hodiny: Any,
@@ -1006,13 +1027,11 @@ def vyhodnot_harmonogram(
         text = bez_diakritiky(sluzba)
         povolene = any(bez_diakritiky(str(k)) in text for k in vikend_povolene)
         if not povolene:
-            varovania.append("Víkend je otvorený len pre vzdelávanie, supervíziu alebo krízu.")
-            vyzaduje_vynimku = True
+            varovania.append("Víkend: služba je len informácia. Zápis čaká na schválenie času a práce.")
     elif weekday == 4 and 4 in ho_dni and piatok_vynimka:
-        varovania.append("Piatok je vyhradený na prácu z domu. Výjazd vyžaduje výnimku.")
-        vyzaduje_vynimku = True
+        varovania.append("Piatok: čas, rozsah, trasa a práca sú informačný radar. Zápis čaká na schválenie.")
     elif weekday == 0 and 0 in ho_dni and pondelok_var:
-        varovania.append("Pondelok je obmedzený deň (prevažne práca z domu).")
+        varovania.append("Pondelok je voľný režim. Deň, čas ani práca zápis neblokujú.")
 
     if weekday in hlavne_dni and 0 < hod < min_h:
         varovania.append(f"Plánovaných je len {hod:g} h, obvyklé minimum pre hlavný deň je {min_h:g} h.")
@@ -1021,7 +1040,8 @@ def vyhodnot_harmonogram(
 
     if hod > max_h:
         varovania.append(f"Denný limit služby je {max_h:g} h, zadaných je {hod:g} h.")
-        vyzaduje_vynimku = True
+
+    vyzaduje_vynimku = bool(rozhodnutie_dna(datum_obj)["vyzaduje_vynimku"])
 
     if km_val >= 500:
         varovania.append(f"Dlhý presun ({km_val:g} km) – odporúča sa zvážiť nocľah alebo zreťazenie trasy.")

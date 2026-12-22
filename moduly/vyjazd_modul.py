@@ -58,6 +58,7 @@ try:
         kod_krajiny,
         navrhni_zretazenie_trasy,
         peniaze,
+        rozhodnutie_dna,
         rozpoznej_kontext_lokality,
         vyhodnot_harmonogram,
         vyhodnot_zonu_semafora,
@@ -224,6 +225,11 @@ except Exception:
                 km = int(v)
                 break
         return {"lokalita": raw, "krajina": kraj, "mena": LEGISLATIVA[kraj]["mena"], "km_tam": km}
+
+    def rozhodnutie_dna(datum_obj: Any) -> dict[str, Any]:
+        den = datum_obj if hasattr(datum_obj, "weekday") else None
+        pi_ne = bool(den is not None and den.weekday() >= 4)
+        return {"vyzaduje_vynimku": pi_ne, "requires_override": pi_ne, "pi_ne": pi_ne}
 
     def vyhodnot_harmonogram(d: dt.date, h: Any, s: str | None, km_tam: Any = 0.0) -> dict[str, Any]:
         return {"vyzaduje_vynimku": False, "varovania": []}
@@ -696,7 +702,7 @@ class DispecerEngine:
 
         harm = vyhodnot_harmonogram(d_obj, hod_v, typ_sluzby, km_tam=km_tam)
         varovania: list[str] = [str(w) for w in (harm.get("varovania") or []) if str(w or "").strip()]
-        vyzaduje_vynimku = bool(harm.get("vyzaduje_vynimku", False))
+        vyzaduje_vynimku = bool(rozhodnutie_dna(d_obj)["vyzaduje_vynimku"])
 
         if celkovy_cas_cesty_a_sluzby > MAX_DENNY_LIMIT_HODIN:
             varovania.append(
@@ -749,8 +755,6 @@ class DispecerEngine:
                     )
                     if isinstance(res, dict):
                         audit_res = res
-                        if res.get("requires_override") and not vynimka_potvrdena:
-                            vyzaduje_vynimku = True
                         for note in res.get("warnings") or []:
                             if str(note or "").strip() and str(note).strip() not in varovania:
                                 varovania.append(str(note).strip())

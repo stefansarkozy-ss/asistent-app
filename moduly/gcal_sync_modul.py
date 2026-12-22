@@ -24,6 +24,7 @@ try:
         kategoria_sluzby as _pr_kategoria_sluzby,
         kod_krajiny as _pr_kod_krajiny,
         odhadni_km as _pr_odhadni_km,
+        rozhodnutie_dna as _pr_rozhodnutie_dna,
     )
 except Exception:
     _pr_cislo = None
@@ -31,6 +32,7 @@ except Exception:
     _pr_kategoria_sluzby = None
     _pr_kod_krajiny = None
     _pr_odhadni_km = None
+    _pr_rozhodnutie_dna = None
 
 try:
     from validator import skontroluj_zaznam as _val_skontroluj_zaznam  # type: ignore
@@ -803,22 +805,20 @@ def _vyhodnot_kalendarove_pravidla(
         k in spojeny_text for k in ("presun", "cesta", "km", "ubyt", "hotel", "nocľah", "noclah")
     )
 
+    if callable(_pr_rozhodnutie_dna):
+        vyzaduje_vynimku = bool(_pr_rozhodnutie_dna(d).get("vyzaduje_vynimku"))
+    else:
+        vyzaduje_vynimku = weekday >= 4
     if weekday in (0, 4) and ma_presun_alebo_ubyt:
-        vyzaduje_vynimku = True
         den_nazov = "Pondelok" if weekday == 0 else "Piatok"
-        dovody.append(f"{den_nazov} je nastavený ako Home Office režim; terénny presun alebo odchýlka vyžaduje výnimku.")
-        odporucania.append("Zvážte presun terénneho bloku na utorok–štvrtok alebo potvrďte výnimku.")
+        dovody.append(f"{den_nazov}: presun alebo ubytovanie je informácia, nie zákaz zápisu.")
 
     if weekday in (5, 6):
-        povolene_vikend = any(k in spojeny_text for k in ("supervíz", "superviz", "vzdeláv", "vzdelav", "kurz"))
-        if not povolene_vikend:
-            vyzaduje_vynimku = True
-            dovody.append("Víkendová udalosť mimo supervízie, vzdelávania alebo kurzu vyžaduje potvrdenie výnimky.")
+        dovody.append("Víkend: čas a práca sú informačný radar. Kalendár čaká na schválenie, zápis nie je zakázaný.")
 
     trvanie_h = max(0.0, (end_dt - start_dt).total_seconds() / 3600.0)
     celkove_okno_h = max(trvanie_h, (end_dt - min(dep_dt, start_dt)).total_seconds() / 3600.0)
     if trvanie_h > 10.0 or celkove_okno_h > 10.0:
-        vyzaduje_vynimku = True
         dovody.append(f"Prekročený denný strop 10 hodín (trvanie {trvanie_h:.1f} h, okno s odchodom {celkove_okno_h:.1f} h).")
         odporucania.append("Rozdeľte blok na viac dní alebo skráťte aktívne okno pod 10 hodín.")
 
@@ -1165,7 +1165,9 @@ def odosli_udalost_s_kontrolou(
             buffer_minut=buffer_minut,
             dry_run=False,
         )
-        if (kol_res.get("ma_koliziu_gcal") or kol_res.get("ma_koliziu_db")) and not potvrdenie_kolizie:
+        # Prekrytie ostáva informácia. Zápis drží len trojitá brána.
+        prekrytie_blokuje_zapis = False
+        if prekrytie_blokuje_zapis and (kol_res.get("ma_koliziu_gcal") or kol_res.get("ma_koliziu_db")) and not potvrdenie_kolizie:
             kol_popis = ", ".join(
                 f"{k.get('zdroj')}: {k.get('nazov')} ({k.get('od')}–{k.get('do')})"
                 for k in (kol_res.get("kolizie") or [])

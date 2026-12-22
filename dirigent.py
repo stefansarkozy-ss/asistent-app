@@ -41,6 +41,7 @@ from pravidla import (
     peniaze,
     rozpoznej_kontext_lokality,
     sadzba_za_hodinu,
+    rozhodnutie_dna,
     vyhodnot_harmonogram,
     vyhodnot_zonu_semafora,
     vypocitaj_naklady,
@@ -1085,7 +1086,7 @@ class EtienNeurosytemConductor:
                 "poradie": val_audit.get("poradie_zony", ZONA_PORADIE.get(ZONA_ZLTA, 2)),
             }
             vyzaduje_schvalenie = bool(
-                val_audit.get("requires_override") and not val_audit.get("vynimka_potvrdena")
+                rozhodnutie_dna(dt_val)["vyzaduje_schvalenie"] and not val_audit.get("vynimka_potvrdena")
             )
             chybajuce = list(val_audit.get("chybajuce_udaje") or [])
         else:
@@ -1094,8 +1095,12 @@ class EtienNeurosytemConductor:
                 if str(v) not in vynimky:
                     vynimky.append(str(v))
 
-            if je_home_office and (km_val > 0 or ubyt_v_mene > 0):
-                msg_ho = "Pondelok alebo piatok je vyhradený na Home Office (terénny výjazd/ubytovanie vyžaduje váš súhlas)."
+            if den_tyzdna == 0 and (km_val > 0 or ubyt_v_mene > 0):
+                msg_ho = "Pondelok: presun alebo ubytovanie je informácia. Deň, čas ani práca zápis neblokujú."
+                if msg_ho not in vynimky:
+                    vynimky.append(msg_ho)
+            elif den_tyzdna >= 4:
+                msg_ho = "Pi–Ne: čas, rozsah, trasa a práca sú informačný radar. Zápis čaká na schválenie."
                 if msg_ho not in vynimky:
                     vynimky.append(msg_ho)
             if je_hlavny_den and hod_sl > MAX_DENNY_LIMIT_HODIN:
@@ -1121,7 +1126,7 @@ class EtienNeurosytemConductor:
 
             je_kriza = je_krizovy_text(f"{partner_nazov} {sluzba_typ}")
             chybajuce = [] if str(partner_nazov or "").strip() else ["cieľ / partner / región"]
-            vyzaduje_schvalenie = (len(vynimky) > 0 or je_kriza) and not bool(vynimka_potvrdena)
+            vyzaduje_schvalenie = bool(rozhodnutie_dna(dt_val)["vyzaduje_schvalenie"] and not vynimka_potvrdena)
             semafor = vyhodnot_zonu_semafora(
                 chybajuce_udaje=chybajuce,
                 je_kriza=je_kriza and not bool(vynimka_potvrdena),

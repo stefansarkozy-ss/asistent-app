@@ -37,6 +37,7 @@ from pravidla import (
     najdi_trasu,
     kod_krajiny,
     peniaze,
+    rozhodnutie_dna,
     rozpoznej_kontext_lokality,
     sadzba_cesty_za_hodinu,
     sadzba_za_hodinu,
@@ -972,21 +973,16 @@ def _zasah_do_home_office(
     ubytovanie: float,
     miesto: str,
 ) -> tuple[bool, list[str]]:
-    """Jediné interaktívne pravidlo: piatok a zásah do Home Office."""
-    _ = sluzba
+    """Pi–Ne: informačný radar a schválenie času aj práce. Po–Št bez výnimky."""
+    _ = (sluzba, km, cesta_h, ubytovanie)
     den = ako_datum(datum)
-    if den is None or den.weekday() != 4:
+    if den is None or not bool(rozhodnutie_dna(den).get("pi_ne")):
         return False, []
-    casti: list[str] = []
-    if _ciel_mimo_vychodiska(miesto):
-        casti.append("cieľ mimo východiska")
-    if km > 0.0 or cesta_h > 0.0 or bool(_medzizastavky_ciste()):
-        casti.append("presun alebo kilometre")
-    if ubytovanie > 0.0:
-        casti.append("ubytovanie")
-    if not casti:
+    if not str(miesto or "").strip():
         return False, []
-    return True, [f"Piatok je Home Office deň; zásah: {', '.join(casti)}."]
+    nazvy = ("Piatok", "Sobota", "Nedeľa")
+    den_nazov = nazvy[den.weekday() - 4]
+    return True, [f"{den_nazov}: čas, rozsah, trasa a práca sú informačný radar. Schváľte čas aj prácu."]
 
 
 def _audit_vynimky_formulara(
@@ -1056,10 +1052,10 @@ def _je_ticha_poznamka(text: str) -> bool:
 def _tiche_info_rezimu(datum: Any, audit: dict[str, Any], konflikt: bool, ma_ciel: bool) -> list[str]:
     info: list[str] = []
     den = ako_datum(datum)
-    if ma_ciel and den is not None and den.weekday() == 0:
-        info.append("Pondelok je obmedzený deň. Zápis nie je podmienený výnimkou.")
-    if ma_ciel and den is not None and den.weekday() >= 5:
-        info.append("Víkend je evidovaný ako informácia. Zápis nie je podmienený výnimkou.")
+    if ma_ciel and den is not None and den.weekday() <= 3:
+        info.append("Po–Št je voľný režim. Deň, čas ani práca zápis neblokujú.")
+    if ma_ciel and den is not None and bool(rozhodnutie_dna(den).get("pi_ne")):
+        info.append("Pi–Ne: čas, rozsah, trasa a práca sú informačný radar.")
     for w in audit.get("warnings") or []:
         text = str(w or "").strip()
         nizke = text.lower()
@@ -3566,6 +3562,11 @@ elif "Veliteľský mostík" in menu:
                     f"({peniaze(balík['suma_km'], mena_kod)}) | Buffer: {buffer_min} min | "
                     f"Ubytovanie: {peniaze(ubyt_v_mene, mena_kod)}"
                 )
+                if vyzaduje_odsuhlasenie and potvrdena_vynimka_val:
+                    poznamka_zapis += (
+                        " | Schválenie Pi–Ne: čas + práca "
+                        f"({datetime.now().strftime('%Y-%m-%d %H:%M')})"
+                    )
 
                 novy_id = vloz_dopyt(
                     {

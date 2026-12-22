@@ -37,6 +37,7 @@ try:
         bez_diakritiky,
         kod_krajiny,
         peniaze,
+        rozhodnutie_dna,
         vypocitaj_naklady,
     )
 except Exception:
@@ -45,6 +46,7 @@ except Exception:
     bez_diakritiky = None
     kod_krajiny = None
     peniaze = None
+    rozhodnutie_dna = None
     vypocitaj_naklady = None
 
 
@@ -859,23 +861,25 @@ class FinancmajsterEngine:
 
         warnings: list[str] = []
         spojenia: list[str] = []
-        requires_override = False
+        if callable(rozhodnutie_dna):
+            requires_override = bool(rozhodnutie_dna(den).get("requires_override"))
+        else:
+            requires_override = wd >= 4
 
         if wd == 4 and (cesta_h >= 0.5 or ubyt > 0):
-            warnings.append("Piatok je štandardne v režime Home Office – výjazd/podklad mimo HO vyžaduje výnimku.")
-            requires_override = True
+            warnings.append("Piatok: čas, rozsah, trasa a práca sú informačný radar. Podklad čaká na schválenie.")
         elif wd == 0 and (cesta_h >= 0.5 or ubyt > 0):
-            warnings.append("Pondelok je vyhradený pre Home Office – terénny presun je odchýlkou od bežného režimu.")
+            warnings.append("Pondelok je voľný režim. Deň, čas ani práca zápis neblokujú.")
         elif wd in (5, 6):
             if not any(
                 k in serv_low for k in ["supervízia", "supervizia", "vzdelávanie", "vzdelavanie", "kurz"]
             ):
-                warnings.append("Víkend je určený primárne pre vzdelávanie a supervíziu – iný typ vyžaduje výnimku.")
-                requires_override = True
+                warnings.append("Víkend: typ služby je informácia. Podklad čaká na schválenie času a práce.")
+            else:
+                warnings.append("Víkend: čas, rozsah, trasa a práca sú informačný radar. Podklad čaká na schválenie.")
 
         if hod > 10.0:
-            warnings.append(f"Rozsah ({hod:.1f} h) presahuje denný strop (10 h) – vyžaduje výnimku.")
-            requires_override = True
+            warnings.append(f"Rozsah ({hod:.1f} h) presahuje denný strop (10 h). Ide o informáciu, nie zákaz zápisu.")
 
         if cesta_h > 4.0:
             warnings.append(f"Dlhší presun ({cesta_h:.1f} h) – zvážte zreťazenie aktivít alebo presun celého dňa.")

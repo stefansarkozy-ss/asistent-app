@@ -33,6 +33,7 @@ from pravidla import (
     najdi_datum_v_texte,
     je_krizovy_text,
     kod_krajiny,
+    rozhodnutie_dna,
     navrhni_zretazenie_trasy,
     odchod_a_koniec,
     peniaze,
@@ -1098,15 +1099,13 @@ class EtienAsistentValidator:
             v_str = str(v)
             if v_str and v_str not in warnings:
                 warnings.append(v_str)
-        if harm.get("vyzaduje_vynimku"):
-            requires_override = True
+        requires_override = bool(rozhodnutie_dna(den)["requires_override"])
 
         if den.weekday() in self.HLAVNE_DNI and hod > 0.0:
             if hod > max_den_h:
                 msg_max_d = f"Denný rozsah ({hod:g} h) prekračuje strop {max_den_h:g} h/deň."
                 if msg_max_d not in warnings:
                     warnings.append(msg_max_d)
-                requires_override = True
             elif hod < min_den_h:
                 msg_min_d = f"Denný rozsah ({hod:g} h) je pod minimom {min_den_h:g} h (ideál {ideal_min_h:g}–{ideal_max_h:g} h)."
                 if msg_min_d not in warnings:
@@ -1126,7 +1125,6 @@ class EtienAsistentValidator:
             warnings.append(
                 f"Možná duplicita: v okne ±{prahy['duplicita_okno_dni']} dňa okolo {den.isoformat()} už existuje zhodný záznam pre `{partner_cisty or surovy_text}`."
             )
-            requires_override = True
         elif kapacita_info["paralelna_sluzba"]:
             warnings.append(
                 f"Paralelný úkon: pre `{partner_cisty or surovy_text}` už existuje iná služba v danom okne – overte nadväznosť."
@@ -1135,14 +1133,12 @@ class EtienAsistentValidator:
             warnings.append(
                 f"Týždenné zaťaženie ({kapacita_info['tyzden_hodiny']:g} h) prekračuje hranicu psychohygieny ({max_tyzden_h:g} h/týždeň)."
             )
-            requires_override = True
 
         je_kriza = je_krizovy_text(kombinovany_text)
         if je_kriza:
             msg_kriza = "Detekovaný krízový / akútny kontext – žiada vašu pozornosť (posledné slovo máte vy)."
             if msg_kriza not in warnings:
                 warnings.append(msg_kriza)
-            requires_override = True
 
         ekonomika = vypocitaj_spolocnu_ekonomiku(
             krajina=kod_kraj,
@@ -1173,7 +1169,6 @@ class EtienAsistentValidator:
                     f"Reálny hodinový výnos ({peniaze(realny_hod_vynos, mena)}/h) je pod cieľovou hranicou {peniaze(min_vynos, mena)}/h – "
                     f"odporúčaná úprava/doplatok: +{peniaze(odporucany_doplatok, mena)}."
                 )
-                requires_override = True
         else:
             odporucany_doplatok = 0.0
 
@@ -1523,7 +1518,7 @@ def skontroluj_objednavku(obj: dict[str, Any] | None) -> dict[str, Any]:
     je_piatok_home_office = False
     je_pondelok_home_office = False
     je_vikend = False
-    vyzaduje_vynimku = bool(mena_nesedi)
+    vyzaduje_vynimku = False
     pravidla_dna: dict[str, Any] = {
         "vyzaduje_vynimku": False,
         "varovania": [],
@@ -1550,28 +1545,13 @@ def skontroluj_objednavku(obj: dict[str, Any] | None) -> dict[str, Any]:
             v_str = str(v).strip()
             if v_str and v_str not in varovania:
                 varovania.append(v_str)
-        vyzaduje_vynimku = bool(harm.get("vyzaduje_vynimku"))
+        vyzaduje_vynimku = bool(rozhodnutie_dna(datum_obj)["vyzaduje_vynimku"])
         pravidla_dna["vyzaduje_vynimku"] = vyzaduje_vynimku
         pravidla_dna["varovania"] = list(harm.get("varovania") or [])
-
-        if je_piatok_home_office:
-            msg_piatok = "Piatok je vyhradený na prácu z domu. Výjazd alebo odchýlka vyžaduje vaše ručné schválenie."
-            if msg_piatok not in varovania:
-                varovania.append(msg_piatok)
-            vyzaduje_vynimku = True
-        if je_vikend:
-            text_sluzby = f"{objednavka['sluzba']} {objednavka['surovy_text']}".lower()
-            povolene_vikend = any(
-                k in text_sluzby for k in ("supervíz", "superviz", "vzdeláv", "vzdelav", "kurz", "kríz", "kriz")
-            )
-            if not povolene_vikend:
-                msg_vikend = "Víkend je otvorený len pre vzdelávanie, supervíziu alebo krízu. Iná služba vyžaduje ručné schválenie."
-                if msg_vikend not in varovania:
-                    varovania.append(msg_vikend)
-                vyzaduje_vynimku = True
-
-    if mena_nesedi:
-        vyzaduje_vynimku = True
+        if je_piatok_home_office or je_vikend:
+            msg_radar = "Pi–Ne: čas, rozsah, trasa a práca sú informačný radar. Zápis čaká na vaše schválenie."
+            if msg_radar not in varovania:
+                varovania.append(msg_radar)
 
     schvalene = bool(objednavka["schvalene_clovekom"])
     vyzaduje_rucne_schvalenie = bool(vyzaduje_vynimku and not schvalene)
