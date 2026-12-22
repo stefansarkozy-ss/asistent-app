@@ -1899,6 +1899,9 @@ def _vycisti_kartu_dopytu() -> None:
     st.session_state["chk_potvrd_vynimku"] = False
     st.session_state[VYNIMKA_KONTEXT_KEY] = ""
     st.session_state.pop(AKTIVNY_DOPYT_ID_KEY, None)
+    st.session_state.pop("form_preview_email", None)
+    st.session_state.pop("form_preview_telefon", None)
+    st.session_state.pop("etien_preview_kanal_stav", None)
     st.session_state.pop(VYNIMKA_KEEP_PREFILL_KEY, None)
     st.session_state[MISSING_TARGET_ATTEMPT_KEY] = False
     st.session_state.pop(LAST_AUTO_PARTNER_SIG_KEY, None)
@@ -1974,6 +1977,8 @@ def prenes_dopyt_do_etien_command(polozka: dict[str, Any], prepni_na_mostik: boo
         "mena": info["mena"],
         "vynimka_potvrdena": vyn_potvrdena,
         "dopyt_id": d.get("id"),
+        "email": str(d.get("email") or "").strip(),
+        "telefon": str(d.get("telefon") or "").strip(),
     }
     sig = json.dumps(payload, ensure_ascii=False, sort_keys=True) + f"|{datetime.now().timestamp()}"
     st.session_state[ETIEN_COMMAND_PREFILL_KEY] = {"sig": sig, "data": payload}
@@ -2026,6 +2031,10 @@ def _aplikuj_predvyplnenie_etien_command(sluzby_moznosti: list[str]) -> None:
     st.session_state["chk_potvrd_vynimku"] = bool(vynimka_val)
     st.session_state[VYNIMKA_KEEP_PREFILL_KEY] = True
     st.session_state[MISSING_TARGET_ATTEMPT_KEY] = False
+    if str(prefill.get("email") or "").strip():
+        st.session_state["form_preview_email"] = str(prefill.get("email") or "").strip()
+    if str(prefill.get("telefon") or "").strip():
+        st.session_state["form_preview_telefon"] = str(prefill.get("telefon") or "").strip()
     _prepocitaj_casy_sluzby_a_cesty(hod_val)
     st.session_state[ETIEN_COMMAND_PREFILL_APPLIED_KEY] = sig
     st.session_state.pop(ETIEN_COMMAND_PREFILL_KEY, None)
@@ -3554,6 +3563,35 @@ elif "Veliteľský mostík" in menu:
         blokovane_bez_potvrdenia = bool(rozhodnutie["blokovat_zapis"])
         vyzaduje_odsuhlasenie = bool(rozhodnutie["requires_override"])
         potvrdena_vynimka_val = bool(rozhodnutie["vynimka_potvrdena"])
+
+        try:
+            from moduly.preview_hub_modul import kontext_z_formulara, render_preview_hub
+
+            poznamka_pi_ne = ""
+            if vyzaduje_odsuhlasenie and potvrdena_vynimka_val:
+                poznamka_pi_ne = "Schválenie Pi–Ne: čas + práca"
+            render_preview_hub(
+                kontext_z_formulara(
+                    {
+                        "dopyt_id": st.session_state.get(AKTIVNY_DOPYT_ID_KEY) or "",
+                        "klient": str(form_miesto or "").strip(),
+                        "partner": str(form_miesto or "").strip(),
+                        "datum": cmd_datum.strftime("%Y-%m-%d"),
+                        "cas_od": sluzba_od_val.strftime("%H:%M"),
+                        "cas_do": sluzba_do_val.strftime("%H:%M"),
+                        "trasa": f"{str(form_vychodisko or 'Bratislava').strip()} → {str(form_miesto or '').strip()} · {text_km}",
+                        "rozsah_prace": f"{sluzba_kombi} ({_sk_cislo(spolu_hodiny, 1)} h)",
+                        "suma": peniaze(celkova_suma_balika, mena_kod),
+                        "poznamka_pi_ne": poznamka_pi_ne,
+                        "vyzaduje_pi_ne": bool(vyzaduje_odsuhlasenie),
+                        "email": str(st.session_state.get("form_preview_email") or ""),
+                        "telefon": str(st.session_state.get("form_preview_telefon") or ""),
+                        "mena": mena_kod,
+                    }
+                )
+            )
+        except Exception as exc:
+            st.caption(f"Náhľady pred odoslaním sa nepodarilo vykresliť: {type(exc).__name__}: {exc}")
 
         sync_col, fa_col, _sync_rest = st.columns([1.15, 1.4, 2.45])
         with sync_col:

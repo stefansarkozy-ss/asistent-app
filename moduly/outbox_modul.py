@@ -414,3 +414,40 @@ def zarad_a_skus_gcal(
         job["ok"] = False
         return job
     return spracuj_job(int(job["id"]), odosielatel=odosielatel, db_path=db_path)
+
+
+KANALY_KONCEPT = ("email", "sms", "whatsapp")
+KONCEPT_DOVOD = "Koncept je pripravený. Ostré odosielanie ešte nie je zapnuté."
+
+
+def queue_channel_draft(
+    channel: str,
+    entity_id: Any,
+    payload: dict[str, Any] | None,
+    *,
+    db_path: str | None = None,
+) -> dict[str, Any]:
+    """
+    Pripraví koncept e-mailu / SMS / WhatsApp vo fronte.
+    Job ostane PARKED a žiadny konektor sa nespustí.
+    """
+    kanal = str(channel or "").strip().lower()
+    if kanal not in KANALY_KONCEPT:
+        raise ValueError(f"Koncept možno pripraviť len pre kanály: {', '.join(KANALY_KONCEPT)}")
+    telo = dict(payload or {})
+    telo["draft"] = True
+    telo["odosielanie"] = False
+    job = zarad_job(kanal, entity_id, telo, db_path=db_path)
+    if job.get("status") == "SENT":
+        job["ok"] = True
+        return job
+    job = _aktualizuj_job(
+        int(job["id"]),
+        status="PARKED",
+        attempts=int(job.get("attempts") or 0),
+        last_error=KONCEPT_DOVOD,
+        db_path=db_path,
+    )
+    job["ok"] = True
+    job["draft"] = True
+    return job
