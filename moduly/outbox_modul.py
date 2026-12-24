@@ -2,6 +2,7 @@
 # moduly/outbox_modul.py - ODOLNÝ OUTBOX PRE EXTERNÉ AKCIE (najprv Google Kalendár)
 # Hlavný zápis dopytu ostáva nezávislý od tokenu, siete aj API.
 # Existujúce tabuľky dopyty / kniha_jazd a Archív sa nemenia.
+# Runtime zámky a audit ostávajú v sidecar súboroch mimo schémy asistent.db.
 # ==============================================================================
 
 from __future__ import annotations
@@ -9,22 +10,63 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
+import re
 import sqlite3
-from datetime import datetime
+import uuid
+from datetime import datetime, timedelta
 from typing import Any, Callable
 
 KANALY = ("gcal", "email", "sms", "whatsapp")
-STAVY = ("PENDING", "SENT", "FAILED_RETRY", "PARKED")
+STAVY = ("PENDING", "SENT", "FAILED_RETRY", "PARKED", "DLQ")
 PREDVOLENE_MAX_POKUSY = 5
+PREDVOLENY_LOCK_TTL_S = 30
+PREDVOLENY_TIMEOUT_S = 20
+CIRCUIT_PRAH = 5
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PREDVOLENA_DB = os.path.join(BASE_DIR, "asistent.db")
 
 Odosielatel = Callable[[dict[str, Any]], dict[str, Any]]
 
+POVOLENE_SECRET_ENV = frozenset(
+    {
+        "ETIEN_TWILIO_ACCOUNT_SID",
+        "TWILIO_ACCOUNT_SID",
+        "ETIEN_TWILIO_AUTH_TOKEN",
+        "TWILIO_AUTH_TOKEN",
+        "ETIEN_TWILIO_FROM",
+        "TWILIO_FROM",
+        "TWILIO_SMS_FROM",
+        "ETIEN_TWILIO_WHATSAPP_FROM",
+        "TWILIO_WHATSAPP_FROM",
+        "ETIEN_SMTP_HOST",
+        "SMTP_HOST",
+        "ETIEN_SMTP_PORT",
+        "SMTP_PORT",
+        "ETIEN_SMTP_USER",
+        "SMTP_USER",
+        "ETIEN_SMTP_PASSWORD",
+        "SMTP_PASSWORD",
+        "ETIEN_SMTP_FROM",
+        "SMTP_FROM",
+        "ETIEN_GCAL_CALENDAR_ID",
+    }
+)
+
+_EMAIL_RE = re.compile(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", re.I)
+_TEL_RE = re.compile(r"\+?\d[\d\s\-]{7,}\d")
+_TOKEN_RE = re.compile(
+    r"(?i)(bearer\s+[a-z0-9._\-]+|token[=:]\s*\S+|auth[_-]?token[=:]\s*\S+|password[=:]\s*\S+|sid[=:]\s*\S+)"
+)
+
 
 def _teraz() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _teraz_dt() -> datetime:
+    return datetime.now()
 
 
 def _db_cesta(db_path: str | None = None) -> str:
@@ -38,6 +80,18 @@ def _db_cesta(db_path: str | None = None) -> str:
         return PREDVOLENA_DB
 
 
+def _runtime_cesta(db_path: str | None = None) -> str:
+    return _db_cesta(db_path) + ".runtime.db"
+
+
+def _audit_cesta(db_path: str | None = None) -> str:
+    if db_path:
+        return db_path + ".audit.jsonl"
+    logs = os.path.join(BASE_DIR, "logs")
+    os.makedirs(logs, exist_ok=True)
+    return os.path.join(logs, "outbox_audit.jsonl")
+
+
 def _spojenie(db_path: str | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(_db_cesta(db_path), timeout=30)
     conn.row_factory = sqlite3.Row
@@ -46,6 +100,48 @@ def _spojenie(db_path: str | None = None) -> sqlite3.Connection:
     except sqlite3.Error:
         pass
     return conn
+
+
+def _runtime_spojenie(db_path: str | None = None) -> sqlite3.Connection:
+    conn = sqlite3.connect(_runtime_cesta(db_path), timeout=30)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout = 10000")
+    except sqlite3.Error:
+        pass
+    return conn
+
+
+def maskuj_citlive(text: Any) -> str:
+    """Skryje e-maily, telefóny a tokeny v chybových správach."""
+    surove = str(text or "")
+    surove = _EMAIL_RE.sub("[email]", surove)
+    surove = _TEL_RE.sub("[telefon]", surove)
+    surove = _TOKEN_RE.sub("[secret]", surove)
+    return surove
+
+
+def secret_je_povoleny(nazov: str) -> bool:
+    return str(nazov or "").strip() in POVOLENE_SECRET_ENV
+
+
+def vypocitaj_backoff(
+    pokus: int,
+    *,
+    zaklad_s: float = 0.5,
+    strop_s: float = 30.0,
+    jitter: bool = True,
+) -> float:
+    """Exponenciálny backoff s voliteľným jitterom."""
+    n = max(0, int(pokus))
+    hodnota = min(float(strop_s), float(zaklad_s) * (2 ** n))
+    if jitter:
+        hodnota = hodnota * (0.5 + random.random() * 0.5)
+    return round(hodnota, 3)
+
+
+def circuit_otvoreny(zlyhania: int, prah: int = CIRCUIT_PRAH) -> bool:
+    return int(zlyhania or 0) >= int(prah)
 
 
 def init_outbox_table(db_path: str | None = None) -> None:
@@ -66,6 +162,27 @@ def init_outbox_table(db_path: str | None = None) -> None:
                 last_error TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _init_runtime(db_path)
+
+
+def _init_runtime(db_path: str | None = None) -> None:
+    conn = _runtime_spojenie(db_path)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS outbox_runtime (
+                job_id INTEGER PRIMARY KEY,
+                correlation_id TEXT NOT NULL,
+                lock_owner TEXT,
+                lock_until TEXT,
+                claimed_at TEXT,
+                circuit_failures INTEGER NOT NULL DEFAULT 0
             )
             """
         )
@@ -108,6 +225,87 @@ def make_idempotency_key(
     return hashlib.sha256(surove.encode("utf-8")).hexdigest()
 
 
+def _zapis_audit(udalost: dict[str, Any], db_path: str | None = None) -> None:
+    zaznam = dict(udalost)
+    zaznam["ts"] = _teraz()
+    if "last_error" in zaznam:
+        zaznam["last_error"] = maskuj_citlive(zaznam.get("last_error"))
+    try:
+        with open(_audit_cesta(db_path), "a", encoding="utf-8") as subor:
+            subor.write(json.dumps(zaznam, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _runtime_riadok(job_id: int, db_path: str | None = None) -> dict[str, Any] | None:
+    _init_runtime(db_path)
+    conn = _runtime_spojenie(db_path)
+    try:
+        riadok = conn.execute(
+            "SELECT * FROM outbox_runtime WHERE job_id = ?",
+            (int(job_id),),
+        ).fetchone()
+        return dict(riadok) if riadok is not None else None
+    finally:
+        conn.close()
+
+
+def _uloz_runtime(
+    job_id: int,
+    *,
+    correlation_id: str,
+    lock_owner: str = "",
+    lock_until: str = "",
+    claimed_at: str = "",
+    circuit_failures: int | None = None,
+    db_path: str | None = None,
+) -> dict[str, Any]:
+    _init_runtime(db_path)
+    exist = _runtime_riadok(job_id, db_path) or {}
+    failures = int(exist.get("circuit_failures") or 0) if circuit_failures is None else int(circuit_failures)
+    conn = _runtime_spojenie(db_path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO outbox_runtime (
+                job_id, correlation_id, lock_owner, lock_until, claimed_at, circuit_failures
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(job_id) DO UPDATE SET
+                correlation_id = excluded.correlation_id,
+                lock_owner = excluded.lock_owner,
+                lock_until = excluded.lock_until,
+                claimed_at = excluded.claimed_at,
+                circuit_failures = excluded.circuit_failures
+            """,
+            (
+                int(job_id),
+                str(correlation_id or exist.get("correlation_id") or uuid.uuid4().hex),
+                str(lock_owner or ""),
+                str(lock_until or ""),
+                str(claimed_at or ""),
+                failures,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return _runtime_riadok(job_id, db_path) or {}
+
+
+def _dopln_runtime(job: dict[str, Any] | None, db_path: str | None = None) -> dict[str, Any] | None:
+    if job is None:
+        return None
+    runtime = _runtime_riadok(int(job.get("id") or 0), db_path) or {}
+    payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
+    job["correlation_id"] = str(
+        runtime.get("correlation_id") or payload.get("correlation_id") or ""
+    )
+    job["lock_owner"] = str(runtime.get("lock_owner") or "")
+    job["lock_until"] = str(runtime.get("lock_until") or "")
+    job["circuit_failures"] = int(runtime.get("circuit_failures") or 0)
+    return job
+
+
 def _riadok_na_dict(riadok: sqlite3.Row | None) -> dict[str, Any] | None:
     if riadok is None:
         return None
@@ -127,7 +325,7 @@ def najdi_job_podla_kluca(idempotency_key: str, db_path: str | None = None) -> d
             "SELECT * FROM outbox_queue WHERE idempotency_key = ?",
             (idempotency_key,),
         ).fetchone()
-        return _riadok_na_dict(riadok)
+        return _dopln_runtime(_riadok_na_dict(riadok), db_path)
     finally:
         conn.close()
 
@@ -137,7 +335,7 @@ def najdi_job(job_id: int, db_path: str | None = None) -> dict[str, Any] | None:
     conn = _spojenie(db_path)
     try:
         riadok = conn.execute("SELECT * FROM outbox_queue WHERE id = ?", (int(job_id),)).fetchone()
-        return _riadok_na_dict(riadok)
+        return _dopln_runtime(_riadok_na_dict(riadok), db_path)
     finally:
         conn.close()
 
@@ -155,7 +353,10 @@ def zarad_job(
     if kanal not in KANALY:
         raise ValueError(f"Neznámy outbox kanál: {channel}")
     init_outbox_table(db_path)
-    kluc = make_idempotency_key(kanal, entity_id, payload)
+    telo = dict(payload or {})
+    correlation_id = str(telo.get("correlation_id") or "").strip() or uuid.uuid4().hex
+    telo["correlation_id"] = correlation_id
+    kluc = make_idempotency_key(kanal, entity_id, telo)
     existujuci = najdi_job_podla_kluca(kluc, db_path)
     if existujuci is not None:
         existujuci["created"] = False
@@ -176,7 +377,7 @@ def zarad_job(
                     kluc,
                     kanal,
                     str(entity_id or ""),
-                    json.dumps(payload or {}, ensure_ascii=False),
+                    json.dumps(telo, ensure_ascii=False),
                     int(max_attempts or PREDVOLENE_MAX_POKUSY),
                     teraz,
                     teraz,
@@ -194,8 +395,19 @@ def zarad_job(
     finally:
         conn.close()
 
+    _uloz_runtime(job_id, correlation_id=correlation_id, db_path=db_path)
     job = najdi_job(job_id, db_path) or {}
     job["created"] = True
+    _zapis_audit(
+        {
+            "event": "enqueue",
+            "job_id": job_id,
+            "channel": kanal,
+            "idempotency_key": kluc,
+            "correlation_id": correlation_id,
+        },
+        db_path,
+    )
     return job
 
 
@@ -211,7 +423,7 @@ def zoznam_jobov(limit: int = 20, db_path: str | None = None) -> list[dict[str, 
             """,
             (max(1, int(limit)),),
         ).fetchall()
-        return [_riadok_na_dict(r) or {} for r in riadky]
+        return [_dopln_runtime(_riadok_na_dict(r), db_path) or {} for r in riadky]
     finally:
         conn.close()
 
@@ -232,7 +444,7 @@ def _aktualizuj_job(
             SET status = ?, attempts = ?, last_error = ?, updated_at = ?
             WHERE id = ?
             """,
-            (status, int(attempts), str(last_error or ""), _teraz(), int(job_id)),
+            (status, int(attempts), maskuj_citlive(last_error), _teraz(), int(job_id)),
         )
         conn.commit()
     finally:
@@ -240,24 +452,184 @@ def _aktualizuj_job(
     return najdi_job(job_id, db_path) or {}
 
 
+def uvolni_stale_locky(
+    *,
+    ttl_s: int = PREDVOLENY_LOCK_TTL_S,
+    db_path: str | None = None,
+    teraz: datetime | None = None,
+) -> int:
+    """Uvoľní zámky, ktorým vypršal TTL."""
+    _init_runtime(db_path)
+    hranica = (teraz or _teraz_dt()) - timedelta(seconds=0)
+    conn = _runtime_spojenie(db_path)
+    uvolnene = 0
+    try:
+        riadky = conn.execute(
+            "SELECT job_id, lock_until FROM outbox_runtime WHERE lock_owner IS NOT NULL AND lock_owner != ''"
+        ).fetchall()
+        for riadok in riadky:
+            lock_until = str(riadok["lock_until"] or "")
+            stale = False
+            if not lock_until:
+                stale = True
+            else:
+                try:
+                    stale = datetime.strptime(lock_until, "%Y-%m-%d %H:%M:%S") <= hranica
+                except ValueError:
+                    stale = True
+            if stale:
+                conn.execute(
+                    """
+                    UPDATE outbox_runtime
+                    SET lock_owner = '', lock_until = '', claimed_at = ''
+                    WHERE job_id = ?
+                    """,
+                    (int(riadok["job_id"]),),
+                )
+                uvolnene += 1
+        conn.commit()
+    finally:
+        conn.close()
+    _ = ttl_s
+    return uvolnene
+
+
+def claim_job(
+    job_id: int,
+    owner: str,
+    *,
+    ttl_s: int = PREDVOLENY_LOCK_TTL_S,
+    db_path: str | None = None,
+    teraz: datetime | None = None,
+) -> dict[str, Any]:
+    """Idempotentný claim. Rovnaký owner môže claim zopakovať; cudzí zámok platí do TTL."""
+    job = najdi_job(job_id, db_path)
+    if job is None:
+        return {"ok": False, "status": "PARKED", "last_error": f"Outbox job #{job_id} neexistuje."}
+    uvolni_stale_locky(ttl_s=ttl_s, db_path=db_path, teraz=teraz)
+    runtime = _runtime_riadok(int(job_id), db_path) or {}
+    aktualny_owner = str(runtime.get("lock_owner") or "")
+    vlastnik = str(owner or "").strip() or "worker"
+    if aktualny_owner and aktualny_owner != vlastnik:
+        job["ok"] = False
+        job["claimed"] = False
+        job["last_error"] = "Job je zamknutý iným workerom."
+        return job
+    now = teraz or _teraz_dt()
+    until = (now + timedelta(seconds=max(1, int(ttl_s)))).strftime("%Y-%m-%d %H:%M:%S")
+    correlation_id = str(job.get("correlation_id") or runtime.get("correlation_id") or uuid.uuid4().hex)
+    _uloz_runtime(
+        int(job_id),
+        correlation_id=correlation_id,
+        lock_owner=vlastnik,
+        lock_until=until,
+        claimed_at=now.strftime("%Y-%m-%d %H:%M:%S"),
+        db_path=db_path,
+    )
+    job = najdi_job(job_id, db_path) or job
+    job["ok"] = True
+    job["claimed"] = True
+    _zapis_audit(
+        {
+            "event": "claim",
+            "job_id": int(job_id),
+            "owner": vlastnik,
+            "correlation_id": correlation_id,
+            "idempotency_key": job.get("idempotency_key"),
+        },
+        db_path,
+    )
+    return job
+
+
+def release_job(
+    job_id: int,
+    owner: str,
+    *,
+    db_path: str | None = None,
+) -> dict[str, Any]:
+    """Idempotentný release. Cudzí owner zámok neuvoľní."""
+    job = najdi_job(job_id, db_path)
+    if job is None:
+        return {"ok": False, "status": "PARKED", "last_error": f"Outbox job #{job_id} neexistuje."}
+    runtime = _runtime_riadok(int(job_id), db_path) or {}
+    aktualny_owner = str(runtime.get("lock_owner") or "")
+    vlastnik = str(owner or "").strip() or "worker"
+    if aktualny_owner and aktualny_owner != vlastnik:
+        job["ok"] = False
+        job["released"] = False
+        job["last_error"] = "Release môže spraviť len vlastník zámku."
+        return job
+    _uloz_runtime(
+        int(job_id),
+        correlation_id=str(job.get("correlation_id") or runtime.get("correlation_id") or uuid.uuid4().hex),
+        lock_owner="",
+        lock_until="",
+        claimed_at="",
+        db_path=db_path,
+    )
+    job = najdi_job(job_id, db_path) or job
+    job["ok"] = True
+    job["released"] = True
+    _zapis_audit(
+        {
+            "event": "release",
+            "job_id": int(job_id),
+            "owner": vlastnik,
+            "correlation_id": job.get("correlation_id"),
+        },
+        db_path,
+    )
+    return job
+
+
+def presun_do_dlq(
+    job_id: int,
+    dovod: str,
+    *,
+    db_path: str | None = None,
+) -> dict[str, Any]:
+    job = najdi_job(job_id, db_path)
+    if job is None:
+        return {"ok": False, "status": "PARKED", "last_error": f"Outbox job #{job_id} neexistuje."}
+    job = _aktualizuj_job(
+        int(job_id),
+        status="DLQ",
+        attempts=int(job.get("attempts") or 0),
+        last_error=dovod,
+        db_path=db_path,
+    )
+    job["ok"] = False
+    _zapis_audit(
+        {
+            "event": "dlq",
+            "job_id": int(job_id),
+            "correlation_id": job.get("correlation_id"),
+            "last_error": dovod,
+        },
+        db_path,
+    )
+    return job
+
+
 def _cititelny_dovod(vysledok: dict[str, Any] | None, vynimka: BaseException | None = None) -> str:
     if vynimka is not None:
         text = str(vynimka).strip() or type(vynimka).__name__
         nizke = text.lower()
         if "token" in nizke or "credential" in nizke:
-            return f"Chýba alebo je neplatný token Google Kalendára: {text}"
+            return maskuj_citlive(f"Chýba alebo je neplatný token Google Kalendára: {text}")
         if "scope" in nizke or "insufficient" in nizke:
-            return f"Chýba oprávnenie (scope) pre Google Kalendár: {text}"
+            return maskuj_citlive(f"Chýba oprávnenie (scope) pre Google Kalendár: {text}")
         if any(k in nizke for k in ("timed out", "timeout", "network", "connection", "unreachable")):
-            return f"Sieť alebo Google API nie sú dostupné: {text}"
-        return f"{type(vynimka).__name__}: {text}"
+            return maskuj_citlive(f"Sieť alebo Google API nie sú dostupné: {text}")
+        return maskuj_citlive(f"{type(vynimka).__name__}: {text}")
 
     data = vysledok if isinstance(vysledok, dict) else {}
     sprava = str(data.get("message") or data.get("dovod") or data.get("reason") or "").strip()
     if "Chýba platný token alebo credentials pre Google Kalendár." in sprava:
         return "Chýba platný token alebo credentials pre Google Kalendár."
     if sprava:
-        return sprava
+        return maskuj_citlive(sprava)
     if data.get("blocked") and str(data.get("reason") or "") == "dry_run":
         return "Zápis do Google Kalendára je vypnutý (DRY-RUN / bez jednorazového povolenia)."
     return "Externá akcia sa nepodarila."
@@ -278,6 +650,8 @@ def _je_parkovanie(dovod: str, vysledok: dict[str, Any] | None = None) -> bool:
         "neplatny_whatsapp",
         "chyba_sablona",
         "block_needs_human",
+        "payload_hash_mismatch",
+        "etag_mismatch",
     }:
         return True
     nizke = dovod.lower()
@@ -310,6 +684,8 @@ def _je_parkovanie(dovod: str, vysledok: dict[str, Any] | None = None) -> bool:
         "whatsapp:+",
         "príznak šablóny",
         "priznak sablony",
+        "payload_hash",
+        "etag",
     )
     return any(tok in nizke for tok in park_tokeny)
 
@@ -359,6 +735,8 @@ def spracuj_job(
     *,
     odosielatel: Odosielatel | None = None,
     db_path: str | None = None,
+    owner: str = "outbox-worker",
+    timeout_s: float = PREDVOLENY_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Jednorazový pokus. Chyba ostane v outboxe a nezhodí volajúci tok."""
     job = najdi_job(job_id, db_path)
@@ -367,6 +745,17 @@ def spracuj_job(
     if job.get("status") == "SENT":
         job["ok"] = True
         return job
+    if job.get("status") == "DLQ":
+        job["ok"] = False
+        return job
+
+    if circuit_otvoreny(int(job.get("circuit_failures") or 0)):
+        return presun_do_dlq(job_id, "Circuit guard: opakované zlyhania, job je v DLQ.", db_path=db_path)
+
+    claimed = claim_job(job_id, owner, db_path=db_path)
+    if claimed.get("claimed") is not True:
+        claimed["ok"] = False
+        return claimed
 
     attempts = int(job.get("attempts") or 0) + 1
     max_attempts = int(job.get("max_attempts") or PREDVOLENE_MAX_POKUSY)
@@ -374,6 +763,8 @@ def spracuj_job(
     vysledok: dict[str, Any] = {}
     dovod = ""
     try:
+        if timeout_s is not None and float(timeout_s) <= 0:
+            raise TimeoutError("Outbox timeout vypršal pred odoslaním.")
         if odosielatel is not None:
             vysledok = odosielatel(job) or {}
         elif kanal == "gcal":
@@ -393,6 +784,16 @@ def spracuj_job(
             job = _aktualizuj_job(job_id, status="SENT", attempts=attempts, last_error="", db_path=db_path)
             job["ok"] = True
             job["vysledok"] = vysledok
+            release_job(job_id, owner, db_path=db_path)
+            _zapis_audit(
+                {
+                    "event": "sent",
+                    "job_id": job_id,
+                    "correlation_id": job.get("correlation_id"),
+                    "idempotency_key": job.get("idempotency_key"),
+                },
+                db_path,
+            )
             return job
         dovod = _cititelny_dovod(vysledok)
     except Exception as exc:
@@ -400,19 +801,45 @@ def spracuj_job(
         vysledok = {"ok": False, "message": dovod}
 
     explicit = str(vysledok.get("status") or "").strip().upper()
+    failures = int(job.get("circuit_failures") or 0) + 1
+    runtime = _runtime_riadok(job_id, db_path) or {}
+    _uloz_runtime(
+        job_id,
+        correlation_id=str(job.get("correlation_id") or runtime.get("correlation_id") or uuid.uuid4().hex),
+        lock_owner=str(runtime.get("lock_owner") or ""),
+        lock_until=str(runtime.get("lock_until") or ""),
+        claimed_at=str(runtime.get("claimed_at") or ""),
+        circuit_failures=failures,
+        db_path=db_path,
+    )
     if explicit == "BLOCK_NEEDS_HUMAN":
         status = "PARKED"
         if "BLOCK_NEEDS_HUMAN" not in dovod:
             dovod = f"BLOCK_NEEDS_HUMAN: {dovod}"
     elif explicit == "FAILED_RETRY" and attempts < max_attempts:
         status = "FAILED_RETRY"
-    elif _je_parkovanie(dovod, vysledok) or attempts >= max_attempts:
+    elif _je_parkovanie(dovod, vysledok):
         status = "PARKED"
+    elif attempts >= max_attempts or circuit_otvoreny(failures):
+        status = "DLQ"
     else:
         status = "FAILED_RETRY"
     job = _aktualizuj_job(job_id, status=status, attempts=attempts, last_error=dovod, db_path=db_path)
     job["ok"] = False
     job["vysledok"] = vysledok
+    job["backoff_s"] = vypocitaj_backoff(attempts)
+    release_job(job_id, owner, db_path=db_path)
+    _zapis_audit(
+        {
+            "event": "attempt",
+            "job_id": job_id,
+            "status": status,
+            "correlation_id": job.get("correlation_id"),
+            "idempotency_key": job.get("idempotency_key"),
+            "last_error": dovod,
+        },
+        db_path,
+    )
     return job
 
 
@@ -453,7 +880,7 @@ def zarad_a_skus_gcal(
     if job.get("status") == "SENT":
         job["ok"] = True
         return job
-    if job.get("created") is False and job.get("status") == "PARKED":
+    if job.get("created") is False and job.get("status") in {"PARKED", "DLQ"}:
         job["ok"] = False
         return job
     return spracuj_job(int(job["id"]), odosielatel=odosielatel, db_path=db_path)

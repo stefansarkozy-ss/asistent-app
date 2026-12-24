@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -39,6 +41,29 @@ KANONICKE_POLIA = (
     "proaktivna",
     "pouzit_sablonu",
     "sablona",
+    "template_id",
+)
+HITL_KLUCVE_POLIA = (
+    "klient",
+    "datum",
+    "cas_od",
+    "cas_do",
+    "casove_okno",
+    "trasa",
+    "rozsah_prace",
+    "suma",
+    "email",
+    "telefon_e164",
+    "whatsapp",
+    "sablona",
+    "template_id",
+    "pouzit_sablonu",
+)
+PREVIEW_HASH_KEY = "preview_payload_hash"
+_EMAIL_RE = re.compile(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", re.I)
+_TEL_RE = re.compile(r"\+?\d[\d\s\-]{7,}\d")
+_TOKEN_RE = re.compile(
+    r"(?i)(bearer\s+[a-z0-9._\-]+|token[=:]\s*\S+|auth[_-]?token[=:]\s*\S+|password[=:]\s*\S+)"
 )
 
 _GSM_ZAKLAD = set(
@@ -82,6 +107,29 @@ class ChannelPreview:
 
 def _text(hodnota: Any) -> str:
     return str(hodnota or "").strip()
+
+
+def rediguj_chybu(sprava: Any) -> str:
+    """Skryje e-mail, telefón a token v chybovej správe náhľadu."""
+    text = str(sprava or "")
+    text = _EMAIL_RE.sub("[email]", text)
+    text = _TEL_RE.sub("[telefon]", text)
+    text = _TOKEN_RE.sub("[secret]", text)
+    return text
+
+
+def payload_hash(payload: dict[str, Any] | None) -> str:
+    """Stabilný hash kľúčových polí pre HITL potvrdenie."""
+    data = payload if isinstance(payload, dict) else {}
+    telo = {kluc: data.get(kluc) for kluc in HITL_KLUCVE_POLIA}
+    surove = json.dumps(telo, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(surove.encode("utf-8")).hexdigest()
+
+
+def hitl_potvrdenie_plati(payload: dict[str, Any] | None, potvrdeny_hash: str | None) -> bool:
+    aktualny = payload_hash(payload)
+    ocakavany = str(potvrdeny_hash or "").strip()
+    return bool(ocakavany) and ocakavany == aktualny
 
 
 def _datum_iso(hodnota: Any) -> str:
@@ -176,8 +224,9 @@ def build_inquiry_payload(state: Any) -> dict[str, Any]:
     datum = _datum_iso(data.get("datum") or data.get("datum_akcie"))
     cas_od = _text(data.get("cas_od") or data.get("cas"))
     cas_do = _text(data.get("cas_do") or data.get("koniec"))
-    pouzit_sablonu = bool(data.get("pouzit_sablonu") or data.get("sablona"))
-    sablona = _text(data.get("sablona")) or ("preview_template" if pouzit_sablonu else "")
+    pouzit_sablonu = bool(data.get("pouzit_sablonu") or data.get("sablona") or data.get("template_id"))
+    sablona = _text(data.get("sablona") or data.get("template_id")) or ("preview_template" if pouzit_sablonu else "")
+    template_id = _text(data.get("template_id") or sablona)
     payload = {
         "objednavka": _text(data.get("objednavka") or data.get("dopyt_id")),
         "klient": _text(data.get("klient") or data.get("partner") or data.get("miesto")),
@@ -199,7 +248,9 @@ def build_inquiry_payload(state: Any) -> dict[str, Any]:
         "proaktivna": bool(data.get("proaktivna", True)),
         "pouzit_sablonu": pouzit_sablonu,
         "sablona": sablona,
+        "template_id": template_id,
     }
+    payload["payload_hash"] = payload_hash(payload)
     return payload
 
 
@@ -277,6 +328,7 @@ def _whatsapp_sablona(payload: dict[str, Any]) -> str:
     return "\n".join(
         [
             f"sablona: {_hodnota(payload, 'sablona')}",
+            f"template_id: {_hodnota(payload, 'template_id')}",
             "proaktivna: true",
             *_kanonicke_riadky(payload),
             f"whatsapp: {_hodnota(payload, 'whatsapp')}",
@@ -380,6 +432,8 @@ def render_channel_preview(
                 "whatsapp": _text(data.get("whatsapp")),
                 "wa_url": odkaz,
                 "sablona": _text(data.get("sablona")),
+                "template_id": _text(data.get("template_id") or data.get("sablona")),
+                "payload_hash": payload_hash(data),
                 "pouzit_sablonu": pouzit_sablonu,
                 "proaktivna": bool(data.get("proaktivna")),
                 "payload": data,
@@ -436,19 +490,6 @@ def render_preview_hub(ctx: DispatchContext | dict[str, Any] | None) -> dict[str
         value=False,
         key="preview_whatsapp_sablona",
     )
-    rezim_ui = st.radio(
-        "Režim odoslania",
-        ["Koncept / Dry-run", "Odoslať (vyžaduje potvrdenie)"],
-        horizontal=True,
-        key="preview_odoslanie_rezim",
-    )
-    potvrdene = False
-    if rezim_ui == "Odoslať (vyžaduje potvrdenie)":
-        potvrdene = st.checkbox(
-            "Potvrdzujem odoslanie vybranej správy",
-            value=False,
-            key="preview_odoslanie_potvrdene",
-        )
     c_mail, c_tel = st.columns(2)
     with c_mail:
         st.text_input("E-mail klienta", key=PREVIEW_EMAIL_KEY, placeholder="klient@example.com")
@@ -463,9 +504,30 @@ def render_preview_hub(ctx: DispatchContext | dict[str, Any] | None) -> dict[str
             "telefon_e164": kontext.telefon_e164,
             "pouzit_sablonu": bool(wa_sablona),
             "sablona": "preview_template" if wa_sablona else "",
+            "template_id": "preview_template" if wa_sablona else "",
             "proaktivna": True,
         }
     )
+    aktualny_hash = payload_hash(payload)
+    predchadzajuci = str(st.session_state.get(PREVIEW_HASH_KEY) or "")
+    if predchadzajuci and predchadzajuci != aktualny_hash:
+        st.session_state["preview_odoslanie_potvrdene"] = False
+    st.session_state[PREVIEW_HASH_KEY] = aktualny_hash
+    rezim_ui = st.radio(
+        "Režim odoslania",
+        ["Koncept / Dry-run", "Odoslať (vyžaduje potvrdenie)"],
+        horizontal=True,
+        key="preview_odoslanie_rezim",
+    )
+    potvrdene = False
+    if rezim_ui == "Odoslať (vyžaduje potvrdenie)":
+        potvrdene = st.checkbox(
+            "Potvrdzujem odoslanie vybranej správy",
+            value=False,
+            key="preview_odoslanie_potvrdene",
+        )
+        if potvrdene:
+            st.session_state[PREVIEW_HASH_KEY] = aktualny_hash
     nahlady = {
         "email": render_channel_preview("email", payload),
         "sms": render_channel_preview("sms", payload),
@@ -539,6 +601,14 @@ def _vykresli_kanal(
 
                 live = rezim_ui == "Odoslať (vyžaduje potvrdenie)"
                 data = payload if isinstance(payload, dict) else build_inquiry_payload(payload)
+                aktualny_hash = payload_hash(data)
+                potvrdeny_hash = str(st.session_state.get(PREVIEW_HASH_KEY) or "")
+                if live and not hitl_potvrdenie_plati(data, potvrdeny_hash):
+                    st.caption("Potvrdenie už neplatí, lebo sa zmenili kľúčové polia dopytu. Skontrolujte náhľad znova.")
+                    return
+                if live and not potvrdene:
+                    st.caption("Ostré odoslanie vyžaduje potvrdenie človekom.")
+                    return
                 job = zarad_a_skus_kanal(
                     nahlad.channel,
                     st.session_state.get("etien_aktivny_dopyt_id") or "preview",
@@ -555,6 +625,9 @@ def _vykresli_kanal(
                         "proaktivna": nahlad.channel == "whatsapp",
                         "pouzit_sablonu": bool(data.get("pouzit_sablonu")),
                         "sablona": data.get("sablona") or "",
+                        "template_id": data.get("template_id") or data.get("sablona") or "",
+                        "payload_hash": aktualny_hash,
+                        "potvrdeny_hash": potvrdeny_hash if live else "",
                         "partner": data.get("klient"),
                         "miesto": data.get("klient"),
                         "datum": data.get("datum"),
@@ -570,11 +643,11 @@ def _vykresli_kanal(
                 if job.get("status") == "SENT":
                     st.caption("Správa bola odoslaná a zapísaná vo fronte.")
                 elif dovod:
-                    st.caption(dovod)
+                    st.caption(rediguj_chybu(dovod))
                 else:
                     st.caption("Akcia je vo fronte. Náhľad ostáva pred odoslaním.")
             except Exception as exc:
-                st.caption(f"Zaradenie do fronty sa nepodarilo: {type(exc).__name__}: {exc}")
+                st.caption(rediguj_chybu(f"Zaradenie do fronty sa nepodarilo: {type(exc).__name__}: {exc}"))
 
 
 def kontext_z_formulara(data: dict[str, Any] | None) -> DispatchContext:
