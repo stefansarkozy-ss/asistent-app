@@ -338,7 +338,12 @@ def render_preview_hub(ctx: DispatchContext | dict[str, Any] | None) -> dict[str
 
     kontext = ctx if isinstance(ctx, DispatchContext) else kontext_z_formulara(ctx if isinstance(ctx, dict) else {})
     st.markdown("**Náhľady pred odoslaním**")
-    st.caption("Najprv náhľad. Ostré odoslanie e-mailu ide len po výbere režimu a potvrdení človekom.")
+    st.caption("Najprv náhľad. Ostré odoslanie e-mailu, SMS alebo WhatsApp ide len po výbere režimu a potvrdení človekom.")
+    wa_sablona = st.checkbox(
+        "WhatsApp: použiť šablónu pri proaktívnej správe",
+        value=False,
+        key="preview_whatsapp_sablona",
+    )
     rezim_ui = st.radio(
         "Režim odoslania",
         ["Koncept / Dry-run", "Odoslať (vyžaduje potvrdenie)"],
@@ -423,6 +428,7 @@ def _vykresli_kanal(
 
                 live = rezim_ui == "Odoslať (vyžaduje potvrdenie)"
                 ctx = kontext if isinstance(kontext, DispatchContext) else DispatchContext()
+                telefon_e164 = normalizuj_telefon_e164(ctx.telefon_e164)
                 job = zarad_a_skus_kanal(
                     nahlad.channel,
                     st.session_state.get("etien_aktivny_dopyt_id") or "preview",
@@ -433,7 +439,11 @@ def _vykresli_kanal(
                         "copy_text": nahlad.copy_text,
                         "to": ctx.email,
                         "email": ctx.email,
-                        "telefon": ctx.telefon_e164,
+                        "telefon": telefon_e164 or ctx.telefon_e164,
+                        "whatsapp": f"whatsapp:{telefon_e164}" if telefon_e164 else "",
+                        "proaktivna": nahlad.channel == "whatsapp",
+                        "pouzit_sablonu": bool(st.session_state.get("preview_whatsapp_sablona")),
+                        "sablona": "preview_template" if st.session_state.get("preview_whatsapp_sablona") else "",
                         "partner": ctx.klient,
                         "miesto": ctx.klient,
                         "datum": ctx.datum,

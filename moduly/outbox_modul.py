@@ -274,6 +274,10 @@ def _je_parkovanie(dovod: str, vysledok: dict[str, Any] | None = None) -> bool:
         "preview_only",
         "chyba_potvrdenie",
         "neplatny_prijemca",
+        "neplatny_telefon",
+        "neplatny_whatsapp",
+        "chyba_sablona",
+        "block_needs_human",
     }:
         return True
     nizke = dovod.lower()
@@ -301,6 +305,11 @@ def _je_parkovanie(dovod: str, vysledok: dict[str, Any] | None = None) -> bool:
         "neplatny e-mail",
         "príjemcu",
         "prijemcu",
+        "block_needs_human",
+        "e.164",
+        "whatsapp:+",
+        "príznak šablóny",
+        "priznak sablony",
     )
     return any(tok in nizke for tok in park_tokeny)
 
@@ -390,7 +399,14 @@ def spracuj_job(
         dovod = _cititelny_dovod(None, exc)
         vysledok = {"ok": False, "message": dovod}
 
-    if _je_parkovanie(dovod, vysledok) or attempts >= max_attempts:
+    explicit = str(vysledok.get("status") or "").strip().upper()
+    if explicit == "BLOCK_NEEDS_HUMAN":
+        status = "PARKED"
+        if "BLOCK_NEEDS_HUMAN" not in dovod:
+            dovod = f"BLOCK_NEEDS_HUMAN: {dovod}"
+    elif explicit == "FAILED_RETRY" and attempts < max_attempts:
+        status = "FAILED_RETRY"
+    elif _je_parkovanie(dovod, vysledok) or attempts >= max_attempts:
         status = "PARKED"
     else:
         status = "FAILED_RETRY"

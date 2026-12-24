@@ -11,6 +11,7 @@ import re
 import smtplib
 from email.message import EmailMessage
 from typing import Any, Callable
+from urllib.parse import urlencode
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENV_PATH = os.path.join(BASE_DIR, ".env")
@@ -21,8 +22,11 @@ REZIM_LIVE = "live"
 REZIMY = (REZIM_DRAFT, REZIM_DRY_RUN, REZIM_LIVE)
 
 SmtpOdosielatel = Callable[[dict[str, Any]], dict[str, Any]]
+TwilioOdosielatel = Callable[[dict[str, Any]], dict[str, Any]]
 _TEST_SMTP_ODOSIELATEL: SmtpOdosielatel | None = None
 _TEST_SMTP_VOLANIA = 0
+_TEST_TWILIO_ODOSIELATEL: TwilioOdosielatel | None = None
+_TEST_TWILIO_VOLANIA = 0
 
 
 def nastav_test_smtp_odosielatel(fn: SmtpOdosielatel | None) -> None:
@@ -33,6 +37,16 @@ def nastav_test_smtp_odosielatel(fn: SmtpOdosielatel | None) -> None:
 
 def pocet_test_smtp_volani() -> int:
     return int(_TEST_SMTP_VOLANIA)
+
+
+def nastav_test_twilio_odosielatel(fn: TwilioOdosielatel | None) -> None:
+    global _TEST_TWILIO_ODOSIELATEL, _TEST_TWILIO_VOLANIA
+    _TEST_TWILIO_ODOSIELATEL = fn
+    _TEST_TWILIO_VOLANIA = 0
+
+
+def pocet_test_twilio_volani() -> int:
+    return int(_TEST_TWILIO_VOLANIA)
 
 
 def _nacitaj_lokalne_env() -> None:
@@ -82,8 +96,24 @@ def nacitaj_konfiguraciu() -> dict[str, Any]:
         "smtp_port": port,
         "smtp_tls": _env("ETIEN_SMTP_TLS", "SMTP_TLS").lower() not in {"0", "false", "no", "nie"},
         "email_live_pripraveny": bool(host and from_addr and heslo_nastavene),
-        "sms_provider": "preview_only",
-        "whatsapp_provider": "preview_only",
+        "sms_provider": "twilio",
+        "whatsapp_provider": "twilio",
+        "twilio_sid_nastaveny": bool(_env("ETIEN_TWILIO_ACCOUNT_SID", "TWILIO_ACCOUNT_SID")),
+        "twilio_token_nastaveny": bool(_env("ETIEN_TWILIO_AUTH_TOKEN", "TWILIO_AUTH_TOKEN")),
+        "twilio_sms_from_nastaveny": bool(_env("ETIEN_TWILIO_FROM", "TWILIO_FROM", "TWILIO_SMS_FROM")),
+        "twilio_whatsapp_from_nastaveny": bool(
+            _env("ETIEN_TWILIO_WHATSAPP_FROM", "TWILIO_WHATSAPP_FROM", "ETIEN_TWILIO_FROM", "TWILIO_FROM")
+        ),
+        "sms_live_pripraveny": bool(
+            _env("ETIEN_TWILIO_ACCOUNT_SID", "TWILIO_ACCOUNT_SID")
+            and _env("ETIEN_TWILIO_AUTH_TOKEN", "TWILIO_AUTH_TOKEN")
+            and _env("ETIEN_TWILIO_FROM", "TWILIO_FROM", "TWILIO_SMS_FROM")
+        ),
+        "whatsapp_live_pripraveny": bool(
+            _env("ETIEN_TWILIO_ACCOUNT_SID", "TWILIO_ACCOUNT_SID")
+            and _env("ETIEN_TWILIO_AUTH_TOKEN", "TWILIO_AUTH_TOKEN")
+            and _env("ETIEN_TWILIO_WHATSAPP_FROM", "TWILIO_WHATSAPP_FROM", "ETIEN_TWILIO_FROM", "TWILIO_FROM")
+        ),
     }
 
 
@@ -216,24 +246,192 @@ def odosli_email(payload: dict[str, Any] | None, *, rezim: str = REZIM_DRAFT, po
     return _odosli_smtp(data)
 
 
-def odosli_sms(payload: dict[str, Any] | None, *, rezim: str = REZIM_DRAFT, potvrdene: bool = False) -> dict[str, Any]:
+def validuj_telefon_e164(telefon: Any) -> str:
+    raw = str(telefon or "").strip()
+    if raw.lower().startswith("whatsapp:"):
+        raw = raw.split(":", 1)[1].strip()
+    if not raw:
+        return ""
+    cislice = re.sub(r"[^\d+]", "", raw)
+    if cislice.startswith("00"):
+        cislice = "+" + cislice[2:]
+    if not cislice.startswith("+"):
+        return ""
+    digits = re.sub(r"\D", "", cislice)
+    if 8 <= len(digits) <= 15 and not digits.startswith("0"):
+        return f"+{digits}"
+    return ""
+
+
+def whatsapp_adresa(telefon: Any) -> str:
+    raw = str(telefon or "").strip()
+    if raw.lower().startswith("whatsapp:"):
+        e164 = validuj_telefon_e164(raw)
+        return f"whatsapp:{e164}" if e164 else ""
+    e164 = validuj_telefon_e164(raw)
+    return f"whatsapp:{e164}" if e164 else ""
+
+
+def _twilio_nastavenie(kanal: str) -> dict[str, Any]:
+    sid = _env("ETIEN_TWILIO_ACCOUNT_SID", "TWILIO_ACCOUNT_SID")
+    token = _env("ETIEN_TWILIO_AUTH_TOKEN", "TWILIO_AUTH_TOKEN")
+    if kanal == "whatsapp":
+        from_addr = _env("ETIEN_TWILIO_WHATSAPP_FROM", "TWILIO_WHATSAPP_FROM", "ETIEN_TWILIO_FROM", "TWILIO_FROM")
+        if from_addr and not from_addr.lower().startswith("whatsapp:"):
+            e164 = validuj_telefon_e164(from_addr)
+            from_addr = f"whatsapp:{e164}" if e164 else from_addr
+    else:
+        from_addr = _env("ETIEN_TWILIO_FROM", "TWILIO_FROM", "TWILIO_SMS_FROM")
+    return {
+        "sid": sid,
+        "token": token,
+        "from_addr": from_addr,
+        "pripravene": bool(sid and token and from_addr),
+    }
+
+
+def _odosli_twilio(kanal: str, payload: dict[str, Any]) -> dict[str, Any]:
+    global _TEST_TWILIO_VOLANIA
+    if _TEST_TWILIO_ODOSIELATEL is not None:
+        _TEST_TWILIO_VOLANIA += 1
+        return _TEST_TWILIO_ODOSIELATEL({"channel": kanal, **payload}) or {}
+
+    nastavenie = _twilio_nastavenie(kanal)
+    if not nastavenie["pripravene"]:
+        nazov = "SMS" if kanal == "sms" else "WhatsApp"
+        return _vysledok(
+            ok=False,
+            blocked=True,
+            reason="twilio_chyba_nastavenie",
+            status="FAILED_RETRY",
+            message=(
+                f"Chýbajú Twilio secrets pre {nazov} "
+                "(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN alebo odosielateľ v env / secrets)."
+            ),
+        )
+
+    try:
+        import requests
+    except Exception as exc:
+        return _vysledok(
+            ok=False,
+            blocked=False,
+            reason="twilio_chyba",
+            status="FAILED_RETRY",
+            message=f"Twilio klient nie je dostupný: {type(exc).__name__}.",
+        )
+
+    url = f"https://api.twilio.com/2010-04-01/Accounts/{nastavenie['sid']}/Messages.json"
+    data = {
+        "From": nastavenie["from_addr"],
+        "To": payload.get("to"),
+        "Body": str(payload.get("text") or payload.get("body") or ""),
+    }
+    if kanal == "whatsapp" and payload.get("sablona"):
+        data["ContentSid"] = str(payload.get("sablona"))
+    try:
+        odpoved = requests.post(
+            url,
+            data=urlencode(data),
+            auth=(str(nastavenie["sid"]), str(nastavenie["token"])),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            timeout=20,
+        )
+        if odpoved.status_code >= 400:
+            return _vysledok(
+                ok=False,
+                blocked=False,
+                reason="twilio_chyba",
+                status="FAILED_RETRY",
+                message=f"{'SMS' if kanal == 'sms' else 'WhatsApp'} sa nepodarilo odoslať (HTTP {odpoved.status_code}).",
+            )
+    except Exception as exc:
+        return _vysledok(
+            ok=False,
+            blocked=False,
+            reason="twilio_chyba",
+            status="FAILED_RETRY",
+            message=f"{'SMS' if kanal == 'sms' else 'WhatsApp'} sa nepodarilo odoslať: {type(exc).__name__}.",
+        )
     return _vysledok(
-        ok=False,
-        blocked=True,
-        reason="preview_only",
-        status="PARKED",
-        message="SMS ostáva v režime preview_only / queued_draft. Provider API ešte nie je napojené.",
+        ok=True,
+        status="SENT",
+        message=f"{'SMS' if kanal == 'sms' else 'WhatsApp'} bola odoslaná.",
     )
+
+
+def _priprav_sms_whatsapp_branu(
+    payload: dict[str, Any],
+    *,
+    kanal: str,
+    rezim: str,
+    potvrdene: bool,
+) -> dict[str, Any] | None:
+    mode = _rezim(rezim or payload.get("rezim"))
+    nazov = "SMS" if kanal == "sms" else "WhatsApp"
+    if mode in {REZIM_DRAFT, REZIM_DRY_RUN}:
+        return _vysledok(
+            ok=False,
+            blocked=True,
+            reason="draft",
+            status="PARKED",
+            message=f"Koncept {nazov} je pripravený. Ostré odoslanie sa nespustilo.",
+        )
+    if potvrdene is not True and payload.get("potvrdene_clovekom") is not True:
+        return _vysledok(
+            ok=False,
+            blocked=True,
+            reason="chyba_potvrdenie",
+            status="BLOCK_NEEDS_HUMAN",
+            message=f"BLOCK_NEEDS_HUMAN: Odoslanie {nazov} vyžaduje explicitné potvrdenie človekom.",
+        )
+    return None
+
+
+def odosli_sms(payload: dict[str, Any] | None, *, rezim: str = REZIM_DRAFT, potvrdene: bool = False) -> dict[str, Any]:
+    data = dict(payload or {})
+    brana = _priprav_sms_whatsapp_branu(data, kanal="sms", rezim=rezim, potvrdene=potvrdene)
+    if brana is not None:
+        return brana
+    telefon = validuj_telefon_e164(data.get("to") or data.get("telefon") or data.get("telefon_e164"))
+    if not telefon:
+        return _vysledok(
+            ok=False,
+            blocked=True,
+            reason="neplatny_telefon",
+            status="BLOCK_NEEDS_HUMAN",
+            message="BLOCK_NEEDS_HUMAN: Telefón pre SMS nie je v platnom tvare E.164.",
+        )
+    data["to"] = telefon
+    return _odosli_twilio("sms", data)
 
 
 def odosli_whatsapp(payload: dict[str, Any] | None, *, rezim: str = REZIM_DRAFT, potvrdene: bool = False) -> dict[str, Any]:
-    return _vysledok(
-        ok=False,
-        blocked=True,
-        reason="preview_only",
-        status="PARKED",
-        message="WhatsApp ostáva v režime preview_only / queued_draft. Provider API ešte nie je napojené.",
-    )
+    data = dict(payload or {})
+    brana = _priprav_sms_whatsapp_branu(data, kanal="whatsapp", rezim=rezim, potvrdene=potvrdene)
+    if brana is not None:
+        return brana
+    adresa = whatsapp_adresa(data.get("to") or data.get("whatsapp") or data.get("telefon") or data.get("telefon_e164"))
+    if not adresa.startswith("whatsapp:+"):
+        return _vysledok(
+            ok=False,
+            blocked=True,
+            reason="neplatny_whatsapp",
+            status="BLOCK_NEEDS_HUMAN",
+            message="BLOCK_NEEDS_HUMAN: WhatsApp príjemca musí byť v tvare whatsapp:+...",
+        )
+    proaktivna = data.get("proaktivna") is not False and data.get("odpoved_v_okne") is not True
+    ma_sablonu = bool(data.get("sablona") or data.get("pouzit_sablonu") is True or data.get("template"))
+    if proaktivna and not ma_sablonu:
+        return _vysledok(
+            ok=False,
+            blocked=True,
+            reason="chyba_sablona",
+            status="BLOCK_NEEDS_HUMAN",
+            message="BLOCK_NEEDS_HUMAN: Proaktívna WhatsApp správa vyžaduje príznak šablóny.",
+        )
+    data["to"] = adresa
+    return _odosli_twilio("whatsapp", data)
 
 
 def odosli_gcal(payload: dict[str, Any] | None, *, rezim: str = REZIM_DRAFT, potvrdene: bool = False) -> dict[str, Any]:
@@ -310,13 +508,8 @@ def zarad_a_skus_kanal(
     telo["potvrdene_clovekom"] = potvrdene_clovekom is True
     telo["odosielanie"] = mode == REZIM_LIVE and potvrdene_clovekom is True
     try:
-        if mode in {REZIM_DRAFT, REZIM_DRY_RUN} or kanal in {"sms", "whatsapp"}:
-            dovod = None
-            if kanal == "sms":
-                dovod = "SMS ostáva v režime preview_only / queued_draft. Provider API ešte nie je napojené."
-            elif kanal == "whatsapp":
-                dovod = "WhatsApp ostáva v režime preview_only / queued_draft. Provider API ešte nie je napojené."
-            job = queue_channel_draft(kanal, entity_id, telo, db_path=db_path, last_error=dovod)
+        if mode in {REZIM_DRAFT, REZIM_DRY_RUN}:
+            job = queue_channel_draft(kanal, entity_id, telo, db_path=db_path)
             job["ok"] = True
             job["draft"] = True
             return job
