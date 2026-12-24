@@ -43,7 +43,13 @@ class HitlInvariantTests(unittest.TestCase):
 
     def test_neuvedene_napriec_kanalmi(self) -> None:
         payload = build_inquiry_payload({})
-        for kanal in ("email", "sms", "whatsapp"):
+        email = render_channel_preview("email", payload)
+        self.assertTrue(email.text.startswith("Dobrý deň,"))
+        self.assertNotIn("Dobrý deň, neuvedené", email.text)
+        self.assertNotIn(f"klient: {FALLBACK_NEUVEDENE}", email.text)
+        self.assertIn(f"email: {FALLBACK_NEUVEDENE}", email.text)
+        self.assertIn(f"telefon_e164: {FALLBACK_NEUVEDENE}", email.text)
+        for kanal in ("sms", "whatsapp"):
             nahlad = render_channel_preview(kanal, payload)
             self.assertIn(f"klient: {FALLBACK_NEUVEDENE}", nahlad.text)
             self.assertIn(f"email: {FALLBACK_NEUVEDENE}", nahlad.text)

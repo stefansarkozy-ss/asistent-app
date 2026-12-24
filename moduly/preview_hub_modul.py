@@ -193,6 +193,11 @@ def _hodnota(payload: dict[str, Any], kluc: str) -> str:
     return _text(payload.get(kluc)) or FALLBACK_NEUVEDENE
 
 
+def _klient_je_uvedeny(payload: dict[str, Any] | None) -> bool:
+    klient = _text((payload or {}).get("klient"))
+    return bool(klient) and klient.casefold() != FALLBACK_NEUVEDENE
+
+
 def _state_dict(state: Any) -> dict[str, Any]:
     if isinstance(state, DispatchContext):
         return {
@@ -254,17 +259,21 @@ def build_inquiry_payload(state: Any) -> dict[str, Any]:
     return payload
 
 
-def _kanonicke_riadky(payload: dict[str, Any]) -> list[str]:
-    riadky = [
-        f"klient: {_hodnota(payload, 'klient')}",
-        f"datum: {_hodnota(payload, 'datum')}",
-        f"casove_okno: {_hodnota(payload, 'casove_okno')}",
-        f"rozsah_prace: {_hodnota(payload, 'rozsah_prace')}",
-        f"trasa: {_hodnota(payload, 'trasa')}",
-        f"suma: {_hodnota(payload, 'suma')}",
-        f"email: {_hodnota(payload, 'email')}",
-        f"telefon_e164: {_hodnota(payload, 'telefon_e164')}",
-    ]
+def _kanonicke_riadky(payload: dict[str, Any], *, vynechat_prazdneho_klienta: bool = False) -> list[str]:
+    riadky: list[str] = []
+    if not (vynechat_prazdneho_klienta and not _klient_je_uvedeny(payload)):
+        riadky.append(f"klient: {_hodnota(payload, 'klient')}")
+    riadky.extend(
+        [
+            f"datum: {_hodnota(payload, 'datum')}",
+            f"casove_okno: {_hodnota(payload, 'casove_okno')}",
+            f"rozsah_prace: {_hodnota(payload, 'rozsah_prace')}",
+            f"trasa: {_hodnota(payload, 'trasa')}",
+            f"suma: {_hodnota(payload, 'suma')}",
+            f"email: {_hodnota(payload, 'email')}",
+            f"telefon_e164: {_hodnota(payload, 'telefon_e164')}",
+        ]
+    )
     if _text(payload.get("objednavka")):
         riadky.insert(0, f"objednavka: {_text(payload.get('objednavka'))}")
     if _text(payload.get("poznamka_pi_ne")):
@@ -313,8 +322,8 @@ def _whatsapp_odkaz(telefon_e164: str, text: str) -> str:
 
 def _spolocne_upozornenia(payload: dict[str, Any]) -> list[str]:
     upozornenia: list[str] = []
-    if not _text(payload.get("klient")):
-        upozornenia.append("Chýba klient alebo miesto. Náhľad ostáva dostupný.")
+    if not _klient_je_uvedeny(payload):
+        upozornenia.append("Chýba meno klienta. Náhľad ostáva dostupný, pred ostrým odoslaním ho skontrolujte.")
     if not _text(payload.get("datum")):
         upozornenia.append("Chýba dátum akcie. Náhľad ostáva dostupný.")
     datum_txt = _text(payload.get("datum"))
@@ -349,10 +358,17 @@ def render_channel_preview(
     rezim_sablony = str(template_mode or "").strip().lower()
 
     if kanal == "email":
-        predmet = f"Potvrdenie termínu {_hodnota(data, 'datum')} – {_hodnota(data, 'klient')}"
+        ma_klienta = _klient_je_uvedeny(data)
+        riadky = _kanonicke_riadky(data, vynechat_prazdneho_klienta=True)
+        oslovenie = f"Dobrý deň, {_text(data.get('klient'))}," if ma_klienta else "Dobrý deň,"
+        predmet = (
+            f"Potvrdenie termínu {_hodnota(data, 'datum')} – {_text(data.get('klient'))}"
+            if ma_klienta
+            else f"Potvrdenie termínu {_hodnota(data, 'datum')}"
+        )
         telo = "\n".join(
             [
-                f"Dobrý deň, {_hodnota(data, 'klient')},",
+                oslovenie,
                 "",
                 "posielam náhľad potvrdenia termínu:",
                 *riadky,
@@ -365,7 +381,7 @@ def render_channel_preview(
         html_riadky = "".join(f"<li>{html.escape(r)}</li>" for r in riadky)
         html_telo = (
             "<div>"
-            f"<p>Dobrý deň, {html.escape(_hodnota(data, 'klient'))},</p>"
+            f"<p>{html.escape(oslovenie)}</p>"
             "<p>posielam náhľad potvrdenia termínu:</p>"
             f"<ul>{html_riadky}</ul>"
             "<p>Prosím o krátke potvrdenie.</p>"
@@ -609,6 +625,8 @@ def _vykresli_kanal(
                 if live and not potvrdene:
                     st.caption("Ostré odoslanie vyžaduje potvrdenie človekom.")
                     return
+                if live and not _klient_je_uvedeny(data):
+                    st.warning("Chýba meno klienta. Pred ostrým odoslaním doplňte klienta alebo potvrďte neutrálne oslovenie.")
                 job = zarad_a_skus_kanal(
                     nahlad.channel,
                     st.session_state.get("etien_aktivny_dopyt_id") or "preview",

@@ -38,8 +38,13 @@ class PreviewHubConsistencyTests(unittest.TestCase):
         email_p = render_channel_preview("email", prazdny)
         sms_p = render_channel_preview("sms", prazdny)
         wa_p = render_channel_preview("whatsapp", prazdny)
-        for nahlad in (email_p, sms_p, wa_p):
+        self.assertTrue(email_p.text.startswith("Dobrý deň,"))
+        self.assertNotIn("Dobrý deň, neuvedené", email_p.text)
+        self.assertNotIn(f"klient: {FALLBACK_NEUVEDENE}", email_p.text)
+        self.assertNotIn("– neuvedené", email_p.subject)
+        for nahlad in (sms_p, wa_p):
             self.assertIn(f"klient: {FALLBACK_NEUVEDENE}", nahlad.text)
+        for nahlad in (email_p, sms_p, wa_p):
             self.assertIn(f"datum: {FALLBACK_NEUVEDENE}", nahlad.text)
             self.assertIn(f"suma: {FALLBACK_NEUVEDENE}", nahlad.text)
 

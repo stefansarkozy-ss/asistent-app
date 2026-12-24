@@ -2284,6 +2284,91 @@ def _obnov_bezpecny_gcal_rezim() -> None:
         pass
 
 
+def _text_bez_hashu(text: str) -> str:
+    cisty = re.sub(r"\s*payload_hash\s+\S+\.?", "", str(text or ""), flags=re.I)
+    return re.sub(r"\s{2,}", " ", cisty).strip(" .")
+
+
+def _outbox_pocty() -> dict[str, int]:
+    try:
+        from moduly.outbox_modul import zoznam_jobov
+
+        joby = zoznam_jobov(limit=200)
+    except Exception:
+        return {}
+    pocty: dict[str, int] = {}
+    for job in joby:
+        stav = str(job.get("status") or "NEZNAMY")
+        pocty[stav] = int(pocty.get(stav, 0)) + 1
+    return pocty
+
+
+def _vykresli_outbox_suhrn() -> None:
+    st.sidebar.markdown("**Outbox**")
+    pocty = _outbox_pocty()
+    if not pocty:
+        st.sidebar.caption("Fronta je prázdna.")
+        return
+    st.sidebar.caption(" · ".join(f"{stav} {pocet}" for stav, pocet in pocty.items()))
+    zlyhania = int(pocty.get("FAILED_RETRY", 0)) + int(pocty.get("DLQ", 0))
+    if zlyhania:
+        st.sidebar.markdown(
+            f'<div class="etien-sidebar-alert">Outbox: {zlyhania} zlyhaní alebo DLQ</div>',
+            unsafe_allow_html=True,
+        )
+
+
+def _vykresli_outbox_detail() -> None:
+    st.markdown("**Outbox externých akcií**")
+    try:
+        from moduly.outbox_modul import archivuj_dlq_job, requeue_dlq_job, retry_job, zoznam_jobov
+
+        outbox_joby = zoznam_jobov(limit=20)
+        if not outbox_joby:
+            st.caption("Fronta je prázdna.")
+            return
+        for job in outbox_joby:
+            kanal = str(job.get("channel") or "")
+            stav = str(job.get("status") or "")
+            pokusy = int(job.get("attempts") or 0)
+            max_pokusy = int(job.get("max_attempts") or 0)
+            st.caption(f"#{job.get('id')} · {kanal} · {stav} · pokusy {pokusy}/{max_pokusy}")
+            dovod = str(job.get("last_error") or "").strip()
+            if dovod:
+                st.caption(dovod)
+            if stav in {"FAILED_RETRY", "PENDING"}:
+                if st.button(
+                    "Skúsiť znova (Retry)",
+                    use_container_width=True,
+                    key=f"btn_outbox_retry_{job.get('id')}",
+                ):
+                    retry_job(int(job.get("id") or 0))
+                    st.rerun()
+            if stav == "DLQ":
+                st.caption("DLQ: retry limit ostáva vyčerpaný. Archivácia nič neodošle. Nový koncept vyžaduje potvrdenie.")
+                potvrd_requeue = st.checkbox(
+                    "Potvrdzujem prípravu nového konceptu z DLQ",
+                    value=False,
+                    key=f"chk_outbox_dlq_requeue_{job.get('id')}",
+                )
+                if st.button(
+                    "Archivovať DLQ",
+                    use_container_width=True,
+                    key=f"btn_outbox_dlq_archive_{job.get('id')}",
+                ):
+                    archivuj_dlq_job(int(job.get("id") or 0))
+                    st.rerun()
+                if st.button(
+                    "Pripraviť nový koncept z DLQ",
+                    use_container_width=True,
+                    key=f"btn_outbox_dlq_requeue_{job.get('id')}",
+                ):
+                    requeue_dlq_job(int(job.get("id") or 0), potvrdene_clovekom=bool(potvrd_requeue))
+                    st.rerun()
+    except Exception as exc:
+        st.caption(f"Outbox sa nepodarilo načítať: {type(exc).__name__}")
+
+
 def _nazov_git_vetvy() -> str:
     """Vráti názov aktuálnej Git vetvy. Iba čítanie, bez zápisu."""
     try:
@@ -2382,7 +2467,9 @@ def _vykresli_retazec_vysledok(vysledok: dict[str, Any] | None) -> None:
     ]
 
     rezim = str(vysledok.get("rezim") or rezim_behu(vysledok.get("simulacia") is True))
-    st.info(f"{rezim}  ·  SHA-256 {str(vysledok.get('vstup_hash') or '')[:12]}")
+    st.info(rezim)
+    with st.expander("Technický detail reťazca", expanded=False):
+        st.caption(f"SHA-256 {str(vysledok.get('vstup_hash') or '')[:12]}")
     if vysledok.get("duplicita") is True:
         st.warning(str(vysledok.get("sprava") or "Duplicitný vstup."))
     if vysledok.get("hold") is True:
@@ -2502,10 +2589,10 @@ def _vykresli_retazec_vysledok(vysledok: dict[str, Any] | None) -> None:
         )
     policy = dispecing.get("dispatch_policy") if isinstance(dispecing.get("dispatch_policy"), dict) else {}
     if policy:
-        st.caption(str(policy.get("vysvetlenie") or policy.get("dovod") or "Dispatch policy je pripravená."))
-        st.caption(
-            f"Buffer {policy.get('buffer_minut') or '—'} min · payload_hash {(str(policy.get('payload_hash') or '')[:12] or '—')}"
-        )
+        st.caption(_text_bez_hashu(str(policy.get("vysvetlenie") or policy.get("dovod") or "Dispatch policy je pripravená.")))
+        st.caption(f"Buffer {policy.get('buffer_minut') or '—'} min")
+        with st.expander("Technický detail dispečingu", expanded=False):
+            st.caption(f"payload_hash {(str(policy.get('payload_hash') or '')[:12] or '—')}")
 
 
 @st.cache_resource
@@ -2679,6 +2766,8 @@ menu_moznosti = [
     "🗺️ Dispečer (Trasy & SR/ČR)",
     "🚗 Kniha jázd (Automatická)",
     "💶 Financmajster (Ekonomika)",
+    "🛠️ Systém & Diagnostika",
+    "🧪 Laboratórium / Red-team",
 ]
 
 if NAV_MENU_KEY not in st.session_state or st.session_state[NAV_MENU_KEY] not in menu_moznosti:
@@ -2686,6 +2775,22 @@ if NAV_MENU_KEY not in st.session_state or st.session_state[NAV_MENU_KEY] not in
 
 def _on_hlavna_navigacia() -> None:
     st.session_state[NAV_DIAG_KEY] = ""
+
+
+def _otvor_system_diagnostiku() -> None:
+    st.session_state[NAV_MENU_KEY] = "🛠️ Systém & Diagnostika"
+    st.session_state[NAV_DIAG_KEY] = ""
+
+
+def _otvor_laboratorium() -> None:
+    st.session_state[NAV_MENU_KEY] = "🧪 Laboratórium / Red-team"
+    st.session_state[NAV_DIAG_KEY] = ""
+
+
+def _spat_na_system_diagnostiku() -> None:
+    st.session_state[NAV_DIAG_KEY] = ""
+    st.session_state[NAV_MENU_KEY] = "🛠️ Systém & Diagnostika"
+
 
 menu = st.sidebar.radio(
     "Pracovné sekcie:",
@@ -2695,17 +2800,22 @@ menu = st.sidebar.radio(
 )
 
 st.sidebar.markdown("---")
+_vykresli_outbox_suhrn()
 
-df_kj_side = nacitaj_knihu_jazd_df(limit=500)
-km_jazdy_spolu = float(df_kj_side["km_spolu"].sum()) if (not df_kj_side.empty and "km_spolu" in df_kj_side.columns) else 0.0
-w_status = psych_report.get("weekly", {}) if isinstance(psych_report, dict) else {}
-tyzden_h = _cislo(w_status.get("hodiny"), 0.0)
+st.sidebar.button(
+    "🛠️ Systém & Diagnostika",
+    use_container_width=True,
+    key="btn_otvor_system",
+    on_click=_otvor_system_diagnostiku,
+)
+st.sidebar.button(
+    "🧪 Laboratórium / Red-team",
+    use_container_width=True,
+    key="btn_otvor_lab",
+    on_click=_otvor_laboratorium,
+)
 
-with st.sidebar.expander("Nástroje / Diagnostika", expanded=False):
-    st.caption("Pomocné prehľady ostávajú mimo bežného dispečingu. Skryté moduly tu nič nezapisujú.")
-    git_vetva = _nazov_git_vetvy()
-    if git_vetva:
-        st.caption(f"Git vetva: {git_vetva}")
+with st.sidebar.expander("Rýchla karta", expanded=False):
     st.text_input(
         "Požiadavka / partner / skratka / trasa",
         placeholder="napr. Piešťany SI + SS 22.12.2026, SS Trnava, 15.12.2026 Brno...",
@@ -2719,84 +2829,6 @@ with st.sidebar.expander("Nástroje / Diagnostika", expanded=False):
         key="btn_vycistit_kartu_dopytu",
         on_click=_vycisti_kartu_dopytu,
     )
-    if st.button("🧬 Radar (len čítanie)", use_container_width=True, key="btn_diag_radar"):
-        st.session_state[NAV_DIAG_KEY] = "radar"
-        st.rerun()
-    if st.button("📥 Sondár (stav)", use_container_width=True, key="btn_diag_sondar"):
-        st.session_state[NAV_DIAG_KEY] = "sondar"
-        st.rerun()
-    if st.button("🗓️ Google Kalendár (stav)", use_container_width=True, key="btn_diag_gcal"):
-        st.session_state[NAV_DIAG_KEY] = "gcal"
-        st.rerun()
-    if st.button("🚨 Samooprava a anomálie", use_container_width=True, key="btn_diag_samooprava"):
-        st.session_state[NAV_DIAG_KEY] = "samooprava"
-        st.rerun()
-    if st.button("🔗 Reťazec objednávky", use_container_width=True, key="btn_diag_retazec"):
-        st.session_state[NAV_DIAG_KEY] = "retazec"
-        st.rerun()
-
-    st.markdown("**Outbox externých akcií**")
-    try:
-        from moduly.outbox_modul import retry_job, zoznam_jobov
-
-        outbox_joby = zoznam_jobov(limit=8)
-        if not outbox_joby:
-            st.caption("Fronta je prázdna.")
-        else:
-            for job in outbox_joby:
-                kanal = str(job.get("channel") or "")
-                stav = str(job.get("status") or "")
-                pokusy = int(job.get("attempts") or 0)
-                max_pokusy = int(job.get("max_attempts") or 0)
-                st.caption(f"#{job.get('id')} · {kanal} · {stav} · pokusy {pokusy}/{max_pokusy}")
-                dovod = str(job.get("last_error") or "").strip()
-                if dovod:
-                    st.caption(dovod)
-                if stav in {"FAILED_RETRY", "PENDING"}:
-                    if st.button(
-                        "Skúsiť znova (Retry)",
-                        use_container_width=True,
-                        key=f"btn_outbox_retry_{job.get('id')}",
-                    ):
-                        retry_job(int(job.get("id") or 0))
-                        st.rerun()
-    except Exception as exc:
-        st.caption(f"Outbox sa nepodarilo načítať: {type(exc).__name__}: {exc}")
-
-    st.markdown("**Štatistiky & prehľad výkonu**")
-    s_m1, s_m2 = st.columns(2)
-    s_m1.metric("Všetky dopyty", metriky.get("pocet_vsetky", 0))
-    s_m2.metric("Schválené", metriky.get("pocet_schvalene", 0))
-
-    s_m3, s_m4 = st.columns(2)
-    s_m3.metric("Obrat SR", peniaze(metriky.get("obrat_sr", 0.0), "EUR"))
-    s_m4.metric("Obrat ČR", peniaze(metriky.get("obrat_cr", 0.0), "CZK"))
-
-    s_m5, s_m6 = st.columns(2)
-    s_m5.metric("Týždeň (h)", f"{tyzden_h:g} / 32 h")
-    s_m6.metric("Kniha jázd", f"{km_jazdy_spolu:g} km")
-
-    st.markdown("**Pravidlá, režim, cenník & skratky**")
-    st.caption(
-        "Cieľ ~5 000 €/mes. (~1 250 €/týždeň, ~400 €/deň)\n\n"
-        "PO & PIA Home Office • UT–ŠT 4–10h (ideál 5–8h) • Víkend: len vzdelávanie/supervízia • "
-        "Čas na ceste, buffer, ubytovanie, cenník SR/ČR a spájanie výjazdov\n\n"
-        f"Cenník SR: {peniaze(sadzba_za_hodinu('Supervízia', 'SR'), 'EUR')}/h • "
-        f"Cenník ČR: {peniaze(sadzba_za_hodinu('Supervízia', 'ČR'), 'CZK')}/h\n\n"
-        "Skratky: SS = Skupinová supervízia, SI = Individuálna supervízia, KI = Krízová intervencia, "
-        "V = Vzdelávanie, K = Konzultácia, Iné"
-    )
-
-    st.markdown("**Nastavenia výpočtu**")
-    st.caption("Palivo, cena a spotreba sa upravujú priamo vo formulári dopytu pod výpočtom.")
-    st.selectbox(
-        "Scenár simulácie",
-        options=["ok", "piatok", "vikend", "hold", "mena"],
-        key="etien_retazec_vzor_scenar",
-    )
-
-    st.markdown("**Návrhy na vylepšenie**")
-    _vykresli_evolve_kartu(_evolve_pamet())
 
 zvuk_vynimky = st.sidebar.checkbox("🔊 Zvuk pri výnimkách / kríze", value=True)
 
@@ -2808,6 +2840,13 @@ if not MODULY_OK:
 # HLAVNÝ OBSAH PODĽA VÝBERU
 # ==========================================
 diag_view = str(st.session_state.get(NAV_DIAG_KEY) or "")
+
+if diag_view:
+    st.button(
+        "← Späť na Systém & Diagnostika",
+        key="btn_diag_spat",
+        on_click=_spat_na_system_diagnostiku,
+    )
 
 if diag_view == "samooprava":
     st.header("🚨 Akčný radar & Samooprava")
@@ -3009,6 +3048,69 @@ elif diag_view == "radar":
             st.dataframe(df_log, use_container_width=True, hide_index=True)
         else:
             st.info("Zatiaľ nie sú zapísané žiadne rozhodnutia ani potvrdené výnimky dirigenta.")
+
+elif "Systém & Diagnostika" in menu:
+    st.header("🛠️ Systém & Diagnostika")
+    st.caption("Radar, Sondár, Kalendár, samooprava a detailný Outbox ostávajú mimo bežného dispečingu.")
+    git_vetva = _nazov_git_vetvy()
+    if git_vetva:
+        st.caption(f"Git vetva: {git_vetva}")
+    d1, d2, d3, d4, d5 = st.columns(5)
+    if d1.button("🧬 Radar (len čítanie)", use_container_width=True, key="btn_diag_radar"):
+        st.session_state[NAV_DIAG_KEY] = "radar"
+        st.rerun()
+    if d2.button("📥 Sondár (stav)", use_container_width=True, key="btn_diag_sondar"):
+        st.session_state[NAV_DIAG_KEY] = "sondar"
+        st.rerun()
+    if d3.button("🗓️ Google Kalendár (stav)", use_container_width=True, key="btn_diag_gcal"):
+        st.session_state[NAV_DIAG_KEY] = "gcal"
+        st.rerun()
+    if d4.button("🚨 Samooprava a anomálie", use_container_width=True, key="btn_diag_samooprava"):
+        st.session_state[NAV_DIAG_KEY] = "samooprava"
+        st.rerun()
+    if d5.button("🔗 Reťazec objednávky", use_container_width=True, key="btn_diag_retazec"):
+        st.session_state[NAV_DIAG_KEY] = "retazec"
+        st.rerun()
+
+    _vykresli_outbox_detail()
+
+    df_kj_side = nacitaj_knihu_jazd_df(limit=500)
+    km_jazdy_spolu = float(df_kj_side["km_spolu"].sum()) if (not df_kj_side.empty and "km_spolu" in df_kj_side.columns) else 0.0
+    w_status = psych_report.get("weekly", {}) if isinstance(psych_report, dict) else {}
+    tyzden_h = _cislo(w_status.get("hodiny"), 0.0)
+    with st.expander("Štatistiky & prehľad výkonu", expanded=False):
+        s_m1, s_m2 = st.columns(2)
+        s_m1.metric("Všetky dopyty", metriky.get("pocet_vsetky", 0))
+        s_m2.metric("Schválené", metriky.get("pocet_schvalene", 0))
+        s_m3, s_m4 = st.columns(2)
+        s_m3.metric("Obrat SR", peniaze(metriky.get("obrat_sr", 0.0), "EUR"))
+        s_m4.metric("Obrat ČR", peniaze(metriky.get("obrat_cr", 0.0), "CZK"))
+        s_m5, s_m6 = st.columns(2)
+        s_m5.metric("Týždeň (h)", f"{tyzden_h:g} / 32 h")
+        s_m6.metric("Kniha jázd", f"{km_jazdy_spolu:g} km")
+
+    with st.expander("Pravidlá, režim, cenník & skratky", expanded=False):
+        st.caption(
+            "Cieľ ~5 000 €/mes. (~1 250 €/týždeň, ~400 €/deň)\n\n"
+            "PO & PIA Home Office • UT–ŠT 4–10h (ideál 5–8h) • Víkend: len vzdelávanie/supervízia • "
+            "Čas na ceste, buffer, ubytovanie, cenník SR/ČR a spájanie výjazdov\n\n"
+            f"Cenník SR: {peniaze(sadzba_za_hodinu('Supervízia', 'SR'), 'EUR')}/h • "
+            f"Cenník ČR: {peniaze(sadzba_za_hodinu('Supervízia', 'ČR'), 'CZK')}/h\n\n"
+            "Skratky: SS = Skupinová supervízia, SI = Individuálna supervízia, KI = Krízová intervencia, "
+            "V = Vzdelávanie, K = Konzultácia, Iné"
+        )
+        st.caption("Palivo, cena a spotreba sa upravujú priamo vo formulári dopytu pod výpočtom.")
+
+elif "Laboratórium" in menu:
+    st.header("🧪 Laboratórium / Red-team")
+    st.caption("Interné simulácie, red-team návrhy a korekcie. Predvolene mimo prevádzkového dispečingu.")
+    st.selectbox(
+        "Scenár simulácie",
+        options=["ok", "piatok", "vikend", "hold", "mena"],
+        key="etien_retazec_vzor_scenar",
+    )
+    st.markdown("**Návrhy na vylepšenie**")
+    _vykresli_evolve_kartu(_evolve_pamet())
 
 elif "Veliteľský mostík" in menu:
     st.markdown(
@@ -3690,7 +3792,6 @@ elif "Veliteľský mostík" in menu:
             st.session_state["calendar_etag"] = aktualny_etag
             st.session_state["dispatch_policy_vysledok"] = dispatch_vysledok
             st.markdown("**Dispečing pred zápisom**")
-            st.caption(vysvetlenie_dispatch(dispatch_vysledok))
             kolizie = ((dispatch_vysledok.get("precheck") or {}).get("kolizie") or [])
             if kolizie:
                 for kolizia in kolizie:
@@ -3698,10 +3799,12 @@ elif "Veliteľský mostík" in menu:
                         st.caption(
                             f"Kolízia: {kolizia.get('od') or '—'}–{kolizia.get('do') or '—'} · {kolizia.get('nazov') or 'Udalosť'}"
                         )
-            st.caption(
-                f"Travel buffer {dispatch_vysledok.get('buffer_minut') or '—'} min · "
-                f"ETag {(aktualny_etag or '')[:12]} · payload_hash {(aktualny_hash or '')[:12]}"
-            )
+            st.caption(_text_bez_hashu(vysvetlenie_dispatch(dispatch_vysledok)))
+            st.caption(f"Travel buffer {dispatch_vysledok.get('buffer_minut') or '—'} min")
+            with st.expander("Technický detail dispečingu", expanded=False):
+                st.caption(
+                    f"ETag {(aktualny_etag or '')[:12]} · payload_hash {(aktualny_hash or '')[:12]}"
+                )
         except Exception as exc:
             st.caption(f"Dispečing sa nepodarilo vyhodnotiť: {type(exc).__name__}")
 
