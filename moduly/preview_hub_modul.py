@@ -17,6 +17,29 @@ SMS_LIMIT = 160
 SMS_SEGMENT_GSM = 153
 SMS_LIMIT_UCS2 = 70
 SMS_SEGMENT_UCS2 = 67
+FALLBACK_NEUVEDENE = "neuvedené"
+KANONICKE_POLIA = (
+    "objednavka",
+    "klient",
+    "datum",
+    "cas_od",
+    "cas_do",
+    "casove_okno",
+    "trasa",
+    "rozsah_prace",
+    "suma",
+    "poznamka_pi_ne",
+    "telefon_e164",
+    "email",
+    "dopyt_id",
+    "vyzaduje_pi_ne",
+    "mena",
+    "poznamka",
+    "whatsapp",
+    "proaktivna",
+    "pouzit_sablonu",
+    "sablona",
+)
 
 _GSM_ZAKLAD = set(
     "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?"
@@ -110,12 +133,94 @@ def _email_ok(adresa: str) -> bool:
     return bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", adresa or ""))
 
 
-def _okno(ctx: DispatchContext) -> str:
-    od = _text(ctx.cas_od)
-    do = _text(ctx.cas_do)
+def _okno(cas_od: Any, cas_do: Any) -> str:
+    od = _text(cas_od)
+    do = _text(cas_do)
     if od and do:
         return f"{od}–{do}"
-    return od or do or "čas bude doplnený"
+    return od or do or FALLBACK_NEUVEDENE
+
+
+def _hodnota(payload: dict[str, Any], kluc: str) -> str:
+    return _text(payload.get(kluc)) or FALLBACK_NEUVEDENE
+
+
+def _state_dict(state: Any) -> dict[str, Any]:
+    if isinstance(state, DispatchContext):
+        return {
+            "objednavka": state.objednavka,
+            "klient": state.klient,
+            "datum": state.datum,
+            "cas_od": state.cas_od,
+            "cas_do": state.cas_do,
+            "trasa": state.trasa,
+            "rozsah_prace": state.rozsah_prace,
+            "suma": state.suma,
+            "poznamka_pi_ne": state.poznamka_pi_ne,
+            "telefon_e164": state.telefon_e164,
+            "email": state.email,
+            "dopyt_id": state.dopyt_id,
+            "vyzaduje_pi_ne": state.vyzaduje_pi_ne,
+            "mena": state.mena,
+            "poznamka": state.poznamka,
+        }
+    if isinstance(state, dict):
+        return dict(state)
+    return {}
+
+
+def build_inquiry_payload(state: Any) -> dict[str, Any]:
+    """Zostaví jeden kanonický slovník z formulára dopytu pre všetky kanály."""
+    data = _state_dict(state)
+    telefon = normalizuj_telefon_e164(data.get("telefon_e164") or data.get("telefon") or data.get("to_phone"))
+    datum = _datum_iso(data.get("datum") or data.get("datum_akcie"))
+    cas_od = _text(data.get("cas_od") or data.get("cas"))
+    cas_do = _text(data.get("cas_do") or data.get("koniec"))
+    pouzit_sablonu = bool(data.get("pouzit_sablonu") or data.get("sablona"))
+    sablona = _text(data.get("sablona")) or ("preview_template" if pouzit_sablonu else "")
+    payload = {
+        "objednavka": _text(data.get("objednavka") or data.get("dopyt_id")),
+        "klient": _text(data.get("klient") or data.get("partner") or data.get("miesto")),
+        "datum": datum,
+        "cas_od": cas_od,
+        "cas_do": cas_do,
+        "casove_okno": _okno(cas_od, cas_do),
+        "trasa": _text(data.get("trasa")),
+        "rozsah_prace": _text(data.get("rozsah_prace") or data.get("sluzba")),
+        "suma": _text(data.get("suma")),
+        "poznamka_pi_ne": _text(data.get("poznamka_pi_ne")),
+        "telefon_e164": telefon,
+        "email": _text(data.get("email")),
+        "dopyt_id": _text(data.get("dopyt_id")),
+        "vyzaduje_pi_ne": bool(data.get("vyzaduje_pi_ne")),
+        "mena": _text(data.get("mena") or "EUR") or "EUR",
+        "poznamka": _text(data.get("poznamka")),
+        "whatsapp": f"whatsapp:{telefon}" if telefon else "",
+        "proaktivna": bool(data.get("proaktivna", True)),
+        "pouzit_sablonu": pouzit_sablonu,
+        "sablona": sablona,
+    }
+    return payload
+
+
+def _kanonicke_riadky(payload: dict[str, Any]) -> list[str]:
+    riadky = [
+        f"klient: {_hodnota(payload, 'klient')}",
+        f"datum: {_hodnota(payload, 'datum')}",
+        f"casove_okno: {_hodnota(payload, 'casove_okno')}",
+        f"rozsah_prace: {_hodnota(payload, 'rozsah_prace')}",
+        f"trasa: {_hodnota(payload, 'trasa')}",
+        f"suma: {_hodnota(payload, 'suma')}",
+        f"email: {_hodnota(payload, 'email')}",
+        f"telefon_e164: {_hodnota(payload, 'telefon_e164')}",
+    ]
+    if _text(payload.get("objednavka")):
+        riadky.insert(0, f"objednavka: {_text(payload.get('objednavka'))}")
+    if _text(payload.get("poznamka_pi_ne")):
+        riadky.append(f"poznamka_pi_ne: {_text(payload.get('poznamka_pi_ne'))}")
+    if _text(payload.get("poznamka")):
+        riadky.append(f"poznamka: {_text(payload.get('poznamka'))}")
+    return riadky
 
 
 def _gsm_sms(text: str) -> bool:
@@ -155,146 +260,140 @@ def _whatsapp_odkaz(telefon_e164: str, text: str) -> str:
     return f"https://wa.me/{digits}?text={quote(text or '')}"
 
 
-def _riadky_kontextu(ctx: DispatchContext) -> list[str]:
-    riadky = [
-        f"Klient / miesto: {_text(ctx.klient) or 'neuvedené'}",
-        f"Dátum: {_datum_iso(ctx.datum) or 'neuvedený'}",
-        f"Časové okno: {_okno(ctx)}",
-        f"Rozsah práce: {_text(ctx.rozsah_prace) or 'neuvedený'}",
-        f"Trasa: {_text(ctx.trasa) or 'neuvedená'}",
-        f"Suma: {_text(ctx.suma) or 'neuvedená'}",
-    ]
-    if _text(ctx.objednavka):
-        riadky.insert(0, f"Objednávka: {_text(ctx.objednavka)}")
-    if _text(ctx.poznamka_pi_ne):
-        riadky.append(_text(ctx.poznamka_pi_ne))
-    if _text(ctx.poznamka):
-        riadky.append(f"Poznámka: {_text(ctx.poznamka)}")
-    return riadky
-
-
-def _spolocne_upozornenia(ctx: DispatchContext) -> list[str]:
+def _spolocne_upozornenia(payload: dict[str, Any]) -> list[str]:
     upozornenia: list[str] = []
-    if not _text(ctx.klient):
+    if not _text(payload.get("klient")):
         upozornenia.append("Chýba klient alebo miesto. Náhľad ostáva dostupný.")
-    if not _datum_iso(ctx.datum):
+    if not _text(payload.get("datum")):
         upozornenia.append("Chýba dátum akcie. Náhľad ostáva dostupný.")
-    datum_txt = _datum_iso(ctx.datum)
-    potrebuje_pi_ne = bool(ctx.vyzaduje_pi_ne) or _je_pi_ne(datum_txt)
-    if potrebuje_pi_ne and not _text(ctx.poznamka_pi_ne):
+    datum_txt = _text(payload.get("datum"))
+    potrebuje_pi_ne = bool(payload.get("vyzaduje_pi_ne")) or _je_pi_ne(datum_txt)
+    if potrebuje_pi_ne and not _text(payload.get("poznamka_pi_ne")):
         upozornenia.append("Pi–Ne termín ešte nemá poznámku o schválení. Náhľad sa vykreslí aj bez nej.")
     return upozornenia
 
 
-def _email_preview(ctx: DispatchContext) -> ChannelPreview:
-    predmet = (
-        f"Potvrdenie termínu {_datum_iso(ctx.datum) or ''} – {_text(ctx.klient) or 'klient'}".strip(" –")
-    )
-    telo = "\n".join(
+def _whatsapp_sablona(payload: dict[str, Any]) -> str:
+    return "\n".join(
         [
-            f"Dobrý deň{', ' + _text(ctx.klient) if _text(ctx.klient) else ''},",
-            "",
-            "posielam náhľad potvrdenia termínu:",
-            *_riadky_kontextu(ctx),
-            "",
-            "Prosím o krátke potvrdenie.",
-            "",
-            "S pozdravom",
+            f"sablona: {_hodnota(payload, 'sablona')}",
+            "proaktivna: true",
+            *_kanonicke_riadky(payload),
+            f"whatsapp: {_hodnota(payload, 'whatsapp')}",
         ]
     )
-    html_riadky = "".join(f"<li>{html.escape(r)}</li>" for r in _riadky_kontextu(ctx))
-    html_telo = (
-        "<div>"
-        f"<p>Dobrý deň{html.escape(', ' + _text(ctx.klient) if _text(ctx.klient) else '')},</p>"
-        "<p>posielam náhľad potvrdenia termínu:</p>"
-        f"<ul>{html_riadky}</ul>"
-        "<p>Prosím o krátke potvrdenie.</p>"
-        "<p>S pozdravom</p>"
-        "</div>"
-    )
-    warnings = _spolocne_upozornenia(ctx)
-    email = _text(ctx.email)
-    if not email:
-        warnings.append("Chýba e-mail klienta. Náhľad ostáva dostupný, odoslanie sa nespúšťa.")
-    elif not _email_ok(email):
-        warnings.append("E-mail nemá očakávaný tvar. Náhľad ostáva dostupný.")
-    return ChannelPreview(
-        channel="email",
-        title="E-mail",
-        subject=predmet,
-        text=telo,
-        html=html_telo,
-        warnings=warnings,
-        meta={"email": email, "odosielanie": False},
-        copy_text=f"Predmet: {predmet}\n\n{telo}",
-        ready=True,
-    )
 
 
-def _sms_preview(ctx: DispatchContext) -> ChannelPreview:
-    jadro = (
-        f"{_datum_iso(ctx.datum) or 'dátum?'} {_okno(ctx)} "
-        f"{_text(ctx.klient) or 'klient'} {_text(ctx.rozsah_prace) or ''} {_text(ctx.suma) or ''}"
-    ).strip()
-    if _text(ctx.poznamka_pi_ne):
-        jadro = f"{jadro} | Pi-Ne schválené"
-    info = sms_segmenty(jadro)
-    warnings = _spolocne_upozornenia(ctx)
-    telefon = normalizuj_telefon_e164(ctx.telefon_e164)
-    if not telefon:
-        warnings.append("Chýba telefón v tvare E.164. SMS náhľad ostáva dostupný.")
-    if info["prekrocene_160"]:
-        warnings.append(
-            f"SMS má {info['dlzka']} znakov, čo je viac ako 160. "
-            f"Počet segmentov: {info['segmenty']} ({info['kodovanie']})."
+def render_channel_preview(
+    channel: str,
+    payload: dict[str, Any] | None,
+    template_mode: str | None = None,
+) -> ChannelPreview:
+    """Vykreslí náhľad jedného kanála z kanonického payloadu."""
+    kanal = str(channel or "").strip().lower()
+    data = payload if isinstance(payload, dict) and "casove_okno" in payload else build_inquiry_payload(payload)
+    riadky = _kanonicke_riadky(data)
+    warnings = _spolocne_upozornenia(data)
+    rezim_sablony = str(template_mode or "").strip().lower()
+
+    if kanal == "email":
+        predmet = f"Potvrdenie termínu {_hodnota(data, 'datum')} – {_hodnota(data, 'klient')}"
+        telo = "\n".join(
+            [
+                f"Dobrý deň, {_hodnota(data, 'klient')},",
+                "",
+                "posielam náhľad potvrdenia termínu:",
+                *riadky,
+                "",
+                "Prosím o krátke potvrdenie.",
+                "",
+                "S pozdravom",
+            ]
         )
-    else:
-        warnings.append(
-            f"SMS má {info['dlzka']} / 160 znakov, segmenty: {info['segmenty']} ({info['kodovanie']})."
+        html_riadky = "".join(f"<li>{html.escape(r)}</li>" for r in riadky)
+        html_telo = (
+            "<div>"
+            f"<p>Dobrý deň, {html.escape(_hodnota(data, 'klient'))},</p>"
+            "<p>posielam náhľad potvrdenia termínu:</p>"
+            f"<ul>{html_riadky}</ul>"
+            "<p>Prosím o krátke potvrdenie.</p>"
+            "<p>S pozdravom</p>"
+            "</div>"
         )
-    return ChannelPreview(
-        channel="sms",
-        title="SMS",
-        text=jadro,
-        warnings=warnings,
-        meta={**info, "telefon_e164": telefon, "odosielanie": False},
-        copy_text=jadro,
-        ready=True,
-    )
+        email = _text(data.get("email"))
+        if not email:
+            warnings.append("Chýba e-mail klienta. Náhľad ostáva dostupný, odoslanie sa nespúšťa.")
+        elif not _email_ok(email):
+            warnings.append("E-mail nemá očakávaný tvar. Náhľad ostáva dostupný.")
+        return ChannelPreview(
+            channel="email",
+            title="E-mail",
+            subject=predmet,
+            text=telo,
+            html=html_telo,
+            warnings=warnings,
+            meta={"email": email, "payload": data, "odosielanie": False},
+            copy_text=f"Predmet: {predmet}\n\n{telo}",
+            ready=True,
+        )
 
+    if kanal == "sms":
+        jadro = " | ".join(riadky)
+        info = sms_segmenty(jadro)
+        if not _text(data.get("telefon_e164")):
+            warnings.append("Chýba telefón v tvare E.164. SMS náhľad ostáva dostupný.")
+        if info["prekrocene_160"]:
+            warnings.append(
+                f"SMS má {info['dlzka']} znakov, čo je viac ako 160. "
+                f"Počet segmentov: {info['segmenty']} ({info['kodovanie']})."
+            )
+        else:
+            warnings.append(
+                f"SMS má {info['dlzka']} / 160 znakov, segmenty: {info['segmenty']} ({info['kodovanie']})."
+            )
+        return ChannelPreview(
+            channel="sms",
+            title="SMS",
+            text=jadro,
+            warnings=warnings,
+            meta={**info, "telefon_e164": _text(data.get("telefon_e164")), "payload": data, "odosielanie": False},
+            copy_text=jadro,
+            ready=True,
+        )
 
-def _whatsapp_preview(ctx: DispatchContext) -> ChannelPreview:
-    telo = "\n".join(
-        [
-            "Dobrý deň,",
-            "posielam náhľad termínu:",
-            *_riadky_kontextu(ctx),
-        ]
-    )
-    warnings = _spolocne_upozornenia(ctx)
-    telefon = normalizuj_telefon_e164(ctx.telefon_e164)
-    odkaz = _whatsapp_odkaz(telefon, telo) if telefon else ""
-    if not telefon:
-        warnings.append("Chýba telefón, preto sa WhatsApp odkaz nevytvoril. Text náhľadu ostáva dostupný.")
-    return ChannelPreview(
-        channel="whatsapp",
-        title="WhatsApp",
-        text=telo,
-        warnings=warnings,
-        meta={"telefon_e164": telefon, "wa_url": odkaz, "odosielanie": False},
-        copy_text=telo if not odkaz else f"{telo}\n\n{odkaz}",
-        ready=True,
-    )
+    if kanal == "whatsapp":
+        pouzit_sablonu = rezim_sablony in {"sablona", "template", "schvalena"} or bool(data.get("pouzit_sablonu"))
+        telo = _whatsapp_sablona(data) if pouzit_sablonu else "\n".join(["Dobrý deň,", "posielam náhľad termínu:", *riadky])
+        telefon = _text(data.get("telefon_e164"))
+        odkaz = _whatsapp_odkaz(telefon, telo) if telefon else ""
+        if not telefon:
+            warnings.append("Chýba telefón, preto sa WhatsApp odkaz nevytvoril. Text náhľadu ostáva dostupný.")
+        if data.get("proaktivna") and not pouzit_sablonu:
+            warnings.append("Proaktívne WhatsApp odoslanie vyžaduje schválenú šablónu.")
+        return ChannelPreview(
+            channel="whatsapp",
+            title="WhatsApp",
+            text=telo,
+            warnings=warnings,
+            meta={
+                "telefon_e164": telefon,
+                "whatsapp": _text(data.get("whatsapp")),
+                "wa_url": odkaz,
+                "sablona": _text(data.get("sablona")),
+                "pouzit_sablonu": pouzit_sablonu,
+                "proaktivna": bool(data.get("proaktivna")),
+                "payload": data,
+                "odosielanie": False,
+            },
+            copy_text=telo if not odkaz else f"{telo}\n\n{odkaz}",
+            ready=True,
+        )
 
-
-def _report_preview(ctx: DispatchContext) -> ChannelPreview:
     telo = "\n".join(
         [
             "Interný prehľad pre dispečing / účtovný podklad",
-            f"Dopyt: {_text(ctx.dopyt_id) or 'ešte neuložený'}",
-            *_riadky_kontextu(ctx),
-            f"E-mail: {_text(ctx.email) or 'neuvedený'}",
-            f"Telefón: {normalizuj_telefon_e164(ctx.telefon_e164) or _text(ctx.telefon_e164) or 'neuvedený'}",
+            f"dopyt_id: {_hodnota(data, 'dopyt_id')}",
+            *riadky,
             "Stav: náhľad pred odoslaním, bez automatického odoslania.",
         ]
     )
@@ -302,28 +401,21 @@ def _report_preview(ctx: DispatchContext) -> ChannelPreview:
         channel="report",
         title="Report",
         text=telo,
-        warnings=_spolocne_upozornenia(ctx),
-        meta={"odosielanie": False},
+        warnings=warnings,
+        meta={"payload": data, "odosielanie": False},
         copy_text=telo,
         ready=True,
     )
 
 
 def build_channel_previews(ctx: DispatchContext | dict[str, Any] | None) -> dict[str, ChannelPreview]:
-    if isinstance(ctx, DispatchContext):
-        kontext = ctx
-    elif isinstance(ctx, dict):
-        povolene = {f.name for f in DispatchContext.__dataclass_fields__.values()}
-        kontext = DispatchContext(**{k: v for k, v in ctx.items() if k in povolene})
-    else:
-        kontext = DispatchContext()
-    kontext.telefon_e164 = normalizuj_telefon_e164(kontext.telefon_e164) or _text(kontext.telefon_e164)
-    kontext.datum = _datum_iso(kontext.datum)
+    payload = build_inquiry_payload(ctx)
+    wa_mode = "sablona" if payload.get("pouzit_sablonu") else None
     return {
-        "email": _email_preview(kontext),
-        "sms": _sms_preview(kontext),
-        "whatsapp": _whatsapp_preview(kontext),
-        "report": _report_preview(kontext),
+        "email": render_channel_preview("email", payload),
+        "sms": render_channel_preview("sms", payload),
+        "whatsapp": render_channel_preview("whatsapp", payload, template_mode=wa_mode),
+        "report": render_channel_preview("report", payload),
     }
 
 
@@ -364,7 +456,26 @@ def render_preview_hub(ctx: DispatchContext | dict[str, Any] | None) -> dict[str
         st.text_input("Telefón klienta", key=PREVIEW_TEL_KEY, placeholder="+4219…")
     kontext.email = _text(st.session_state.get(PREVIEW_EMAIL_KEY) or kontext.email)
     kontext.telefon_e164 = _text(st.session_state.get(PREVIEW_TEL_KEY) or kontext.telefon_e164)
-    nahlady = build_channel_previews(kontext)
+    payload = build_inquiry_payload(
+        {
+            **_state_dict(kontext),
+            "email": kontext.email,
+            "telefon_e164": kontext.telefon_e164,
+            "pouzit_sablonu": bool(wa_sablona),
+            "sablona": "preview_template" if wa_sablona else "",
+            "proaktivna": True,
+        }
+    )
+    nahlady = {
+        "email": render_channel_preview("email", payload),
+        "sms": render_channel_preview("sms", payload),
+        "whatsapp": render_channel_preview(
+            "whatsapp",
+            payload,
+            template_mode="sablona" if payload.get("pouzit_sablonu") else None,
+        ),
+        "report": render_channel_preview("report", payload),
+    }
     stav = st.session_state.get(PREVIEW_STAV_KEY)
     if not isinstance(stav, dict):
         stav = {}
@@ -374,16 +485,16 @@ def render_preview_hub(ctx: DispatchContext | dict[str, Any] | None) -> dict[str
         ["E-mail (Text / HTML)", "SMS", "WhatsApp", "Report"]
     )
     with tab_mail:
-        _vykresli_kanal(st, nahlady["email"], stav, ukaz_html=True, rezim_ui=rezim_ui, potvrdene=potvrdene, kontext=kontext)
+        _vykresli_kanal(st, nahlady["email"], stav, ukaz_html=True, rezim_ui=rezim_ui, potvrdene=potvrdene, payload=payload)
     with tab_sms:
-        _vykresli_kanal(st, nahlady["sms"], stav, ukaz_html=False, rezim_ui=rezim_ui, potvrdene=potvrdene, kontext=kontext)
+        _vykresli_kanal(st, nahlady["sms"], stav, ukaz_html=False, rezim_ui=rezim_ui, potvrdene=potvrdene, payload=payload)
     with tab_wa:
-        _vykresli_kanal(st, nahlady["whatsapp"], stav, ukaz_html=False, rezim_ui=rezim_ui, potvrdene=potvrdene, kontext=kontext)
+        _vykresli_kanal(st, nahlady["whatsapp"], stav, ukaz_html=False, rezim_ui=rezim_ui, potvrdene=potvrdene, payload=payload)
         odkaz = str((nahlady["whatsapp"].meta or {}).get("wa_url") or "")
         if odkaz:
             st.caption(odkaz)
     with tab_rep:
-        _vykresli_kanal(st, nahlady["report"], stav, ukaz_html=False, rezim_ui=rezim_ui, potvrdene=False, kontext=kontext)
+        _vykresli_kanal(st, nahlady["report"], stav, ukaz_html=False, rezim_ui=rezim_ui, potvrdene=False, payload=payload)
     return nahlady
 
 
@@ -395,7 +506,7 @@ def _vykresli_kanal(
     ukaz_html: bool,
     rezim_ui: str = "Koncept / Dry-run",
     potvrdene: bool = False,
-    kontext: DispatchContext | None = None,
+    payload: dict[str, Any] | None = None,
 ) -> None:
     for warning in nahlad.warnings:
         st.caption(warning)
@@ -427,28 +538,28 @@ def _vykresli_kanal(
                 from moduly.connectors_modul import zarad_a_skus_kanal
 
                 live = rezim_ui == "Odoslať (vyžaduje potvrdenie)"
-                ctx = kontext if isinstance(kontext, DispatchContext) else DispatchContext()
-                telefon_e164 = normalizuj_telefon_e164(ctx.telefon_e164)
+                data = payload if isinstance(payload, dict) else build_inquiry_payload(payload)
                 job = zarad_a_skus_kanal(
                     nahlad.channel,
                     st.session_state.get("etien_aktivny_dopyt_id") or "preview",
                     {
+                        **data,
                         "subject": nahlad.subject,
                         "text": nahlad.text,
                         "html": nahlad.html,
                         "copy_text": nahlad.copy_text,
-                        "to": ctx.email,
-                        "email": ctx.email,
-                        "telefon": telefon_e164 or ctx.telefon_e164,
-                        "whatsapp": f"whatsapp:{telefon_e164}" if telefon_e164 else "",
+                        "to": data.get("email") if nahlad.channel == "email" else data.get("whatsapp") or data.get("telefon_e164"),
+                        "email": data.get("email"),
+                        "telefon": data.get("telefon_e164"),
+                        "whatsapp": data.get("whatsapp"),
                         "proaktivna": nahlad.channel == "whatsapp",
-                        "pouzit_sablonu": bool(st.session_state.get("preview_whatsapp_sablona")),
-                        "sablona": "preview_template" if st.session_state.get("preview_whatsapp_sablona") else "",
-                        "partner": ctx.klient,
-                        "miesto": ctx.klient,
-                        "datum": ctx.datum,
-                        "cas": ctx.cas_od,
-                        "koniec": ctx.cas_do,
+                        "pouzit_sablonu": bool(data.get("pouzit_sablonu")),
+                        "sablona": data.get("sablona") or "",
+                        "partner": data.get("klient"),
+                        "miesto": data.get("klient"),
+                        "datum": data.get("datum"),
+                        "cas": data.get("cas_od"),
+                        "koniec": data.get("cas_do"),
                     },
                     rezim="live" if live else "draft",
                     potvrdene_clovekom=bool(potvrdene) if live else False,
