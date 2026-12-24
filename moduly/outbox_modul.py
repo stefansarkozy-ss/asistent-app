@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 
 KANALY = ("gcal", "email", "sms", "whatsapp")
-STAVY = ("PENDING", "SENT", "FAILED_RETRY", "PARKED", "DLQ")
+STAVY = ("PENDING", "SENT", "FAILED_RETRY", "PARKED", "DLQ", "ARCHIVED")
 PREDVOLENE_MAX_POKUSY = 5
 PREDVOLENY_LOCK_TTL_S = 30
 PREDVOLENY_TIMEOUT_S = 20
@@ -48,6 +48,8 @@ POVOLENE_SECRET_ENV = frozenset(
         "SMTP_USER",
         "ETIEN_SMTP_PASSWORD",
         "SMTP_PASSWORD",
+        "SMTP_PASS",
+        "ETIEN_SMTP_PASS",
         "ETIEN_SMTP_FROM",
         "SMTP_FROM",
         "ETIEN_GCAL_CALENDAR_ID",
@@ -750,7 +752,7 @@ def spracuj_job(
     if job.get("status") == "SENT":
         job["ok"] = True
         return job
-    if job.get("status") == "DLQ":
+    if job.get("status") in {"DLQ", "ARCHIVED"}:
         job["ok"] = False
         return job
 
@@ -854,6 +856,7 @@ def retry_job(
     odosielatel: Odosielatel | None = None,
     db_path: str | None = None,
 ) -> dict[str, Any]:
+    """Retry platí len pre PENDING a FAILED_RETRY. DLQ limit pokusov ostáva vyčerpaný."""
     job = najdi_job(job_id, db_path)
     if job is None:
         return {"ok": False, "status": "PARKED", "last_error": f"Outbox job #{job_id} neexistuje."}
@@ -861,6 +864,118 @@ def retry_job(
         job["ok"] = job.get("status") == "SENT"
         return job
     return spracuj_job(job_id, odosielatel=odosielatel, db_path=db_path)
+
+
+def archivuj_dlq_job(
+    job_id: int,
+    *,
+    db_path: str | None = None,
+) -> dict[str, Any]:
+    """
+    Bezpečne uzavrie starý DLQ záznam. Pokusy ostávajú, odoslanie sa nespúšťa.
+    Postup: retry_job DLQ nespúšťa; archivácia nič neodošle; re-queue vyžaduje
+    potvrdenie človekom a pripraví nový PARKED koncept bez resetu starého limitu.
+    """
+    job = najdi_job(job_id, db_path)
+    if job is None:
+        return {"ok": False, "status": "PARKED", "last_error": f"Outbox job #{job_id} neexistuje."}
+    if job.get("status") == "ARCHIVED":
+        job["ok"] = True
+        return job
+    if job.get("status") != "DLQ":
+        job["ok"] = False
+        job["last_error"] = "Archivovať možno len záznam v stave DLQ."
+        return job
+    job = _aktualizuj_job(
+        int(job_id),
+        status="ARCHIVED",
+        attempts=int(job.get("attempts") or 0),
+        last_error=maskuj_citlive(str(job.get("last_error") or "DLQ záznam bol archivovaný.")),
+        db_path=db_path,
+    )
+    job["ok"] = True
+    _zapis_audit(
+        {
+            "event": "dlq_archive",
+            "job_id": int(job_id),
+            "correlation_id": job.get("correlation_id"),
+            "attempts": int(job.get("attempts") or 0),
+        },
+        db_path,
+    )
+    return job
+
+
+def requeue_dlq_job(
+    job_id: int,
+    *,
+    potvrdene_clovekom: bool = False,
+    db_path: str | None = None,
+) -> dict[str, Any]:
+    """
+    Pripraví nový koncept z DLQ. Vyžaduje ľudské potvrdenie.
+    Pôvodný job ostane s vyčerpanými pokusmi a archivuje sa.
+    Nový záznam je PARKED koncept, bez odoslania a bez resetu starého limitu.
+    """
+    job = najdi_job(job_id, db_path)
+    if job is None:
+        return {"ok": False, "status": "PARKED", "last_error": f"Outbox job #{job_id} neexistuje."}
+    if job.get("status") != "DLQ":
+        job["ok"] = False
+        job["last_error"] = "Znova pripraviť možno len záznam v stave DLQ."
+        return job
+    if potvrdene_clovekom is not True:
+        job["ok"] = False
+        job["last_error"] = "Re-queue z DLQ vyžaduje potvrdenie človekom."
+        return job
+
+    povodny_payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
+    telo = dict(povodny_payload)
+    telo.pop("correlation_id", None)
+    telo["requeue_of"] = int(job_id)
+    telo["draft"] = True
+    telo["odosielanie"] = False
+    telo["rezim"] = "draft"
+    telo["dry_run"] = True
+    telo["potvrdene_clovekom"] = False
+    telo["gcal_write_enabled"] = False
+    telo["schvalene_clovekom"] = False
+    kanal = str(job.get("channel") or "").strip().lower()
+    entity = f"{job.get('entity_id') or 'dlq'}#requeue-{job_id}"
+    if kanal in KANALY_KONCEPT:
+        novy = queue_channel_draft(
+            kanal,
+            entity,
+            telo,
+            db_path=db_path,
+            last_error="DLQ re-queue: nový koncept čaká na náhľad a potvrdenie človekom.",
+        )
+    else:
+        novy = zarad_job(kanal, entity, telo, db_path=db_path)
+        novy = _aktualizuj_job(
+            int(novy["id"]),
+            status="PARKED",
+            attempts=0,
+            last_error="DLQ re-queue: nový koncept čaká na náhľad a potvrdenie človekom.",
+            db_path=db_path,
+        )
+        novy["ok"] = True
+        novy["draft"] = True
+    archiv = archivuj_dlq_job(int(job_id), db_path=db_path)
+    novy["povodny_job_id"] = int(job_id)
+    novy["povodny_status"] = archiv.get("status")
+    novy["povodne_attempts"] = int(job.get("attempts") or 0)
+    _zapis_audit(
+        {
+            "event": "dlq_requeue",
+            "job_id": int(job_id),
+            "novy_job_id": novy.get("id"),
+            "correlation_id": novy.get("correlation_id"),
+            "potvrdene_clovekom": True,
+        },
+        db_path,
+    )
+    return novy
 
 
 def zarad_a_skus_gcal(

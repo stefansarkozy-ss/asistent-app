@@ -7,10 +7,12 @@ import unittest
 from datetime import datetime, timedelta
 
 from moduly.outbox_modul import (
+    archivuj_dlq_job,
     claim_job,
     make_idempotency_key,
     najdi_job,
     release_job,
+    requeue_dlq_job,
     retry_job,
     spracuj_job,
     uvolni_stale_locky,
@@ -81,6 +83,53 @@ class OutboxRuntimeTests(unittest.TestCase):
         retry = retry_job(int(job["id"]), odosielatel=zlyhaj, db_path=self.db_path)
         self.assertEqual(retry.get("status"), "DLQ")
         self.assertEqual(najdi_job(int(job["id"]), db_path=self.db_path).get("status"), "DLQ")
+
+    def test_dlq_requeue_vyzaduje_potvrdenie_a_nemeni_limit(self) -> None:
+        job = zarad_job(
+            "email",
+            "inq-dlq-requeue",
+            {"to": "a@example.com", "text": "dlq"},
+            max_attempts=1,
+            db_path=self.db_path,
+        )
+
+        def zlyhaj(_job):
+            return {"ok": False, "status": "FAILED_RETRY", "message": "siet timeout"}
+
+        spracuj_job(int(job["id"]), odosielatel=zlyhaj, db_path=self.db_path)
+        bez_potvrdenia = requeue_dlq_job(int(job["id"]), potvrdene_clovekom=False, db_path=self.db_path)
+        self.assertEqual(bez_potvrdenia.get("status"), "DLQ")
+        self.assertIn("potvrdenie", str(bez_potvrdenia.get("last_error") or "").lower())
+        novy = requeue_dlq_job(int(job["id"]), potvrdene_clovekom=True, db_path=self.db_path)
+        self.assertEqual(novy.get("status"), "PARKED")
+        self.assertTrue(novy.get("draft") or (novy.get("payload") or {}).get("draft"))
+        self.assertNotEqual(novy.get("id"), job.get("id"))
+        povodny = najdi_job(int(job["id"]), db_path=self.db_path)
+        self.assertEqual(povodny.get("status"), "ARCHIVED")
+        self.assertEqual(int(povodny.get("attempts") or 0), 1)
+        retry_povodny = retry_job(int(job["id"]), odosielatel=zlyhaj, db_path=self.db_path)
+        self.assertEqual(retry_povodny.get("status"), "ARCHIVED")
+        retry_novy = retry_job(int(novy["id"]), odosielatel=zlyhaj, db_path=self.db_path)
+        self.assertEqual(retry_novy.get("status"), "PARKED")
+
+    def test_dlq_archivacia_neodosiela(self) -> None:
+        job = zarad_job(
+            "sms",
+            "inq-dlq-archive",
+            {"telefon": "+421901123456", "text": "x"},
+            max_attempts=1,
+            db_path=self.db_path,
+        )
+
+        def zlyhaj(_job):
+            return {"ok": False, "status": "FAILED_RETRY", "message": "siet timeout"}
+
+        spracuj_job(int(job["id"]), odosielatel=zlyhaj, db_path=self.db_path)
+        archiv = archivuj_dlq_job(int(job["id"]), db_path=self.db_path)
+        self.assertEqual(archiv.get("status"), "ARCHIVED")
+        self.assertEqual(int(archiv.get("attempts") or 0), 1)
+        znova = spracuj_job(int(job["id"]), odosielatel=zlyhaj, db_path=self.db_path)
+        self.assertEqual(znova.get("status"), "ARCHIVED")
 
     def test_backoff_jitter_v_rozsahu(self) -> None:
         hodnota = vypocitaj_backoff(3, zaklad_s=0.5, strop_s=30.0, jitter=True)

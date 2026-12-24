@@ -87,7 +87,7 @@ def nacitaj_konfiguraciu() -> dict[str, Any]:
         port = int(port_raw)
     except ValueError:
         port = 587
-    heslo_nastavene = bool(_env("ETIEN_SMTP_PASS", "ETIEN_SMTP_PASSWORD", "SMTP_PASS", "EMAIL_APP_PASS"))
+    heslo_nastavene = bool(_env("ETIEN_SMTP_PASS", "ETIEN_SMTP_PASSWORD", "SMTP_PASS", "SMTP_PASSWORD", "EMAIL_APP_PASS"))
     return {
         "smtp_host_nastaveny": bool(host),
         "smtp_user_nastaveny": bool(user),
@@ -158,7 +158,7 @@ def _smtp_nastavenie() -> dict[str, Any]:
         "host": _env("ETIEN_SMTP_HOST", "SMTP_HOST"),
         "port": int(cfg["smtp_port"]),
         "user": _env("ETIEN_SMTP_USER", "SMTP_USER", "ETIEN_IMAP_USER", "EMAIL_USER"),
-        "password": _env("ETIEN_SMTP_PASS", "ETIEN_SMTP_PASSWORD", "SMTP_PASS", "EMAIL_APP_PASS"),
+        "password": _env("ETIEN_SMTP_PASS", "ETIEN_SMTP_PASSWORD", "SMTP_PASS", "SMTP_PASSWORD", "EMAIL_APP_PASS"),
         "from_addr": _env("ETIEN_SMTP_FROM", "SMTP_FROM", "ETIEN_SMTP_USER", "EMAIL_USER"),
         "tls": bool(cfg["smtp_tls"]),
         "pripravene": bool(cfg["email_live_pripraveny"]),
