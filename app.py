@@ -2496,8 +2496,15 @@ def _vykresli_retazec_vysledok(vysledok: dict[str, Any] | None) -> None:
                 "validacia": validacia,
                 "vyuctovanie": vyuctovanie,
                 "dispecing": dispecing,
+                "dispatch_policy": dispecing.get("dispatch_policy") if isinstance(dispecing, dict) else {},
                 "kroky": kroky,
             }
+        )
+    policy = dispecing.get("dispatch_policy") if isinstance(dispecing.get("dispatch_policy"), dict) else {}
+    if policy:
+        st.caption(str(policy.get("vysvetlenie") or policy.get("dovod") or "Dispatch policy je pripravená."))
+        st.caption(
+            f"Buffer {policy.get('buffer_minut') or '—'} min · payload_hash {(str(policy.get('payload_hash') or '')[:12] or '—')}"
         )
 
 
@@ -3029,6 +3036,11 @@ elif "Veliteľský mostík" in menu:
                 gap="small",
                 wrap=True,
             )
+            q_hladaj = st.text_input(
+                "Hľadať záznam",
+                key="q_search_text",
+                placeholder="Miesto, služba, dátum… (bez diakritiky)",
+            )
             if pocet_novych > 0:
                 q_title.markdown(
                     f'<div class="db-query-title"><span class="db-query-badge db-query-badge-alert">Databázový dopyt · {pocet_novych}</span></div>',
@@ -3055,13 +3067,28 @@ elif "Veliteľský mostík" in menu:
             )
 
         if nacitat:
-            st.session_state["db_query_df"] = _bezpecne_volaj_dirigenta(
-                neuro,
-                "query_dopyty_db",
-                pd.DataFrame(),
-                filter_stav=stav_filter,
-                limit=int(limit_rows),
-            )
+            try:
+                from moduly.search_index_modul import nacitaj_pre_ui
+
+                hladanie = nacitaj_pre_ui(
+                    str(q_hladaj or ""),
+                    filter_stav=stav_filter,
+                    limit=int(limit_rows),
+                )
+                st.session_state["db_query_df"] = pd.DataFrame(hladanie.get("vysledky") or [])
+                st.session_state["db_query_index_stav"] = str(hladanie.get("popis") or "")
+            except Exception:
+                st.session_state["db_query_df"] = _bezpecne_volaj_dirigenta(
+                    neuro,
+                    "query_dopyty_db",
+                    pd.DataFrame(),
+                    filter_stav=stav_filter,
+                    limit=int(limit_rows),
+                )
+                st.session_state["db_query_index_stav"] = "Index: fallback cez pôvodný výpis."
+        index_stav = str(st.session_state.get("db_query_index_stav") or "").strip()
+        if index_stav:
+            st.caption(index_stav)
         df_q = st.session_state.get("db_query_df")
         if isinstance(df_q, pd.DataFrame) and not df_q.empty:
             st.dataframe(df_q, use_container_width=True, hide_index=True)
@@ -3089,13 +3116,24 @@ elif "Veliteľský mostík" in menu:
                         f"Dopyt #{vybrane_id} mení stav v databáze. Rozpracovaná karta ostáva."
                     )
                     if _bezpecne_volaj_dirigenta(neuro, "update_dopyt_stav_db", False, vybrane_id, novy_stav):
-                        st.session_state["db_query_df"] = _bezpecne_volaj_dirigenta(
-                            neuro,
-                            "query_dopyty_db",
-                            pd.DataFrame(),
-                            filter_stav=stav_filter,
-                            limit=int(limit_rows),
-                        )
+                        try:
+                            from moduly.search_index_modul import nacitaj_pre_ui
+
+                            hladanie = nacitaj_pre_ui(
+                                str(st.session_state.get("q_search_text") or ""),
+                                filter_stav=stav_filter,
+                                limit=int(limit_rows),
+                            )
+                            st.session_state["db_query_df"] = pd.DataFrame(hladanie.get("vysledky") or [])
+                            st.session_state["db_query_index_stav"] = str(hladanie.get("popis") or "")
+                        except Exception:
+                            st.session_state["db_query_df"] = _bezpecne_volaj_dirigenta(
+                                neuro,
+                                "query_dopyty_db",
+                                pd.DataFrame(),
+                                filter_stav=stav_filter,
+                                limit=int(limit_rows),
+                            )
                         osviez_dirigent_cache()
                         st.rerun()
                     else:
@@ -3117,13 +3155,24 @@ elif "Veliteľský mostík" in menu:
                         f"Dopyt #{vybrane_id} sa maže z databázy. Rozpracovaná karta ostáva."
                     )
                     if _bezpecne_volaj_dirigenta(neuro, "delete_dopyt_db", False, vybrane_id):
-                        st.session_state["db_query_df"] = _bezpecne_volaj_dirigenta(
-                            neuro,
-                            "query_dopyty_db",
-                            pd.DataFrame(),
-                            filter_stav=stav_filter,
-                            limit=int(limit_rows),
-                        )
+                        try:
+                            from moduly.search_index_modul import nacitaj_pre_ui
+
+                            hladanie = nacitaj_pre_ui(
+                                str(st.session_state.get("q_search_text") or ""),
+                                filter_stav=stav_filter,
+                                limit=int(limit_rows),
+                            )
+                            st.session_state["db_query_df"] = pd.DataFrame(hladanie.get("vysledky") or [])
+                            st.session_state["db_query_index_stav"] = str(hladanie.get("popis") or "")
+                        except Exception:
+                            st.session_state["db_query_df"] = _bezpecne_volaj_dirigenta(
+                                neuro,
+                                "query_dopyty_db",
+                                pd.DataFrame(),
+                                filter_stav=stav_filter,
+                                limit=int(limit_rows),
+                            )
                         osviez_dirigent_cache()
                         st.rerun()
                     else:
@@ -3593,6 +3642,69 @@ elif "Veliteľský mostík" in menu:
         except Exception as exc:
             st.caption(f"Náhľady pred odoslaním sa nepodarilo vykresliť: {type(exc).__name__}: {exc}")
 
+        try:
+            from moduly.calendar_guard_modul import vypocitaj_etag
+            from moduly.dispatch_policy_modul import vyhodnot_pre_nahlad, vysvetlenie_dispatch
+            from moduly.preview_hub_modul import PREVIEW_HASH_KEY, build_inquiry_payload, payload_hash
+
+            nahlad_payload = build_inquiry_payload(
+                {
+                    "dopyt_id": st.session_state.get(AKTIVNY_DOPYT_ID_KEY) or "",
+                    "klient": str(form_miesto or "").strip(),
+                    "partner": str(form_miesto or "").strip(),
+                    "datum": cmd_datum.strftime("%Y-%m-%d"),
+                    "cas_od": sluzba_od_val.strftime("%H:%M"),
+                    "cas_do": sluzba_do_val.strftime("%H:%M"),
+                    "trasa": f"{str(form_vychodisko or 'Bratislava').strip()} → {str(form_miesto or '').strip()} · {text_km}",
+                    "rozsah_prace": f"{sluzba_kombi} ({_sk_cislo(spolu_hodiny, 1)} h)",
+                    "suma": peniaze(celkova_suma_balika, mena_kod),
+                    "email": str(st.session_state.get("form_preview_email") or ""),
+                    "telefon": str(st.session_state.get("form_preview_telefon") or ""),
+                    "mena": mena_kod,
+                    "pouzit_sablonu": bool(st.session_state.get("preview_whatsapp_sablona")),
+                    "template_id": "preview_template" if st.session_state.get("preview_whatsapp_sablona") else "",
+                }
+            )
+            aktualny_hash = str(st.session_state.get(PREVIEW_HASH_KEY) or payload_hash(nahlad_payload))
+            dispatch_navrh = {
+                "datum": cmd_datum.strftime("%Y-%m-%d"),
+                "cas": sluzba_od_val.strftime("%H:%M"),
+                "cas_od": sluzba_od_val.strftime("%H:%M"),
+                "koniec": sluzba_do_val.strftime("%H:%M"),
+                "cas_do": sluzba_do_val.strftime("%H:%M"),
+                "miesto": str(form_miesto or "").strip(),
+                "partner": str(form_miesto or "").strip(),
+                "klient": str(form_miesto or "").strip(),
+                "km": float(km_spolu_efektivne),
+                "payload_hash": aktualny_hash,
+                "verzia": aktualny_hash or "1",
+            }
+            dispatch_vysledok = vyhodnot_pre_nahlad(
+                dispatch_navrh,
+                payload_hash=aktualny_hash,
+                ocakavany_hash=aktualny_hash,
+                dry_run=True,
+            )
+            aktualny_etag = vypocitaj_etag(dispatch_navrh)
+            st.session_state["calendar_payload_hash"] = aktualny_hash
+            st.session_state["calendar_etag"] = aktualny_etag
+            st.session_state["dispatch_policy_vysledok"] = dispatch_vysledok
+            st.markdown("**Dispečing pred zápisom**")
+            st.caption(vysvetlenie_dispatch(dispatch_vysledok))
+            kolizie = ((dispatch_vysledok.get("precheck") or {}).get("kolizie") or [])
+            if kolizie:
+                for kolizia in kolizie:
+                    if isinstance(kolizia, dict):
+                        st.caption(
+                            f"Kolízia: {kolizia.get('od') or '—'}–{kolizia.get('do') or '—'} · {kolizia.get('nazov') or 'Udalosť'}"
+                        )
+            st.caption(
+                f"Travel buffer {dispatch_vysledok.get('buffer_minut') or '—'} min · "
+                f"ETag {(aktualny_etag or '')[:12]} · payload_hash {(aktualny_hash or '')[:12]}"
+            )
+        except Exception as exc:
+            st.caption(f"Dispečing sa nepodarilo vyhodnotiť: {type(exc).__name__}")
+
         sync_col, fa_col, _sync_rest = st.columns([1.15, 1.4, 2.45])
         with sync_col:
             sync_do_gcal = st.checkbox(
@@ -3707,35 +3819,106 @@ elif "Veliteľský mostík" in menu:
                 gcal_msg = ""
                 if sync_do_gcal:
                     try:
+                        from moduly.calendar_guard_modul import over_pred_zapisom, vypocitaj_etag
+                        from moduly.dispatch_policy_modul import nacitaj_lokalne_terminy, travel_buffer_minut
                         from moduly.outbox_modul import zarad_a_skus_gcal
+                        from moduly.preview_hub_modul import PREVIEW_HASH_KEY, build_inquiry_payload, payload_hash
 
-                        gcal_job = zarad_a_skus_gcal(
-                            entity_id=int(novy_id),
-                            payload={
+                        nahlad_payload = build_inquiry_payload(
+                            {
+                                "dopyt_id": novy_id,
+                                "klient": ciel_cisty,
                                 "partner": ciel_cisty,
-                                "miesto": ciel_cisty,
-                                "sluzba": sluzba_na_zapis,
                                 "datum": datum_akcie_str,
-                                "cas": sluzba_od_val.strftime("%H:%M"),
-                                "koniec": sluzba_do_val.strftime("%H:%M"),
-                                "odchod": cesta_od_val.strftime("%H:%M"),
-                                "hodiny": float(spolu_hodiny),
-                                "km": float(km_spolu_efektivne),
-                                "krajina": kraj_kod,
-                                "poznamka": poznamka_zapis,
-                                "vyzaduje_vynimku": bool(vyzaduje_odsuhlasenie),
-                                "vynimka_potvrdena": bool(potvrdena_vynimka_val),
-                            },
+                                "cas_od": sluzba_od_val.strftime("%H:%M"),
+                                "cas_do": sluzba_do_val.strftime("%H:%M"),
+                                "trasa": f"{vychodisko_ciste} → {ciel_cisty} · {text_km}",
+                                "rozsah_prace": f"{sluzba_kombi} ({_sk_cislo(spolu_hodiny, 1)} h)",
+                                "suma": peniaze(celkova_suma_balika, mena_kod),
+                                "email": str(st.session_state.get("form_preview_email") or ""),
+                                "telefon": str(st.session_state.get("form_preview_telefon") or ""),
+                                "mena": mena_kod,
+                                "pouzit_sablonu": bool(st.session_state.get("preview_whatsapp_sablona")),
+                                "template_id": "preview_template" if st.session_state.get("preview_whatsapp_sablona") else "",
+                            }
+                        )
+                        aktualny_hash = payload_hash(nahlad_payload)
+                        ocakavany_hash = str(
+                            st.session_state.get("calendar_payload_hash")
+                            or st.session_state.get(PREVIEW_HASH_KEY)
+                            or ""
+                        )
+                        guard_zaznam = {
+                            "datum": datum_akcie_str,
+                            "cas": sluzba_od_val.strftime("%H:%M"),
+                            "cas_od": sluzba_od_val.strftime("%H:%M"),
+                            "koniec": sluzba_do_val.strftime("%H:%M"),
+                            "cas_do": sluzba_do_val.strftime("%H:%M"),
+                            "miesto": ciel_cisty,
+                            "partner": ciel_cisty,
+                            "klient": ciel_cisty,
+                            "km": float(km_spolu_efektivne),
+                            "payload_hash": aktualny_hash,
+                            "verzia": aktualny_hash or "1",
+                        }
+                        aktualny_etag = vypocitaj_etag(guard_zaznam)
+                        ocakavany_etag = str(st.session_state.get("calendar_etag") or "")
+                        live_zapis = (
+                            st.session_state.get("gcal_write_enabled") is True
+                            and st.session_state.get("gcal_dry_run") is False
+                            and st.session_state.get("gcal_schvalene_clovekom") is True
+                        )
+                        guard = over_pred_zapisom(
+                            guard_zaznam,
+                            nacitaj_lokalne_terminy(datum_akcie_str, vynechaj_id=novy_id),
+                            ocakavany_etag=ocakavany_etag,
+                            aktualny_zaznam=guard_zaznam,
+                            ocakavany_hash=ocakavany_hash,
+                            aktualny_hash=aktualny_hash,
+                            buffer_minut=travel_buffer_minut(km_spolu_efektivne),
                             gcal_write_enabled=st.session_state.get("gcal_write_enabled") is True,
                             dry_run=st.session_state.get("gcal_dry_run") is not False,
                             schvalene_clovekom=st.session_state.get("gcal_schvalene_clovekom") is True,
+                            kolizia_potvrdena=bool(potvrdena_vynimka_val),
                         )
-                        if gcal_job.get("status") == "SENT":
-                            gcal_msg = " + GCal"
+                        if live_zapis and guard.get("zapis_povoleny") is not True:
+                            _zapis_gcal_log(novy_id, "GUARD", str(guard.get("dovod") or "Calendar guard zastavil zápis."))
+                            gcal_msg = " + GCal zastavený guardom (DB ostáva uložená)"
                         else:
-                            dovod_gcal = str(gcal_job.get("last_error") or "GCal ostáva vo fronte.")
-                            _zapis_gcal_log(novy_id, str(gcal_job.get("status") or "CHYBA"), dovod_gcal)
-                            gcal_msg = " + GCal čaká vo fronte (DB ostáva uložená)"
+                            gcal_job = zarad_a_skus_gcal(
+                                entity_id=int(novy_id),
+                                payload={
+                                    "partner": ciel_cisty,
+                                    "miesto": ciel_cisty,
+                                    "sluzba": sluzba_na_zapis,
+                                    "datum": datum_akcie_str,
+                                    "cas": sluzba_od_val.strftime("%H:%M"),
+                                    "koniec": sluzba_do_val.strftime("%H:%M"),
+                                    "odchod": cesta_od_val.strftime("%H:%M"),
+                                    "hodiny": float(spolu_hodiny),
+                                    "km": float(km_spolu_efektivne),
+                                    "krajina": kraj_kod,
+                                    "poznamka": poznamka_zapis,
+                                    "vyzaduje_vynimku": bool(vyzaduje_odsuhlasenie),
+                                    "vynimka_potvrdena": bool(potvrdena_vynimka_val),
+                                    "payload_hash": aktualny_hash,
+                                    "potvrdeny_hash": ocakavany_hash or aktualny_hash,
+                                    "etag": ocakavany_etag or aktualny_etag,
+                                    "verzia": aktualny_hash or "1",
+                                    "klient": ciel_cisty,
+                                    "cas_od": sluzba_od_val.strftime("%H:%M"),
+                                    "cas_do": sluzba_do_val.strftime("%H:%M"),
+                                },
+                                gcal_write_enabled=st.session_state.get("gcal_write_enabled") is True,
+                                dry_run=st.session_state.get("gcal_dry_run") is not False,
+                                schvalene_clovekom=st.session_state.get("gcal_schvalene_clovekom") is True,
+                            )
+                            if gcal_job.get("status") == "SENT":
+                                gcal_msg = " + GCal"
+                            else:
+                                dovod_gcal = str(gcal_job.get("last_error") or "GCal ostáva vo fronte.")
+                                _zapis_gcal_log(novy_id, str(gcal_job.get("status") or "CHYBA"), dovod_gcal)
+                                gcal_msg = " + GCal čaká vo fronte (DB ostáva uložená)"
                     except Exception as exc:
                         _zapis_gcal_log(novy_id, "CHYBA", f"{type(exc).__name__}: {exc}")
                         gcal_msg = " + GCal sa nepodaril (DB ostáva uložená)"

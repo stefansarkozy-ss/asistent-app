@@ -727,6 +727,11 @@ def _predvoleny_gcal_odosielatel(job: dict[str, Any]) -> dict[str, Any]:
         gcal_write_enabled=payload.get("gcal_write_enabled") is True,
         dry_run=payload.get("dry_run") is not False,
         schvalene_clovekom=payload.get("schvalene_clovekom") is True,
+        payload_hash=str(payload.get("payload_hash") or ""),
+        ocakavany_hash=str(payload.get("potvrdeny_hash") or payload.get("ocakavany_hash") or payload.get("payload_hash") or ""),
+        ocakavany_etag=str(payload.get("etag") or payload.get("ocakavany_etag") or ""),
+        verzia=str(payload.get("verzia") or payload.get("payload_hash") or "1"),
+        existujuce_terminy=payload.get("existujuce_terminy") if isinstance(payload.get("existujuce_terminy"), list) else None,
     )
 
 

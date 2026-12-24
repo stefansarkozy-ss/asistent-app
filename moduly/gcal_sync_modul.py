@@ -1058,6 +1058,11 @@ def odosli_udalost_s_kontrolou(
     gcal_write_enabled: bool = False,
     dry_run: bool = True,
     schvalene_clovekom: bool = False,
+    payload_hash: str = "",
+    ocakavany_hash: str = "",
+    ocakavany_etag: str = "",
+    verzia: str = "1",
+    existujuce_terminy: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Vyhodnotí pravidlá, kolízie a odošle udalosť do Google Kalendára."""
     if not gcal_zapis_povoleny(gcal_write_enabled, dry_run, schvalene_clovekom):
@@ -1068,6 +1073,61 @@ def odosli_udalost_s_kontrolou(
             "zapisane_do_kalendara": False,
             "reason": "dry_run",
             "message": "Zápis do Google Kalendára je vypnutý (DRY-RUN / bez jednorazového povolenia).",
+        }
+    try:
+        from moduly.calendar_guard_modul import over_pred_zapisom, vypocitaj_payload_hash_zapisu
+        from moduly.dispatch_policy_modul import nacitaj_lokalne_terminy, travel_buffer_minut
+
+        guard_zaznam = {
+            "datum": datum_str,
+            "datum_akcie": datum_str,
+            "cas": zaciatok_str,
+            "cas_od": zaciatok_str,
+            "koniec": koniec_str,
+            "cas_do": koniec_str,
+            "miesto": miesto or organizacia,
+            "partner": organizacia or miesto,
+            "klient": organizacia or miesto,
+            "sluzba": sluzba,
+            "payload_hash": payload_hash,
+            "verzia": verzia or payload_hash or "1",
+        }
+        aktualny_hash = str(payload_hash or "").strip() or vypocitaj_payload_hash_zapisu(guard_zaznam)
+        existujuce = existujuce_terminy if isinstance(existujuce_terminy, list) else nacitaj_lokalne_terminy(
+            str(datum_str or ""),
+            vynechaj_id=zdroj_id,
+        )
+        guard = over_pred_zapisom(
+            guard_zaznam,
+            existujuce,
+            ocakavany_etag=ocakavany_etag,
+            aktualny_zaznam=guard_zaznam,
+            ocakavany_hash=ocakavany_hash or payload_hash,
+            aktualny_hash=aktualny_hash,
+            buffer_minut=travel_buffer_minut(0) if buffer_minut is None else int(buffer_minut or 30),
+            gcal_write_enabled=True,
+            dry_run=False,
+            schvalene_clovekom=True,
+            kolizia_potvrdena=bool(kolizia_potvrdena),
+        )
+        if guard.get("zapis_povoleny") is not True:
+            return {
+                "ok": False,
+                "blocked": True,
+                "status": "GUARD",
+                "zapisane_do_kalendara": False,
+                "reason": str((guard.get("etag") or {}).get("reason") or (guard.get("payload_hash") or {}).get("reason") or "calendar_guard"),
+                "message": str(guard.get("dovod") or "Calendar guard zastavil zápis do kalendára."),
+                "calendar_guard": guard,
+            }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "blocked": True,
+            "status": "GUARD",
+            "zapisane_do_kalendara": False,
+            "reason": "calendar_guard",
+            "message": f"Calendar guard sa nepodarilo spustiť: {type(exc).__name__}.",
         }
     if _je_chranene_gcal_okno(organizacia or miesto, datum_str):
         return {

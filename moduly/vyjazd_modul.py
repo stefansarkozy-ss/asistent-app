@@ -1404,9 +1404,7 @@ def uloz_vyjazd(
                 schvalene_clovekom = st.session_state.get("gcal_schvalene_clovekom") is True
             except Exception:
                 pass
-            zarad_a_skus_gcal(
-                entity_id=f"vyjazd-{vyjazd_id}",
-                payload={
+            gcal_payload = {
                     "partner": str(blok.get("organizacia") or vypocet.get("partner") or ""),
                     "miesto": str(blok.get("miesto_vykonu") or vypocet.get("lokalita") or ""),
                     "sluzba": str(blok.get("sluzba") or vypocet.get("typ_sluzby") or "Výjazd"),
@@ -1418,7 +1416,23 @@ def uloz_vyjazd(
                     "poznamka": str(blok.get("popis") or ""),
                     "vyzaduje_vynimku": bool(vypocet.get("vyzaduje_vynimku")),
                     "vynimka_potvrdena": bool(vypocet.get("vynimka_potvrdena")),
-                },
+                    "klient": str(blok.get("organizacia") or vypocet.get("partner") or ""),
+                    "cas_od": str(blok.get("zaciatok_sluzby") or vypocet.get("cas_vyjazdu") or "09:00"),
+                    "cas_do": str(blok.get("koniec_sluzby") or vypocet.get("cas_koniec") or "15:00"),
+                }
+            try:
+                from moduly.calendar_guard_modul import vypocitaj_etag, vypocitaj_payload_hash_zapisu
+
+                gcal_hash = vypocitaj_payload_hash_zapisu(gcal_payload)
+                gcal_payload["payload_hash"] = gcal_hash
+                gcal_payload["potvrdeny_hash"] = gcal_hash
+                gcal_payload["verzia"] = gcal_hash or "1"
+                gcal_payload["etag"] = vypocitaj_etag({**gcal_payload, "verzia": gcal_hash or "1"})
+            except Exception:
+                pass
+            zarad_a_skus_gcal(
+                entity_id=f"vyjazd-{vyjazd_id}",
+                payload=gcal_payload,
                 gcal_write_enabled=gcal_write_enabled,
                 dry_run=dry_run,
                 schvalene_clovekom=schvalene_clovekom,

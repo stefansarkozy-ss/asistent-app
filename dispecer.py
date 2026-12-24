@@ -198,6 +198,28 @@ def naplanuj_a_zapis(obj: dict[str, Any] | None, dry_run: bool = True) -> dict[s
         obj["dispecing"] = vysledok
         return obj
 
+    try:
+        from moduly.dispatch_policy_modul import vyhodnot_pre_nahlad
+
+        vysledok["dispatch_policy"] = vyhodnot_pre_nahlad(
+            {
+                **obj,
+                "datum": plan.get("datum"),
+                "cas": plan.get("zaciatok"),
+                "koniec": plan.get("koniec"),
+                "miesto": plan.get("miesto"),
+                "partner": plan.get("partner"),
+                "km": (plan.get("trasa") or {}).get("km_tam") or obj.get("km"),
+            },
+            payload_hash=str(obj.get("payload_hash") or ""),
+            existujuce=obj.get("existujuce_terminy") if isinstance(obj.get("existujuce_terminy"), list) else None,
+            dry_run=True if dry_run_aktivny else False,
+            gcal_write_enabled=gcal_write_enabled,
+            schvalene_clovekom=schvalene,
+        )
+    except Exception:
+        vysledok["dispatch_policy"] = {}
+
     if dry_run_aktivny:
         vysledok["ok"] = True
         vysledok["dovod"] = "Termín je iba navrhnutý. Do kalendára sa nič nezapisuje."
@@ -213,6 +235,52 @@ def naplanuj_a_zapis(obj: dict[str, Any] | None, dry_run: bool = True) -> dict[s
 
     if not gcal_write_enabled:
         vysledok["dovod"] = "Jednorazový zápis vyžaduje gcal_write_enabled=True."
+        obj["dispecing"] = vysledok
+        return obj
+
+    try:
+        from moduly.calendar_guard_modul import over_pred_zapisom, vypocitaj_etag, vypocitaj_payload_hash_zapisu
+        from moduly.dispatch_policy_modul import nacitaj_lokalne_terminy, travel_buffer_minut
+
+        guard_zaznam = {
+            **obj,
+            "datum": plan.get("datum"),
+            "cas": plan.get("zaciatok"),
+            "cas_od": plan.get("zaciatok"),
+            "koniec": plan.get("koniec"),
+            "cas_do": plan.get("koniec"),
+            "miesto": plan.get("miesto"),
+            "partner": plan.get("partner"),
+            "klient": plan.get("partner") or plan.get("miesto"),
+            "sluzba": plan.get("sluzba"),
+        }
+        aktualny_hash = vypocitaj_payload_hash_zapisu(guard_zaznam)
+        ocakavany_hash = str(obj.get("potvrdeny_hash") or obj.get("payload_hash") or "").strip()
+        aktualny_etag = vypocitaj_etag({**guard_zaznam, "verzia": aktualny_hash or "1"})
+        ocakavany_etag = str(obj.get("etag") or obj.get("ocakavany_etag") or "").strip()
+        existujuce = obj.get("existujuce_terminy")
+        if not isinstance(existujuce, list):
+            existujuce = nacitaj_lokalne_terminy(str(plan.get("datum") or ""), vynechaj_id=obj.get("id"))
+        guard = over_pred_zapisom(
+            guard_zaznam,
+            existujuce,
+            ocakavany_etag=ocakavany_etag,
+            aktualny_zaznam={**guard_zaznam, "verzia": aktualny_hash or "1"},
+            ocakavany_hash=ocakavany_hash,
+            aktualny_hash=aktualny_hash,
+            buffer_minut=travel_buffer_minut(obj.get("km") or obj.get("km_tam") or 0),
+            gcal_write_enabled=True,
+            dry_run=False,
+            schvalene_clovekom=True,
+            kolizia_potvrdena=bool(obj.get("kolizia_potvrdena")),
+        )
+        vysledok["calendar_guard"] = guard
+        if guard.get("zapis_povoleny") is not True:
+            vysledok["dovod"] = str(guard.get("dovod") or "Calendar guard zastavil zápis do kalendára.")
+            obj["dispecing"] = vysledok
+            return obj
+    except Exception as exc:
+        vysledok["dovod"] = f"Calendar guard sa nepodarilo spustiť: {type(exc).__name__}."
         obj["dispecing"] = vysledok
         return obj
 
@@ -241,6 +309,10 @@ def naplanuj_a_zapis(obj: dict[str, Any] | None, dry_run: bool = True) -> dict[s
         gcal_write_enabled=True,
         dry_run=False,
         schvalene_clovekom=True,
+        payload_hash=aktualny_hash,
+        ocakavany_hash=ocakavany_hash,
+        ocakavany_etag=ocakavany_etag,
+        verzia=aktualny_hash or "1",
     )
     event_id = str(gcal_res.get("gcal_event_id") or "").strip()
     zapisane = bool(gcal_res.get("ok") is True and event_id)

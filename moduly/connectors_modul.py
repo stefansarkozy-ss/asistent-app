@@ -462,6 +462,11 @@ def odosli_gcal(payload: dict[str, Any] | None, *, rezim: str = REZIM_DRAFT, pot
         gcal_write_enabled=write_enabled,
         dry_run=dry_run,
         schvalene_clovekom=schvalene,
+        payload_hash=str(data.get("payload_hash") or ""),
+        ocakavany_hash=str(data.get("potvrdeny_hash") or data.get("ocakavany_hash") or data.get("payload_hash") or ""),
+        ocakavany_etag=str(data.get("etag") or data.get("ocakavany_etag") or ""),
+        verzia=str(data.get("verzia") or data.get("payload_hash") or "1"),
+        existujuce_terminy=data.get("existujuce_terminy") if isinstance(data.get("existujuce_terminy"), list) else None,
     )
 
 
