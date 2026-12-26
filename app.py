@@ -1901,6 +1901,10 @@ def _vycisti_kartu_dopytu() -> None:
     st.session_state.pop(AKTIVNY_DOPYT_ID_KEY, None)
     st.session_state.pop("form_preview_email", None)
     st.session_state.pop("form_preview_telefon", None)
+    st.session_state["form_kontakt_email"] = ""
+    st.session_state["form_kontakt_telefon"] = ""
+    st.session_state["form_miesto_akcie"] = ""
+    st.session_state["form_poznamka"] = ""
     st.session_state.pop("etien_preview_kanal_stav", None)
     st.session_state.pop(VYNIMKA_KEEP_PREFILL_KEY, None)
     st.session_state[MISSING_TARGET_ATTEMPT_KEY] = False
@@ -1979,6 +1983,9 @@ def prenes_dopyt_do_etien_command(polozka: dict[str, Any], prepni_na_mostik: boo
         "dopyt_id": d.get("id"),
         "email": str(d.get("email") or "").strip(),
         "telefon": str(d.get("telefon") or "").strip(),
+        "cas": str(d.get("cas") or "").strip(),
+        "poznamka": str(d.get("poznamka") or "").strip(),
+        "miesto_akcie": str(d.get("miesto_akcie") or d.get("miesto") or "").strip(),
     }
     sig = json.dumps(payload, ensure_ascii=False, sort_keys=True) + f"|{datetime.now().timestamp()}"
     st.session_state[ETIEN_COMMAND_PREFILL_KEY] = {"sig": sig, "data": payload}
@@ -2033,9 +2040,24 @@ def _aplikuj_predvyplnenie_etien_command(sluzby_moznosti: list[str]) -> None:
     st.session_state[MISSING_TARGET_ATTEMPT_KEY] = False
     if str(prefill.get("email") or "").strip():
         st.session_state["form_preview_email"] = str(prefill.get("email") or "").strip()
+        st.session_state["form_kontakt_email"] = str(prefill.get("email") or "").strip()
     if str(prefill.get("telefon") or "").strip():
         st.session_state["form_preview_telefon"] = str(prefill.get("telefon") or "").strip()
+        st.session_state["form_kontakt_telefon"] = str(prefill.get("telefon") or "").strip()
+    if str(prefill.get("poznamka") or "").strip():
+        st.session_state["form_poznamka"] = str(prefill.get("poznamka") or "").strip()
+    miesto_akcie = str(prefill.get("miesto_akcie") or prefill.get("miesto") or partner_val).strip()
+    if miesto_akcie:
+        st.session_state["form_miesto_akcie"] = miesto_akcie
     _prepocitaj_casy_sluzby_a_cesty(hod_val)
+    cas_txt = str(prefill.get("cas") or "").strip()
+    if re.fullmatch(r"\d{1,2}:\d{2}", cas_txt):
+        hod_c, min_c = cas_txt.split(":", 1)
+        try:
+            st.session_state["form_sluzba_od"] = time(int(hod_c), int(min_c))
+            _prepocitaj_casy_sluzby_a_cesty(hod_val)
+        except ValueError:
+            pass
     st.session_state[ETIEN_COMMAND_PREFILL_APPLIED_KEY] = sig
     st.session_state.pop(ETIEN_COMMAND_PREFILL_KEY, None)
 
@@ -2712,6 +2734,10 @@ if _datum_z_dopytu is not None:
     st.session_state["form_datum_akcie"] = _datum_z_dopytu
 st.session_state.setdefault("form_krajina_sel", "SR")
 st.session_state.setdefault("form_miesto", "")
+st.session_state.setdefault("form_miesto_akcie", "")
+st.session_state.setdefault("form_kontakt_email", "")
+st.session_state.setdefault("form_kontakt_telefon", "")
+st.session_state.setdefault("form_poznamka", "")
 st.session_state.setdefault("form_vychodisko", "Bratislava")
 st.session_state.setdefault("form_sluzba_od", time(9, 0))
 st.session_state.setdefault("form_sluzba_do", time(15, 0))
@@ -3117,13 +3143,33 @@ elif "Veliteľský mostík" in menu:
         st.session_state["gmail_dry_run_vysledok"] = skontroluj_schranku(dry_run=True)
     gmail_vysledok = st.session_state.get("gmail_dry_run_vysledok")
     if isinstance(gmail_vysledok, dict):
+        from moduly.gmail_filter_modul import predvyplnenie_formulara, zapis_dopyty_z_vysledku
+
+        zapis_dopyty_z_vysledku(gmail_vysledok)
         st.info(str(gmail_vysledok.get("sprava") or ""))
         st.subheader("Dopyty")
         dopyty = [v for v in (gmail_vysledok.get("vlakna") or []) if isinstance(v, dict)]
         for vlakno in dopyty:
-            with st.expander(f"Karta dopytu {vlakno.get('id_hash') or '—'}", expanded=False):
+            id_hash = str(vlakno.get("id_hash") or "x")
+            with st.expander(f"Karta dopytu {id_hash}", expanded=False):
                 for riadok in vlakno.get("prehlad") or []:
                     st.write(f"- {riadok}")
+                formular = vlakno.get("formular") if isinstance(vlakno.get("formular"), dict) else {}
+                if formular and formular.get("citlive") is not True:
+                    st.caption(
+                        f"{formular.get('organizacia') or '—'} · {formular.get('sluzba') or '—'} · "
+                        f"{formular.get('datum') or 'bez dátumu'} · {formular.get('hodiny') or '—'} h"
+                    )
+                if st.button("Otvoriť", key=f"btn_gmail_otvor_{id_hash}"):
+                    from databaze import nacitaj_dopyt
+
+                    zaznam = None
+                    if vlakno.get("dopyt_id"):
+                        zaznam = nacitaj_dopyt(int(vlakno.get("dopyt_id")))
+                    payload = predvyplnenie_formulara(zaznam or vlakno)
+                    payload["id"] = vlakno.get("dopyt_id") or payload.get("dopyt_id")
+                    prenes_dopyt_do_etien_command(payload, prepni_na_mostik=True)
+                    st.rerun()
         ids_na_stitok = [
             str(v.get("id") or "")
             for v in dopyty
@@ -3359,6 +3405,11 @@ elif "Veliteľský mostík" in menu:
             key="form_vychodisko",
             on_change=_on_vychodisko_change,
         )
+        k1, k2, k3 = st.columns([1.4, 1.1, 1.5])
+        k1.text_input("Kontakt e-mail", key="form_kontakt_email")
+        k2.text_input("Kontakt telefón", key="form_kontakt_telefon")
+        k3.text_input("Miesto", key="form_miesto_akcie")
+        st.text_input("Poznámka", key="form_poznamka")
         kraj_kod = f4.selectbox(
             "Krajina",
             ["SR", "ČR"],
@@ -3915,14 +3966,18 @@ elif "Veliteľský mostík" in menu:
                         "datum_vytvorenia": datetime.now().strftime("%Y-%m-%d %H:%M"),
                         "sluzby": sluzba_na_zapis,
                         "hodiny": float(spolu_hodiny),
-                        "miesto": ciel_cisty,
+                        "miesto": str(st.session_state.get("form_miesto_akcie") or ciel_cisty).strip() or ciel_cisty,
+                        "org": ciel_cisty,
+                        "email": str(st.session_state.get("form_kontakt_email") or st.session_state.get("form_preview_email") or "").strip(),
+                        "telefon": str(st.session_state.get("form_kontakt_telefon") or st.session_state.get("form_preview_telefon") or "").strip(),
                         "krajina": kraj_kod,
                         "datum_akcie": datum_akcie_str,
+                        "cas": sluzba_od_val.strftime("%H:%M"),
                         "stav": stav_zapisu,
                         "mena": mena_kod,
                         "celkova_suma": float(odmena_v_mene),
                         "km": float(km_spolu_efektivne),
-                        "poznamka": poznamka_zapis,
+                        "poznamka": str(st.session_state.get("form_poznamka") or "").strip() or poznamka_zapis,
                     }
                 )
 
@@ -4092,6 +4147,109 @@ elif "Veliteľský mostík" in menu:
                 kj_msg = f" + Kniha jázd #{kj_id}" if kj_id else ""
                 st.toast(f"Záznam #{novy_id}{kj_msg}{gcal_msg}{fa_msg} bol uložený ({stav_zapisu}).")
                 st.rerun()
+
+        st.checkbox(
+            "Odsúhlasujem vyplnený formulár",
+            value=False,
+            key="chk_odsuhlas_formular",
+        )
+        if st.button(
+            "Odsúhlasiť a zapísať do Google Kalendára",
+            key="btn_odsuhlas_gcal",
+            disabled=not bool(st.session_state.get("chk_odsuhlas_formular")),
+            use_container_width=True,
+        ):
+            if not ma_vyplneny_ciel:
+                st.session_state[MISSING_TARGET_ATTEMPT_KEY] = True
+                st.rerun()
+            elif blokovane_bez_potvrdenia:
+                st.warning("Tento záznam vyžaduje potvrdenie výnimky.")
+            else:
+                from databaze import aktualizuj_dopyt
+                from moduly.gcal_sync_modul import zapis_formular_po_odsuhlaseni
+
+                ciel_cisty = str(form_miesto).strip()
+                datum_akcie_str = cmd_datum.strftime("%Y-%m-%d")
+                sluzba_na_zapis = _rozpoznaj_sluzbu_zo_skratky_alebo_textu(
+                    str(sluzba_kombi or "").strip(), predvolena="Individuálna supervízia (SI)"
+                )
+                aktivny_id = st.session_state.get(AKTIVNY_DOPYT_ID_KEY)
+                if not aktivny_id:
+                    aktivny_id = vloz_dopyt(
+                        {
+                            "datum_vytvorenia": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                            "sluzby": sluzba_na_zapis,
+                            "hodiny": float(spolu_hodiny),
+                            "miesto": str(st.session_state.get("form_miesto_akcie") or ciel_cisty).strip() or ciel_cisty,
+                            "org": ciel_cisty,
+                            "email": str(st.session_state.get("form_kontakt_email") or "").strip(),
+                            "telefon": str(st.session_state.get("form_kontakt_telefon") or "").strip(),
+                            "krajina": kraj_kod,
+                            "datum_akcie": datum_akcie_str,
+                            "cas": sluzba_od_val.strftime("%H:%M"),
+                            "stav": "SCHVÁLENÉ",
+                            "poznamka": str(st.session_state.get("form_poznamka") or "").strip(),
+                        }
+                    )
+                    if aktivny_id:
+                        st.session_state[AKTIVNY_DOPYT_ID_KEY] = aktivny_id
+                elif aktivny_id:
+                    aktualizuj_dopyt(
+                        int(aktivny_id),
+                        {
+                            "sluzby": sluzba_na_zapis,
+                            "hodiny": float(spolu_hodiny),
+                            "miesto": str(st.session_state.get("form_miesto_akcie") or ciel_cisty).strip() or ciel_cisty,
+                            "org": ciel_cisty,
+                            "email": str(st.session_state.get("form_kontakt_email") or "").strip(),
+                            "telefon": str(st.session_state.get("form_kontakt_telefon") or "").strip(),
+                            "datum_akcie": datum_akcie_str,
+                            "cas": sluzba_od_val.strftime("%H:%M"),
+                            "poznamka": str(st.session_state.get("form_poznamka") or "").strip(),
+                            "stav": "SCHVÁLENÉ",
+                        },
+                    )
+                vysledok_gcal = zapis_formular_po_odsuhlaseni(
+                    {
+                        "dopyt_id": aktivny_id,
+                        "datum": datum_akcie_str,
+                        "cas": sluzba_od_val.strftime("%H:%M"),
+                        "cas_od": sluzba_od_val.strftime("%H:%M"),
+                        "koniec": sluzba_do_val.strftime("%H:%M"),
+                        "cas_do": sluzba_do_val.strftime("%H:%M"),
+                        "hodiny": float(spolu_hodiny),
+                        "sluzba": sluzba_na_zapis,
+                        "organizacia": ciel_cisty,
+                        "partner": ciel_cisty,
+                        "klient": ciel_cisty,
+                        "miesto": str(st.session_state.get("form_miesto_akcie") or ciel_cisty).strip() or ciel_cisty,
+                        "email": str(st.session_state.get("form_kontakt_email") or "").strip(),
+                        "telefon": str(st.session_state.get("form_kontakt_telefon") or "").strip(),
+                        "poznamka": str(st.session_state.get("form_poznamka") or "").strip(),
+                        "krajina": kraj_kod,
+                        "odchod": cesta_od_val.strftime("%H:%M"),
+                        "vyzaduje_vynimku": bool(vyzaduje_odsuhlasenie),
+                        "vynimka_potvrdena": bool(potvrdena_vynimka_val),
+                    },
+                    potvrdene_clovekom=True,
+                )
+                st.session_state["gcal_odsuhlasenie_vysledok"] = vysledok_gcal
+                if vysledok_gcal.get("zapisane_do_kalendara") or (
+                    vysledok_gcal.get("ok") and str(vysledok_gcal.get("gcal_event_id") or "").strip()
+                ):
+                    st.success(str(vysledok_gcal.get("message") or "Udalosť je v Google Kalendári."))
+                    odkaz = str(vysledok_gcal.get("htmlLink") or vysledok_gcal.get("url") or "").strip()
+                    if odkaz:
+                        st.markdown(f"[Otvoriť udalosť v kalendári]({odkaz})")
+                else:
+                    st.warning(str(vysledok_gcal.get("message") or "Zápis do kalendára sa nevykonal."))
+        gcal_odsuhlasenie = st.session_state.get("gcal_odsuhlasenie_vysledok")
+        if isinstance(gcal_odsuhlasenie, dict) and gcal_odsuhlasenie.get("message") and not st.session_state.get("btn_odsuhlas_gcal"):
+            if gcal_odsuhlasenie.get("zapisane_do_kalendara"):
+                st.success(str(gcal_odsuhlasenie.get("message")))
+                odkaz = str(gcal_odsuhlasenie.get("htmlLink") or gcal_odsuhlasenie.get("url") or "").strip()
+                if odkaz:
+                    st.markdown(f"[Otvoriť udalosť v kalendári]({odkaz})")
 
 elif "Kniha jázd" in menu:
     st.header("🚗 Automatická Kniha jázd (SR & ČR)")

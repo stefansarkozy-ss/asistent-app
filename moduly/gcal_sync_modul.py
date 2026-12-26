@@ -75,7 +75,7 @@ CHRÁNENÉ_GCAL_OKNA = (
 )
 
 
-# Wave 2: ostrý zápis ostáva vypnutý. Trojitá brána a calendar_guard ostávajú v kóde.
+# Automatický / dispečerský zápis ostáva vypnutý. Ostrý zápis platí len po odsúhlasení formulára.
 GCAL_OSTRY_ZAPIS_POVOLENY = False
 
 
@@ -84,9 +84,7 @@ def gcal_zapis_povoleny(
     dry_run: bool = True,
     schvalene_clovekom: bool = False,
 ) -> bool:
-    """Riadený zápis platí len pri explicitnej trojici poistiek."""
-    if GCAL_OSTRY_ZAPIS_POVOLENY is not True:
-        return False
+    """Ostrý zápis len pri odsúhlasení človekom, dry_run=False a jednorazovom povolení."""
     return gcal_write_enabled is True and dry_run is False and schvalene_clovekom is True
 
 
@@ -963,6 +961,13 @@ def _odosli_udalost_do_google_kalendara(
         "description": "\n".join(popis_lines),
         "start": {"dateTime": start_dt.isoformat(), "timeZone": tz.key},
         "end": {"dateTime": end_dt.isoformat(), "timeZone": tz.key},
+        "reminders": {
+            "useDefault": False,
+            "overrides": [
+                {"method": "popup", "minutes": 60},
+                {"method": "popup", "minutes": 1440},
+            ],
+        },
     }
 
     existujuce_id = ""
@@ -980,10 +985,15 @@ def _odosli_udalost_do_google_kalendara(
 
     try:
         if existujuce_id:
-            ev = service.events().update(calendarId=calendar_id, eventId=existujuce_id, body=body).execute()
+            ev = (
+                service.events()
+                .update(calendarId=calendar_id, eventId=existujuce_id, body=body, sendUpdates="none")
+                .execute()
+            )
         else:
-            ev = service.events().insert(calendarId=calendar_id, body=body).execute()
+            ev = service.events().insert(calendarId=calendar_id, body=body, sendUpdates="none").execute()
         ev_id = str((ev or {}).get("id") or existujuce_id or "").strip()
+        html_link = str((ev or {}).get("htmlLink") or gcal_url or "").strip()
         _uloz_alebo_aktualizuj_vazbu(
             dedup_key=dedup_key,
             gcal_event_id=ev_id,
@@ -1014,7 +1024,8 @@ def _odosli_udalost_do_google_kalendara(
             "status": "SYNCHRONIZOVANE",
             "gcal_event_id": ev_id,
             "dedup_key": dedup_key,
-            "url": gcal_url,
+            "url": html_link or gcal_url,
+            "htmlLink": html_link or gcal_url,
             "message": f"Udalosť bola zapísaná do Google Kalendára ({datum_clean}).",
         }
     except Exception as exc:
@@ -1392,7 +1403,102 @@ def uloz_udalost_z_dopytu(
         kolizia_potvrdena=bool(kwargs.get("kolizia_potvrdena", False)),
         kontrola_kolizii=bool(kwargs.get("kontrola_kolizii", True)),
         buffer_minut=int(kwargs.get("buffer_minut", 30) or 30),
+        gcal_write_enabled=kwargs.get("gcal_write_enabled") is True,
+        dry_run=kwargs.get("dry_run", True) is not False,
+        schvalene_clovekom=kwargs.get("schvalene_clovekom") is True,
+        payload_hash=str(kwargs.get("payload_hash") or ""),
+        ocakavany_hash=str(kwargs.get("ocakavany_hash") or kwargs.get("payload_hash") or ""),
+        ocakavany_etag=str(kwargs.get("ocakavany_etag") or kwargs.get("etag") or ""),
+        verzia=str(kwargs.get("verzia") or kwargs.get("payload_hash") or "1"),
     )
+
+
+def zapis_formular_po_odsuhlaseni(
+    formular: dict[str, Any] | None,
+    *,
+    potvrdene_clovekom: bool = False,
+) -> dict[str, Any]:
+    """Zapíše formulár do Google Kalendára až po explicitnom odsúhlasení."""
+    if potvrdene_clovekom is not True:
+        return {
+            "ok": False,
+            "blocked": True,
+            "status": "DRY_RUN",
+            "zapisane_do_kalendara": False,
+            "odoslane": False,
+            "message": "Pred odsúhlasením sa do kalendára nič nezapisuje.",
+        }
+    data = formular if isinstance(formular, dict) else {}
+    from moduly.calendar_guard_modul import vypocitaj_etag, vypocitaj_payload_hash_zapisu
+
+    datum = _normalizuj_datum_iso(str(data.get("datum") or data.get("datum_akcie") or "").strip())
+    zaciatok = str(data.get("cas") or data.get("cas_od") or data.get("zaciatok") or "09:00").strip()
+    hodiny = data.get("hodiny") or 4.0
+    koniec = str(data.get("koniec") or data.get("cas_do") or "").strip()
+    if not koniec:
+        try:
+            dt_s = dt.datetime.strptime(f"{_normalizuj_datum_iso(datum)} {zaciatok or '09:00'}", "%Y-%m-%d %H:%M")
+            koniec = (dt_s + dt.timedelta(hours=max(1.0, float(hodiny or 4.0)))).strftime("%H:%M")
+        except Exception:
+            koniec = "15:00"
+    org = str(data.get("organizacia") or data.get("partner") or data.get("miesto") or "")
+    miesto = str(data.get("miesto") or data.get("organizacia") or "")
+    sluzba = str(data.get("sluzba") or data.get("sluzby") or "Služba")
+    guard_zaznam = {
+        "datum": datum,
+        "cas": zaciatok,
+        "cas_od": zaciatok,
+        "koniec": koniec,
+        "cas_do": koniec,
+        "miesto": miesto,
+        "partner": org,
+        "klient": str(data.get("klient") or org),
+        "sluzba": sluzba,
+        "email": str(data.get("email") or ""),
+        "telefon": str(data.get("telefon") or ""),
+    }
+    payload_hash = vypocitaj_payload_hash_zapisu(guard_zaznam)
+    etag = vypocitaj_etag(
+        {
+            "datum": datum,
+            "datum_akcie": datum,
+            "cas": zaciatok,
+            "cas_od": zaciatok,
+            "koniec": koniec,
+            "cas_do": koniec,
+            "miesto": miesto or org,
+            "partner": org or miesto,
+            "klient": org or miesto,
+            "sluzba": sluzba,
+            "payload_hash": payload_hash,
+            "verzia": payload_hash or "1",
+        }
+    )
+    vysledok = uloz_udalost_z_dopytu(
+        dopyt_id=data.get("dopyt_id") or data.get("id"),
+        datum=datum,
+        zaciatok=zaciatok,
+        koniec=koniec,
+        odchod=str(data.get("odchod") or zaciatok),
+        hodiny=float(hodiny or 4.0),
+        sluzba=sluzba,
+        organizacia=org,
+        miesto=miesto,
+        popis=str(data.get("poznamka") or data.get("popis") or ""),
+        krajina=str(data.get("krajina") or "SR"),
+        vyzaduje_vynimku=bool(data.get("vyzaduje_vynimku", False)),
+        vynimka_potvrdena=bool(data.get("vynimka_potvrdena", False)),
+        kolizia_potvrdena=bool(data.get("kolizia_potvrdena", False)),
+        gcal_write_enabled=True,
+        dry_run=False,
+        schvalene_clovekom=True,
+        payload_hash=payload_hash,
+        ocakavany_hash=payload_hash,
+        ocakavany_etag=etag,
+        verzia=payload_hash or "1",
+    )
+    vysledok["odoslane"] = False
+    return vysledok
 
 
 vytvor_udalost_z_dopytu = uloz_udalost_z_dopytu

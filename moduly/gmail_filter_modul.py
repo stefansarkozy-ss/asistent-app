@@ -2,10 +2,13 @@
 # Predvolene dry-run. Nič sa neodosiela, štítok sa neprideľuje bez potvrdenia.
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
 import re
+import unicodedata
+from datetime import date
 from typing import Any, Protocol
 
 from moduly.citlivost_modul import priprav_text_na_spracovanie
@@ -139,23 +142,43 @@ _MARKETING_VZORY = (
     "akciova ponuka",
 )
 _SLUZBA_VZORY = (
-    "supervíz",
     "superviz",
     "metasuperv",
     "konzult",
-    "kríz",
     "kriz",
-    "intervenci",
+    "intervenc",
     "low arousal",
     "lowarousal",
-    "vzdeláv",
     "vzdelav",
-    "tréning",
     "trening",
-    "kouč",
+    "skolen",
+    "seminar",
+    "vycvik",
+    "vikendov",
+    "pobyt",
     "kouc",
     "psychosoci",
     "poradenstv",
+    "kurz",
+    "hodin",
+)
+_ZAMER_VZORY = (
+    "spoluprac",
+    "poziadav",
+    "ziadost",
+    "ziadam",
+    "objednav",
+    "ponuk",
+    "navrh",
+    "prosim",
+    "prosime",
+    "potrebuj",
+    "hladame",
+    "hladam",
+    "zaujem",
+    "termin",
+    "rezerv",
+    "dopyt",
 )
 
 
@@ -334,6 +357,16 @@ def _bezpecny_text(hodnota: Any) -> str:
     return str(hodnota or "").strip()
 
 
+def _bez_diakritiky(text: Any) -> str:
+    rozlozeny = unicodedata.normalize("NFKD", str(text or ""))
+    return "".join(znak for znak in rozlozeny if not unicodedata.combining(znak)).lower()
+
+
+def _obsahuje_kmen(text: Any, kmene: tuple[str, ...]) -> bool:
+    nizke = _bez_diakritiky(text)
+    return any(_bez_diakritiky(kmen) in nizke for kmen in kmene if str(kmen or "").strip())
+
+
 def _odstran_podpis(text: str) -> str:
     cast = _PODPIS_ODDELOVAC.split(str(text or ""), maxsplit=1)[0]
     return cast.strip()
@@ -376,18 +409,22 @@ def _vlastne_ucty() -> set[str]:
 
 
 def _ma_jasny_dopyt_sluzby(text: str) -> bool:
-    nizke = str(text or "").lower()
-    return any(vzor in nizke for vzor in _SLUZBA_VZORY)
+    return _obsahuje_kmen(text, _SLUZBA_VZORY)
+
+
+def _ma_zamer_dopytu(text: str) -> bool:
+    return _obsahuje_kmen(text, _ZAMER_VZORY)
 
 
 def _ma_kontext_institucie(text: str) -> bool:
-    nizke = str(text or "").lower()
-    return any(vzor in nizke for vzor in _INSTITUCNE_VZORY)
+    return _obsahuje_kmen(text, _INSTITUCNE_VZORY)
 
 
 def _ma_kontext_dopytu(sprava: dict[str, Any] | None) -> bool:
     spoj = _spoj_spravu(sprava)
-    return _ma_jasny_dopyt_sluzby(spoj) or _ma_kontext_institucie(spoj)
+    if _ma_jasny_dopyt_sluzby(spoj):
+        return True
+    return _ma_zamer_dopytu(spoj) and _ma_kontext_institucie(spoj)
 
 
 def je_citliva_sprava(sprava: dict[str, Any] | None) -> bool:
@@ -398,12 +435,12 @@ def je_citliva_sprava(sprava: dict[str, Any] | None) -> bool:
     kontrola = priprav_text_na_spracovanie(f"{odosielatel}\n{predmet}\n{telo}")
     if not kontrola.get("povolene"):
         return True
-    spoj = f"{odosielatel}\n{predmet}\n{telo}".lower()
-    return any(vzor in spoj for vzor in _CITLIVE_NAVYSE)
+    spoj = f"{odosielatel}\n{predmet}\n{telo}"
+    return _obsahuje_kmen(spoj, _CITLIVE_NAVYSE)
 
 
 def je_fakturacia_sprava(sprava: dict[str, Any] | None) -> bool:
-    return any(vzor in _spoj_spravu(sprava) for vzor in _FAKTURACIA_VZORY)
+    return _obsahuje_kmen(_spoj_spravu(sprava), _FAKTURACIA_VZORY)
 
 
 def zarad_vetvu(sprava: dict[str, Any] | None) -> tuple[str, str]:
@@ -517,18 +554,18 @@ def _fakturacia_zaznam(sprava: dict[str, Any]) -> dict[str, Any]:
 
 
 def _typ_sluzby(text: str) -> str:
-    nizke = text.lower()
+    nizke = _bez_diakritiky(text)
     if "metasuperv" in nizke:
         return "metasupervízia"
-    if "supervíz" in nizke or "superviz" in nizke:
+    if "superviz" in nizke:
         return "supervízia"
-    if "kríz" in nizke or "kriz" in nizke or "intervenci" in nizke:
+    if "kriz" in nizke or "intervenc" in nizke:
         return "krízová intervencia"
     if "low arousal" in nizke or "lowarousal" in nizke:
         return "Low Arousal poradenstvo"
-    if "vzdeláv" in nizke or "vzdelav" in nizke or "tréning" in nizke or "trening" in nizke or "kurz" in nizke:
+    if any(v in nizke for v in ("vzdelav", "trening", "skolen", "seminar", "vycvik", "kurz", "vikendov")):
         return "vzdelávanie"
-    if "kouč" in nizke or "kouc" in nizke:
+    if "kouc" in nizke:
         return "koučing"
     if "psychosoci" in nizke or "poradenstv" in nizke:
         return "psychosociálne poradenstvo"
@@ -638,6 +675,7 @@ def spracuj_spravu_dry_run(sprava: dict[str, Any] | None) -> dict[str, Any]:
         f"Priorita: {priorita}",
     ]
     prehlad["navrh_odpovede"] = navrh_odpovede(prehlad)
+    prehlad["formular"] = extrahuj_polia_formulara(data)
     return prehlad
 
 
@@ -696,6 +734,7 @@ def skontroluj_schranku(
         if spracovane.get("citlive") is True:
             citlive.append(_citlive_zaznam(sprava))
             continue
+        spracovane["formular"] = extrahuj_polia_formulara(sprava)
         vlakna.append(spracovane)
     if not vlakna:
         vysledok = _prazdny_vysledok(PRAZDNA_SCHRANKA, pripojeny=True, dry_run=dry)
@@ -904,6 +943,33 @@ def _zostav_gmail_service() -> Any:
     return build("gmail", "v1", credentials=creds, cache_discovery=False)
 
 
+def _dekoduj_gmail_data(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        padded = text + "=" * (-len(text) % 4)
+        return base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+
+
+def _text_z_gmail_payload(payload: dict[str, Any] | None) -> str:
+    data = payload if isinstance(payload, dict) else {}
+    mime = str(data.get("mimeType") or "").lower()
+    telo = data.get("body") if isinstance(data.get("body"), dict) else {}
+    if mime.startswith("text/plain"):
+        dekod = _dekoduj_gmail_data(telo.get("data"))
+        if dekod.strip():
+            return dekod
+    for cast in data.get("parts") or []:
+        if isinstance(cast, dict):
+            najdene = _text_z_gmail_payload(cast)
+            if najdene.strip():
+                return najdene
+    return _dekoduj_gmail_data(telo.get("data"))
+
+
 def _rozbal_gmail_spravu(raw: dict[str, Any] | None) -> dict[str, Any]:
     data = raw if isinstance(raw, dict) else {}
     payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
@@ -911,11 +977,259 @@ def _rozbal_gmail_spravu(raw: dict[str, Any] | None) -> dict[str, Any]:
     for item in payload.get("headers") or []:
         if isinstance(item, dict) and item.get("name"):
             headers[str(item.get("name"))] = str(item.get("value") or "")
+    telo = _text_z_gmail_payload(payload) or _bezpecny_text(data.get("snippet"))
     return {
         "id": _bezpecny_text(data.get("id")),
         "odosielatel": headers.get("From", ""),
         "predmet": headers.get("Subject", ""),
         "datum": headers.get("Date", ""),
-        "text": _bezpecny_text(data.get("snippet")),
+        "text": _bezpecny_text(telo) or _bezpecny_text(data.get("snippet")),
         "headers": headers,
     }
+
+
+_EMAIL_KONTAKT = re.compile(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", re.I)
+_TEL_KONTAKT = re.compile(r"(?:\+|00)?\d[\d\s\-/]{7,}\d")
+_CAS_VZOR = re.compile(r"\b(?:o|od|zaciatok|začiatok)?\s*(\d{1,2})[:.](\d{2})\b", re.I)
+_HODINY_VZOR = re.compile(r"\b(\d+(?:[.,]\d+)?)\s*(?:h|hod|hodin|hodín|hodiny)\b", re.I)
+_DATUM_ISO = re.compile(r"\b(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\b")
+_DATUM_SK = re.compile(r"\b(\d{1,2})\.\s*(\d{1,2})\.\s*(20\d{2})\b")
+_MIESTO_VZOR = re.compile(
+    r"(?:miesto|mieste|v meste|lokalita)\s*[:\-]?\s*([A-ZÁÄČĎÉÍĹĽŇÓÔŔŠŤÚÝŽ][\wÁÄČĎÉÍĹĽŇÓÔŔŠŤÚÝŽáäčďéíĺľňóôŕšťúýž\- ]{1,40})",
+    re.I,
+)
+_V_MESTE = re.compile(
+    r"\b(?:v|vo)\s+([A-ZÁÄČĎÉÍĹĽŇÓÔŔŠŤÚÝŽ][\wÁÄČĎÉÍĹĽŇÓÔŔŠŤÚÝŽáäčďéíĺľňóôŕšťúýž\-]{2,30})\b"
+)
+
+
+def sluzba_pre_formular(typ_sluzby: str, text: str = "") -> str:
+    nizke = _bez_diakritiky(f"{typ_sluzby} {text}")
+    if "skupin" in nizke:
+        return "Skupinová supervízia (SS)"
+    if "individu" in nizke:
+        return "Individuálna supervízia (SI)"
+    if "kriz" in nizke or "intervenc" in nizke:
+        return "Krízová intervencia (KI)"
+    if any(v in nizke for v in ("vzdelav", "skolen", "seminar", "vycvik", "kurz", "trening", "vikendov")):
+        return "Vzdelávanie / Kurz (V)"
+    if "konzult" in nizke or "kouc" in nizke or "poraden" in nizke:
+        return "Konzultácia v teréne (K)"
+    if "superviz" in nizke:
+        return "Supervízia"
+    return "Iné"
+
+
+def _najdi_datum(text: str) -> str:
+    m_iso = _DATUM_ISO.search(text)
+    if m_iso:
+        try:
+            return date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))).isoformat()
+        except ValueError:
+            pass
+    m_sk = _DATUM_SK.search(text)
+    if m_sk:
+        try:
+            return date(int(m_sk.group(3)), int(m_sk.group(2)), int(m_sk.group(1))).isoformat()
+        except ValueError:
+            pass
+    mesiace = {
+        "januar": 1,
+        "februar": 2,
+        "marec": 3,
+        "april": 4,
+        "maj": 5,
+        "jun": 6,
+        "jul": 7,
+        "august": 8,
+        "september": 9,
+        "oktober": 10,
+        "november": 11,
+        "december": 12,
+    }
+    nizke = _bez_diakritiky(text)
+    for nazov, cislo in mesiace.items():
+        if nazov in nizke:
+            rok = date.today().year
+            if cislo < date.today().month:
+                rok += 1
+            return date(rok, cislo, 1).isoformat()
+    return ""
+
+
+def _najdi_cas(text: str) -> str:
+    zhoda = _CAS_VZOR.search(text)
+    if not zhoda:
+        return ""
+    try:
+        hod = int(zhoda.group(1))
+        minuta = int(zhoda.group(2))
+    except ValueError:
+        return ""
+    if 0 <= hod <= 23 and 0 <= minuta <= 59:
+        return f"{hod:02d}:{minuta:02d}"
+    return ""
+
+
+def _najdi_hodiny(text: str) -> float:
+    zhoda = _HODINY_VZOR.search(text)
+    if not zhoda:
+        return 0.0
+    try:
+        return max(0.0, min(24.0, float(zhoda.group(1).replace(",", "."))))
+    except ValueError:
+        return 0.0
+
+
+def _najdi_miesto(text: str) -> str:
+    zhoda = _MIESTO_VZOR.search(text)
+    if zhoda:
+        return zhoda.group(1).strip(" .,;")
+    zhoda = _V_MESTE.search(text)
+    if zhoda:
+        kandidat = zhoda.group(1).strip(" .,;")
+        if _bez_diakritiky(kandidat) not in {"marci", "januari", "praxi", "skole", "centre"}:
+            return kandidat
+    return ""
+
+
+def _organizacia_z_odosielatela(odosielatel: str) -> str:
+    text = _bezpecny_text(odosielatel)
+    if "<" in text:
+        meno = text.split("<", 1)[0].strip().strip('"')
+        if meno:
+            return meno
+    email = _EMAIL_KONTAKT.search(text)
+    if email:
+        return email.group(0)
+    return text
+
+
+def extrahuj_polia_formulara(sprava: dict[str, Any] | None) -> dict[str, Any]:
+    """Vytiahne polia existujúceho formulára. Citlivý obsah vráti prázdny formulár."""
+    data = sprava if isinstance(sprava, dict) else {}
+    if je_citliva_sprava(data):
+        return {
+            "organizacia": "",
+            "klient": "",
+            "kontakt_email": "",
+            "kontakt_telefon": "",
+            "typ_sluzby": "",
+            "sluzba": "",
+            "datum": "",
+            "cas": "",
+            "hodiny": 0.0,
+            "miesto": "",
+            "poznamka": "",
+            "citlive": True,
+        }
+    odosielatel = _bezpecny_text(data.get("odosielatel") or data.get("institucia"))
+    predmet = _bezpecny_text(data.get("predmet"))
+    telo = _odstran_podpis(_bezpecny_text(data.get("text")))
+    spoj = f"{predmet}\n{telo}"
+    org = _organizacia_z_odosielatela(odosielatel)
+    emaily = _EMAIL_KONTAKT.findall(f"{odosielatel}\n{spoj}")
+    telefony = []
+    for najdeny in _TEL_KONTAKT.findall(spoj):
+        cislice = re.sub(r"\D", "", najdeny)
+        if len(cislice) >= 9:
+            telefony.append(najdeny.strip())
+    typ = _typ_sluzby(spoj)
+    hodiny = _najdi_hodiny(spoj)
+    miesto = _najdi_miesto(spoj) or org
+    return {
+        "organizacia": org,
+        "klient": org,
+        "kontakt_email": emaily[0] if emaily else "",
+        "kontakt_telefon": telefony[0] if telefony else "",
+        "typ_sluzby": typ,
+        "sluzba": sluzba_pre_formular(typ, spoj),
+        "datum": _najdi_datum(spoj),
+        "cas": _najdi_cas(spoj),
+        "hodiny": hodiny,
+        "miesto": miesto,
+        "poznamka": predmet,
+        "citlive": False,
+        "message_id": _bezpecny_text(data.get("id")),
+    }
+
+
+def predvyplnenie_formulara(zdroj: dict[str, Any] | None) -> dict[str, Any]:
+    """Namapuje dopyt alebo extrakciu na kľúče existujúceho formulára."""
+    data = zdroj if isinstance(zdroj, dict) else {}
+    formular = data.get("formular") if isinstance(data.get("formular"), dict) else data
+    org = _bezpecny_text(
+        formular.get("organizacia")
+        or formular.get("klient")
+        or data.get("org")
+        or data.get("miesto")
+        or data.get("partner")
+    )
+    miesto = _bezpecny_text(formular.get("miesto") or data.get("miesto") or org)
+    hodiny = formular.get("hodiny") if formular.get("hodiny") not in (None, "") else data.get("hodiny")
+    try:
+        hodiny_f = max(0.0, min(24.0, float(hodiny or 0.0)))
+    except (TypeError, ValueError):
+        hodiny_f = 0.0
+    sluzba = _bezpecny_text(formular.get("sluzba") or data.get("sluzby") or data.get("sluzba"))
+    if not sluzba:
+        sluzba = sluzba_pre_formular(str(formular.get("typ_sluzby") or ""), str(data.get("predmet") or ""))
+    return {
+        "partner": org or miesto,
+        "miesto": miesto or org,
+        "organizacia": org,
+        "email": _bezpecny_text(formular.get("kontakt_email") or data.get("email")),
+        "telefon": _bezpecny_text(formular.get("kontakt_telefon") or data.get("telefon")),
+        "sluzba": sluzba,
+        "sluzby": sluzba,
+        "datum_akcie": _bezpecny_text(formular.get("datum") or data.get("datum_akcie") or data.get("datum")),
+        "cas": _bezpecny_text(formular.get("cas") or data.get("cas")),
+        "hodiny": hodiny_f if hodiny_f > 0 else 6.0,
+        "poznamka": _bezpecny_text(formular.get("poznamka") or data.get("poznamka") or data.get("predmet")),
+        "dopyt_id": data.get("id") or data.get("dopyt_id"),
+        "krajina": _bezpecny_text(data.get("krajina") or "SR") or "SR",
+    }
+
+
+def zapis_dopyty_z_vysledku(vysledok: dict[str, Any] | None) -> list[int]:
+    """Uloží nájdené dopyty do zoznamu. Citlivé vlákna a faktúry sa nezapisujú."""
+    data = vysledok if isinstance(vysledok, dict) else {}
+    ulozene: list[int] = []
+    try:
+        from databaze import vloz_dopyt
+    except Exception:
+        return ulozene
+    for vlakno in data.get("vlakna") or []:
+        if not isinstance(vlakno, dict):
+            continue
+        if vlakno.get("citlive") is True or vlakno.get("odmietnute") is True:
+            continue
+        formular = vlakno.get("formular") if isinstance(vlakno.get("formular"), dict) else extrahuj_polia_formulara(vlakno)
+        if formular.get("citlive") is True:
+            continue
+        msg_id = _bezpecny_text(vlakno.get("id") or formular.get("message_id"))
+        if not msg_id:
+            continue
+        dopyt_id = vloz_dopyt(
+            {
+                "message_id": msg_id,
+                "thread_subject": _bezpecny_text(vlakno.get("predmet")),
+                "odosielatel": _bezpecny_text(vlakno.get("odosielatel")),
+                "predmet": _bezpecny_text(vlakno.get("predmet")),
+                "org": _bezpecny_text(formular.get("organizacia")),
+                "email": _bezpecny_text(formular.get("kontakt_email")),
+                "telefon": _bezpecny_text(formular.get("kontakt_telefon")),
+                "sluzby": _bezpecny_text(formular.get("sluzba") or vlakno.get("typ_sluzby")),
+                "hodiny": float(formular.get("hodiny") or 0.0),
+                "miesto": _bezpecny_text(formular.get("miesto") or formular.get("organizacia")),
+                "datum_akcie": _bezpecny_text(formular.get("datum")),
+                "cas": _bezpecny_text(formular.get("cas")),
+                "poznamka": _bezpecny_text(formular.get("poznamka")),
+                "stav": "NOVÝ",
+                "krajina": "SR",
+            }
+        )
+        if dopyt_id:
+            vlakno["dopyt_id"] = int(dopyt_id)
+            ulozene.append(int(dopyt_id))
+    return ulozene
