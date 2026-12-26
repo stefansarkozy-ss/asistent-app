@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sys
+import threading
 from datetime import datetime, time, timedelta
 from typing import Any
 
@@ -1162,6 +1163,91 @@ def _over_prekrytie_terminu(datum: Any, miesto: str, krajina: str, zaciatok: str
     except Exception:
         prazdne["dovod"] = "Google Kalendár sa nepodarilo overiť."
         return prazdne
+
+
+GMAIL_AUTO_TIMEOUT_S = 6.0
+GMAIL_RUCNE_TIMEOUT_S = 8.0
+_GMAIL_SECRETS_KLUCE = (
+    "gmail_token",
+    "GMAIL_TOKEN_JSON",
+    "ETIEN_GMAIL_TOKEN_JSON",
+    "gmail",
+)
+
+
+def _gmail_prazdny_vysledok(sprava: str) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "dry_run": True,
+        "pripojeny": False,
+        "pocet": 0,
+        "sprava": sprava,
+        "vlakna": [],
+        "fakturacia": [],
+        "citlive": [],
+        "mimo_dopytov": [],
+        "odoslane": False,
+        "stitky_pridelene": False,
+    }
+
+
+def _gmail_ma_secrets() -> bool:
+    try:
+        tajomstva = st.secrets
+    except Exception:
+        return False
+    for kluc in _GMAIL_SECRETS_KLUCE:
+        try:
+            if kluc in tajomstva:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _gmail_ma_token() -> bool:
+    try:
+        from moduly.gmail_filter_modul import gmail_je_pripojeny
+
+        return bool(gmail_je_pripojeny())
+    except Exception:
+        return False
+
+
+def _gmail_dry_run_s_timeoutom(timeout_s: float) -> dict[str, Any]:
+    """Spustí Gmail dry-run v daemon vlákne. UI čaká najviac timeout_s."""
+    vysledok: dict[str, Any] = {}
+
+    def _beh() -> None:
+        try:
+            from moduly.gmail_filter_modul import skontroluj_schranku
+
+            vysledok["data"] = skontroluj_schranku(dry_run=True)
+        except Exception:
+            vysledok["chyba"] = True
+
+    vlakno = threading.Thread(target=_beh, daemon=True)
+    vlakno.start()
+    vlakno.join(float(timeout_s))
+    if vlakno.is_alive():
+        return _gmail_prazdny_vysledok(
+            "Gmail kontrola trvala príliš dlho. Použite tlačidlo."
+        )
+    data = vysledok.get("data")
+    if isinstance(data, dict):
+        return data
+    return _gmail_prazdny_vysledok("Gmail kontrola sa nespustila.")
+
+
+def _gmail_auto_dry_run() -> dict[str, Any]:
+    """Jednorazový auto dry-run. Bez tokenu nespúšťa sieť a nikdy nerobí rerun."""
+    ma_token = _gmail_ma_token()
+    ma_secrets = _gmail_ma_secrets()
+    if not ma_token:
+        return _gmail_prazdny_vysledok("Gmail nie je pripojený.")
+    if ma_token or ma_secrets:
+        return _gmail_dry_run_s_timeoutom(GMAIL_AUTO_TIMEOUT_S)
+    return _gmail_prazdny_vysledok("Gmail nie je pripojený.")
 
 
 def _zobraz_blok_vynimky(dovody: list[str], kontext: str, uz_potvrdene: bool) -> bool:
@@ -3134,19 +3220,38 @@ elif "Veliteľský mostík" in menu:
         "-category:promotions -category:social -category:forums -from:noreply. "
         "Nič sa neodosiela a štítok sa neprideľuje bez potvrdenia."
     )
-    from moduly.gmail_filter_modul import skontroluj_schranku
-
     if not st.session_state.get("gmail_dry_run_nacitane"):
-        st.session_state["gmail_dry_run_vysledok"] = skontroluj_schranku(dry_run=True)
         st.session_state["gmail_dry_run_nacitane"] = True
+        try:
+            st.session_state["gmail_dry_run_vysledok"] = _gmail_auto_dry_run()
+        except Exception:
+            st.session_state["gmail_dry_run_vysledok"] = _gmail_prazdny_vysledok(
+                "Gmail kontrola sa nespustila."
+            )
     if st.button("Skontrolovať Gmail (dry-run)", key="btn_gmail_dry_run"):
-        st.session_state["gmail_dry_run_vysledok"] = skontroluj_schranku(dry_run=True)
+        try:
+            st.session_state["gmail_dry_run_vysledok"] = _gmail_dry_run_s_timeoutom(
+                GMAIL_RUCNE_TIMEOUT_S
+            )
+        except Exception:
+            st.session_state["gmail_dry_run_vysledok"] = _gmail_prazdny_vysledok(
+                "Gmail kontrola sa nespustila."
+            )
     gmail_vysledok = st.session_state.get("gmail_dry_run_vysledok")
     if isinstance(gmail_vysledok, dict):
         from moduly.gmail_filter_modul import predvyplnenie_formulara, zapis_dopyty_z_vysledku
 
-        zapis_dopyty_z_vysledku(gmail_vysledok)
-        st.info(str(gmail_vysledok.get("sprava") or ""))
+        try:
+            if gmail_vysledok.get("pripojeny") is not False:
+                zapis_dopyty_z_vysledku(gmail_vysledok)
+        except Exception:
+            pass
+        gmail_sprava = str(gmail_vysledok.get("sprava") or "")
+        if gmail_vysledok.get("pripojeny") is False:
+            if gmail_sprava:
+                st.caption(gmail_sprava)
+        else:
+            st.info(gmail_sprava)
         st.subheader("Dopyty")
         dopyty = [v for v in (gmail_vysledok.get("vlakna") or []) if isinstance(v, dict)]
         for vlakno in dopyty:

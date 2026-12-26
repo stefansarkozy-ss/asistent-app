@@ -173,6 +173,22 @@ class GmailFilterDryRunTests(unittest.TestCase):
         self.assertIn("skontroluj_schranku(dry_run=True)", zdroj)
         self.assertIn("-label:Etien/Fakturacia", zdroj)
         self.assertIn("Etien/Spracované", zdroj)
+        self.assertIn("GMAIL_AUTO_TIMEOUT_S", zdroj)
+        self.assertIn("_gmail_auto_dry_run", zdroj)
+        self.assertIn("vlakno.join", zdroj)
+        self.assertIn('st.session_state["gmail_dry_run_nacitane"] = True', zdroj)
+        auto_idx = zdroj.find('if not st.session_state.get("gmail_dry_run_nacitane"):')
+        tlacidlo_idx = zdroj.find('if st.button("Skontrolovať Gmail (dry-run)"')
+        self.assertGreater(auto_idx, 0)
+        self.assertGreater(tlacidlo_idx, auto_idx)
+        auto_blok = zdroj[auto_idx:tlacidlo_idx]
+        self.assertIn("try:", auto_blok)
+        self.assertIn("except Exception:", auto_blok)
+        self.assertNotIn("st.rerun()", auto_blok)
+        self.assertLess(
+            auto_blok.find('st.session_state["gmail_dry_run_nacitane"] = True'),
+            auto_blok.find("_gmail_auto_dry_run()"),
+        )
 
 
 if __name__ == "__main__":
