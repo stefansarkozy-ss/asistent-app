@@ -415,22 +415,31 @@ st.markdown(
         border: 1px solid rgba(56, 189, 248, 0.35);
         box-shadow: 0 12px 26px -10px rgba(15, 23, 42, 0.32);
     }
+    .st-key-inbox_dopyty_grid,
     .st-key-email_check_toolbar,
     .st-key-db_query_toolbar {
         margin-top: 0.1rem !important;
         margin-bottom: 0.25rem !important;
     }
+    .st-key-inbox_dopyty_grid [data-testid="stVerticalBlock"],
     .st-key-email_check_toolbar [data-testid="stVerticalBlock"],
     .st-key-db_query_toolbar [data-testid="stVerticalBlock"] {
-        gap: 0.2rem !important;
+        gap: 0.35rem !important;
     }
+    .st-key-inbox_dopyty_grid [data-testid="stHorizontalBlock"],
     .st-key-db_query_toolbar [data-testid="stHorizontalBlock"],
     .st-key-email_check_toolbar [data-testid="stHorizontalBlock"] {
         align-items: center !important;
     }
+    .st-key-inbox_dopyty_grid [data-testid="stMarkdownContainer"],
     .st-key-db_query_toolbar [data-testid="stMarkdownContainer"],
     .st-key-email_check_toolbar [data-testid="stMarkdownContainer"] {
         margin-bottom: 0 !important;
+    }
+    .st-key-inbox_dopyty_grid .stButton > button {
+        min-height: 2.5rem !important;
+        white-space: normal !important;
+        overflow-wrap: anywhere !important;
     }
     .compact-section-title {
         margin: 0;
@@ -504,21 +513,19 @@ st.markdown(
         white-space: normal;
     }
     @media (max-width: 768px) {
-        .st-key-email_check_toolbar [data-testid="stHorizontalBlock"] {
-            flex-wrap: wrap !important;
-        }
-        .st-key-email_check_toolbar [data-testid="stColumn"],
-        .st-key-email_check_toolbar [data-testid="column"] {
-            min-width: min(100%, 11rem) !important;
-            flex: 1 1 11rem !important;
-        }
+        .st-key-inbox_dopyty_grid [data-testid="stHorizontalBlock"],
+        .st-key-email_check_toolbar [data-testid="stHorizontalBlock"],
         .st-key-db_query_toolbar [data-testid="stHorizontalBlock"] {
             flex-wrap: wrap !important;
         }
+        .st-key-inbox_dopyty_grid [data-testid="stColumn"],
+        .st-key-inbox_dopyty_grid [data-testid="column"],
+        .st-key-email_check_toolbar [data-testid="stColumn"],
+        .st-key-email_check_toolbar [data-testid="column"],
         .st-key-db_query_toolbar [data-testid="stColumn"],
         .st-key-db_query_toolbar [data-testid="column"] {
-            min-width: min(100%, 10.5rem) !important;
-            flex: 1 1 10.5rem !important;
+            min-width: min(100%, 11rem) !important;
+            flex: 1 1 11rem !important;
         }
         .compact-section-title {
             white-space: normal;
@@ -1897,6 +1904,12 @@ def _dopln_riadky_predvolby(sluzba: str | None, hodiny: float | None, kraj: str,
     _ = moznosti
 
 
+def _nastav_krajinu_rychlo(kod: str) -> None:
+    kraj = "ČR" if str(kod or "").strip().upper() in {"CZ", "ČR", "CR", "CZK"} else "SR"
+    st.session_state["form_krajina_sel"] = kraj
+    _aktualizuj_menu_a_legislativu()
+
+
 def _aplikuj_rychlu_predvolbu_formulara(nazov: str) -> None:
     data = dict(RYCHLE_SABLONY.get(str(nazov or "").strip()) or {})
     if not data:
@@ -3258,111 +3271,15 @@ elif "Veliteľský mostík" in menu:
             st.session_state["gmail_dry_run_vysledok"] = _gmail_prazdny_vysledok(
                 "Kontrola e-mailov sa nespustila."
             )
-    with st.container(key="email_check_toolbar"):
-        em_nadpis, em_btn, em_stav = st.columns(
-            [0.85, 1.35, 2.4],
-            vertical_alignment="center",
-            gap="small",
-            wrap=True,
-        )
-        em_nadpis.markdown('<div class="compact-section-title">E-maily</div>', unsafe_allow_html=True)
-        with em_btn:
-            skontrolovat_emaily = st.button(
-                "Skontrolovať e-maily",
-                key="btn_gmail_dry_run",
-                use_container_width=True,
-            )
-        if skontrolovat_emaily:
-            try:
-                with st.spinner("Prebieha kontrola e-mailov…"):
-                    st.session_state["gmail_dry_run_vysledok"] = _gmail_kontrola_s_timeoutom(
-                        GMAIL_RUCNE_TIMEOUT_S
-                    )
-            except Exception:
-                st.session_state["gmail_dry_run_vysledok"] = _gmail_prazdny_vysledok(
-                    "Kontrola e-mailov sa nespustila."
-                )
-        gmail_vysledok = st.session_state.get("gmail_dry_run_vysledok")
-        gmail_sprava = ""
-        if isinstance(gmail_vysledok, dict):
-            gmail_sprava = str(gmail_vysledok.get("sprava") or "")
-        with em_stav:
-            if gmail_sprava:
-                st.markdown(
-                    f'<div class="email-check-status">{html.escape(gmail_sprava)}</div>',
-                    unsafe_allow_html=True,
-                )
+    gmail_vysledok = st.session_state.get("gmail_dry_run_vysledok")
     if isinstance(gmail_vysledok, dict):
-        from moduly.gmail_filter_modul import predvyplnenie_formulara, zapis_dopyty_z_vysledku
+        from moduly.gmail_filter_modul import zapis_dopyty_z_vysledku
 
         try:
             if gmail_vysledok.get("pripojeny") is not False:
                 zapis_dopyty_z_vysledku(gmail_vysledok)
         except Exception:
             pass
-        dopyty = [v for v in (gmail_vysledok.get("vlakna") or []) if isinstance(v, dict)]
-        for vlakno in dopyty:
-            id_hash = str(vlakno.get("id_hash") or "x")
-            with st.expander(f"Karta dopytu {id_hash}", expanded=False):
-                for riadok in vlakno.get("prehlad") or []:
-                    st.write(f"- {riadok}")
-                formular = vlakno.get("formular") if isinstance(vlakno.get("formular"), dict) else {}
-                if formular and formular.get("citlive") is not True:
-                    st.caption(
-                        f"{formular.get('organizacia') or '—'} · {formular.get('sluzba') or '—'} · "
-                        f"{formular.get('datum') or 'bez dátumu'} · {formular.get('hodiny') or '—'} h"
-                    )
-                if st.button("Otvoriť", key=f"btn_gmail_otvor_{id_hash}"):
-                    from databaze import nacitaj_dopyt
-
-                    zaznam = None
-                    if vlakno.get("dopyt_id"):
-                        zaznam = nacitaj_dopyt(int(vlakno.get("dopyt_id")))
-                    payload = predvyplnenie_formulara(zaznam or vlakno)
-                    payload["id"] = vlakno.get("dopyt_id") or payload.get("dopyt_id")
-                    prenes_dopyt_do_etien_command(payload, prepni_na_mostik=True)
-                    st.rerun()
-        ids_na_stitok = [
-            str(v.get("id") or "")
-            for v in dopyty
-            if str(v.get("id") or "").strip() and v.get("odmietnute") is not True
-        ]
-        if ids_na_stitok:
-            potvrd_stitok = st.checkbox(
-                "Potvrdzujem označenie náhľadu štítkom Etien/Spracované",
-                value=False,
-                key="chk_gmail_stitok",
-            )
-            if st.button("Označiť Etien/Spracované", key="btn_gmail_stitok", disabled=not potvrd_stitok):
-                from moduly.gmail_filter_modul import oznac_spracovane
-
-                st.session_state["gmail_stitok_vysledok"] = oznac_spracovane(
-                    ids_na_stitok,
-                    potvrdene_clovekom=True,
-                    dry_run=False,
-                )
-        if dopyty:
-            for vlakno in dopyty:
-                if vlakno.get("odmietnute") is True or vlakno.get("citlive") is True:
-                    continue
-                id_hash = str(vlakno.get("id_hash") or "x")
-                exp_key = f"exp_gmail_odpoved_{id_hash}"
-                with st.expander(
-                    "Odpoveď (na vyžiadanie)",
-                    expanded=False,
-                    key=exp_key,
-                    on_change="rerun",
-                ):
-                    if st.session_state.get(exp_key):
-                        from moduly.gmail_filter_modul import navrh_odpovede
-
-                        navrh = navrh_odpovede(vlakno)
-                        if "+421 908 166 828" not in navrh:
-                            navrh = navrh.rstrip() + "\nTel.: +421 908 166 828"
-                        st.text(navrh)
-        stitok_vysledok = st.session_state.get("gmail_stitok_vysledok")
-        if isinstance(stitok_vysledok, dict) and stitok_vysledok.get("dovod"):
-            st.caption(str(stitok_vysledok.get("dovod")))
 
     @st.fragment(run_every="30s")
     def _sekcia_databazovy_dopyt() -> None:
@@ -3373,9 +3290,9 @@ elif "Veliteľský mostík" in menu:
         if pocet_novych < 0:
             pocet_novych = 0
 
-        with st.container(key="db_query_toolbar"):
-            q_nadpis, q_title, q_btn = st.columns(
-                [0.85, 1.55, 1.35],
+        with st.container(key="inbox_dopyty_grid"):
+            col_nazov, col_btn, col_info = st.columns(
+                [1.2, 1.8, 2.2],
                 vertical_alignment="center",
                 gap="small",
                 wrap=True,
@@ -3384,18 +3301,46 @@ elif "Veliteľský mostík" in menu:
             stav_filter = "VŠETKY"
             limit_rows = 20
             st.session_state["q_search_text"] = ""
-            q_nadpis.markdown('<div class="compact-section-title">Dopyty</div>', unsafe_allow_html=True)
-            if pocet_novych > 0:
-                q_title.markdown(
-                    f'<div class="db-query-title"><span class="db-query-badge db-query-badge-alert">Databázový dopyt · {pocet_novych}</span></div>',
-                    unsafe_allow_html=True,
+            col_nazov.markdown('<div class="compact-section-title">E-maily</div>', unsafe_allow_html=True)
+            col_nazov.markdown('<div class="compact-section-title">Dopyty</div>', unsafe_allow_html=True)
+            with col_btn:
+                skontrolovat_emaily = st.button(
+                    "Skontrolovať e-maily",
+                    key="btn_gmail_dry_run",
+                    use_container_width=True,
                 )
-            else:
-                q_title.markdown(
-                    '<div class="db-query-title"><span class="db-query-badge db-query-badge-idle">Databázový dopyt · 0</span></div>',
-                    unsafe_allow_html=True,
-                )
-            nacitat = q_btn.button("Načítať záznam", key="btn_query_db", use_container_width=True)
+                nacitat = st.button("Načítať záznam", key="btn_query_db", use_container_width=True)
+            if skontrolovat_emaily:
+                try:
+                    with st.spinner("Prebieha kontrola e-mailov…"):
+                        st.session_state["gmail_dry_run_vysledok"] = _gmail_kontrola_s_timeoutom(
+                            GMAIL_RUCNE_TIMEOUT_S
+                        )
+                except Exception:
+                    st.session_state["gmail_dry_run_vysledok"] = _gmail_prazdny_vysledok(
+                        "Kontrola e-mailov sa nespustila."
+                    )
+                st.rerun()
+            gmail_vysledok_riadok = st.session_state.get("gmail_dry_run_vysledok")
+            gmail_sprava = ""
+            if isinstance(gmail_vysledok_riadok, dict):
+                gmail_sprava = str(gmail_vysledok_riadok.get("sprava") or "")
+            with col_info:
+                if gmail_sprava:
+                    st.markdown(
+                        f'<div class="email-check-status">{html.escape(gmail_sprava)}</div>',
+                        unsafe_allow_html=True,
+                    )
+                if pocet_novych > 0:
+                    st.markdown(
+                        f'<div class="db-query-title"><span class="db-query-badge db-query-badge-alert">Databázový dopyt · {pocet_novych}</span></div>',
+                        unsafe_allow_html=True,
+                    )
+                else:
+                    st.markdown(
+                        '<div class="db-query-title"><span class="db-query-badge db-query-badge-idle">Databázový dopyt · 0</span></div>',
+                        unsafe_allow_html=True,
+                    )
 
         if nacitat:
             try:
@@ -3515,11 +3460,97 @@ elif "Veliteľský mostík" in menu:
 
     _sekcia_databazovy_dopyt()
 
+    gmail_vysledok = st.session_state.get("gmail_dry_run_vysledok")
+    if isinstance(gmail_vysledok, dict):
+        from moduly.gmail_filter_modul import predvyplnenie_formulara
+
+        dopyty = [v for v in (gmail_vysledok.get("vlakna") or []) if isinstance(v, dict)]
+        for vlakno in dopyty:
+            id_hash = str(vlakno.get("id_hash") or "x")
+            with st.expander(f"Karta dopytu {id_hash}", expanded=False):
+                for riadok in vlakno.get("prehlad") or []:
+                    st.write(f"- {riadok}")
+                formular = vlakno.get("formular") if isinstance(vlakno.get("formular"), dict) else {}
+                if formular and formular.get("citlive") is not True:
+                    st.caption(
+                        f"{formular.get('organizacia') or '—'} · {formular.get('sluzba') or '—'} · "
+                        f"{formular.get('datum') or 'bez dátumu'} · {formular.get('hodiny') or '—'} h"
+                    )
+                if st.button("Otvoriť", key=f"btn_gmail_otvor_{id_hash}"):
+                    from databaze import nacitaj_dopyt
+
+                    zaznam = None
+                    if vlakno.get("dopyt_id"):
+                        zaznam = nacitaj_dopyt(int(vlakno.get("dopyt_id")))
+                    payload = predvyplnenie_formulara(zaznam or vlakno)
+                    payload["id"] = vlakno.get("dopyt_id") or payload.get("dopyt_id")
+                    prenes_dopyt_do_etien_command(payload, prepni_na_mostik=True)
+                    st.rerun()
+        ids_na_stitok = [
+            str(v.get("id") or "")
+            for v in dopyty
+            if str(v.get("id") or "").strip() and v.get("odmietnute") is not True
+        ]
+        if ids_na_stitok:
+            potvrd_stitok = st.checkbox(
+                "Potvrdzujem označenie náhľadu štítkom Etien/Spracované",
+                value=False,
+                key="chk_gmail_stitok",
+            )
+            if st.button("Označiť Etien/Spracované", key="btn_gmail_stitok", disabled=not potvrd_stitok):
+                from moduly.gmail_filter_modul import oznac_spracovane
+
+                st.session_state["gmail_stitok_vysledok"] = oznac_spracovane(
+                    ids_na_stitok,
+                    potvrdene_clovekom=True,
+                    dry_run=False,
+                )
+        if dopyty:
+            for vlakno in dopyty:
+                if vlakno.get("odmietnute") is True or vlakno.get("citlive") is True:
+                    continue
+                id_hash = str(vlakno.get("id_hash") or "x")
+                exp_key = f"exp_gmail_odpoved_{id_hash}"
+                with st.expander(
+                    "Odpoveď (na vyžiadanie)",
+                    expanded=False,
+                    key=exp_key,
+                    on_change="rerun",
+                ):
+                    if st.session_state.get(exp_key):
+                        from moduly.gmail_filter_modul import navrh_odpovede
+
+                        navrh = navrh_odpovede(vlakno)
+                        if "+421 908 166 828" not in navrh:
+                            navrh = navrh.rstrip() + "\nTel.: +421 908 166 828"
+                        st.text(navrh)
+        stitok_vysledok = st.session_state.get("gmail_stitok_vysledok")
+        if isinstance(stitok_vysledok, dict) and stitok_vysledok.get("dovod"):
+            st.caption(str(stitok_vysledok.get("dovod")))
+
     # ==========================================
     # ETIEN-COMMAND & KARTA DOPYTU
     # ==========================================
     with st.container(border=True):
-        st.markdown("**Rýchle predvoľby SR / CZ**")
+        st.markdown("**Krajina / región**")
+        kraj_teraz = str(st.session_state.get("form_krajina_sel") or "SR")
+        k_sr, k_cz = st.columns(2)
+        k_sr.button(
+            "SR",
+            key="btn_krajina_sr",
+            use_container_width=True,
+            type="primary" if kraj_teraz == "SR" else "secondary",
+            on_click=_nastav_krajinu_rychlo,
+            args=("SR",),
+        )
+        k_cz.button(
+            "CZ",
+            key="btn_krajina_cz",
+            use_container_width=True,
+            type="primary" if kraj_teraz == "ČR" else "secondary",
+            on_click=_nastav_krajinu_rychlo,
+            args=("CZ",),
+        )
         p1, p2, p3, p4 = st.columns(4)
         p1.button("SR Trnava", key="btn_predvolba_sr_trnava", use_container_width=True, on_click=_aplikuj_rychlu_predvolbu_formulara, args=("SR Trnava SI",))
         p2.button("SR Piešťany", key="btn_predvolba_sr_piestany", use_container_width=True, on_click=_aplikuj_rychlu_predvolbu_formulara, args=("SR Piešťany SS",))
