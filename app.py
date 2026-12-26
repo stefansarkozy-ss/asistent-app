@@ -483,7 +483,35 @@ st.markdown(
         letter-spacing: 0.04em;
         box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.35), 0 10px 22px rgba(185, 28, 28, 0.32);
     }
+    .st-key-email_check_toolbar [data-testid="stHorizontalBlock"] {
+        align-items: center !important;
+    }
+    .st-key-email_check_toolbar .stButton > button {
+        min-height: 2.5rem !important;
+        white-space: normal !important;
+        overflow-wrap: anywhere !important;
+    }
+    .email-check-status {
+        width: 100%;
+        min-height: 2.5rem;
+        display: flex;
+        align-items: center;
+        color: #334155;
+        font-size: 0.95rem;
+        line-height: 1.35;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+        white-space: normal;
+    }
     @media (max-width: 768px) {
+        .st-key-email_check_toolbar [data-testid="stHorizontalBlock"] {
+            flex-wrap: wrap !important;
+        }
+        .st-key-email_check_toolbar [data-testid="stColumn"],
+        .st-key-email_check_toolbar [data-testid="column"] {
+            min-width: min(100%, 11rem) !important;
+            flex: 1 1 11rem !important;
+        }
         .st-key-db_query_toolbar [data-testid="stHorizontalBlock"] {
             flex-wrap: wrap !important;
         }
@@ -3228,17 +3256,39 @@ elif "Veliteľský mostík" in menu:
             st.session_state["gmail_dry_run_vysledok"] = _gmail_prazdny_vysledok(
                 "Kontrola e-mailov sa nespustila."
             )
-    if st.button("Skontrolovať e-maily", key="btn_gmail_dry_run"):
-        try:
-            with st.spinner("Prebieha kontrola e-mailov…"):
-                st.session_state["gmail_dry_run_vysledok"] = _gmail_kontrola_s_timeoutom(
-                    GMAIL_RUCNE_TIMEOUT_S
-                )
-        except Exception:
-            st.session_state["gmail_dry_run_vysledok"] = _gmail_prazdny_vysledok(
-                "Kontrola e-mailov sa nespustila."
+    with st.container(key="email_check_toolbar"):
+        em_btn, em_stav = st.columns(
+            [1.2, 2.8],
+            vertical_alignment="center",
+            gap="small",
+            wrap=True,
+        )
+        with em_btn:
+            skontrolovat_emaily = st.button(
+                "Skontrolovať e-maily",
+                key="btn_gmail_dry_run",
+                use_container_width=True,
             )
-    gmail_vysledok = st.session_state.get("gmail_dry_run_vysledok")
+        if skontrolovat_emaily:
+            try:
+                with st.spinner("Prebieha kontrola e-mailov…"):
+                    st.session_state["gmail_dry_run_vysledok"] = _gmail_kontrola_s_timeoutom(
+                        GMAIL_RUCNE_TIMEOUT_S
+                    )
+            except Exception:
+                st.session_state["gmail_dry_run_vysledok"] = _gmail_prazdny_vysledok(
+                    "Kontrola e-mailov sa nespustila."
+                )
+        gmail_vysledok = st.session_state.get("gmail_dry_run_vysledok")
+        gmail_sprava = ""
+        if isinstance(gmail_vysledok, dict):
+            gmail_sprava = str(gmail_vysledok.get("sprava") or "")
+        with em_stav:
+            if gmail_sprava:
+                st.markdown(
+                    f'<div class="email-check-status">{html.escape(gmail_sprava)}</div>',
+                    unsafe_allow_html=True,
+                )
     if isinstance(gmail_vysledok, dict):
         from moduly.gmail_filter_modul import predvyplnenie_formulara, zapis_dopyty_z_vysledku
 
@@ -3247,12 +3297,6 @@ elif "Veliteľský mostík" in menu:
                 zapis_dopyty_z_vysledku(gmail_vysledok)
         except Exception:
             pass
-        gmail_sprava = str(gmail_vysledok.get("sprava") or "")
-        if gmail_vysledok.get("pripojeny") is False:
-            if gmail_sprava:
-                st.caption(gmail_sprava)
-        else:
-            st.info(gmail_sprava)
         st.subheader("Dopyty")
         dopyty = [v for v in (gmail_vysledok.get("vlakna") or []) if isinstance(v, dict)]
         for vlakno in dopyty:
@@ -3334,11 +3378,8 @@ elif "Veliteľský mostík" in menu:
                 gap="small",
                 wrap=True,
             )
-            q_hladaj = st.text_input(
-                "Hľadať záznam",
-                key="q_search_text",
-                placeholder="Miesto, služba, dátum… (bez diakritiky)",
-            )
+            q_hladaj = ""
+            st.session_state["q_search_text"] = ""
             if pocet_novych > 0:
                 q_title.markdown(
                     f'<div class="db-query-title"><span class="db-query-badge db-query-badge-alert">Databázový dopyt · {pocet_novych}</span></div>',
@@ -3418,7 +3459,7 @@ elif "Veliteľský mostík" in menu:
                             from moduly.search_index_modul import nacitaj_pre_ui
 
                             hladanie = nacitaj_pre_ui(
-                                str(st.session_state.get("q_search_text") or ""),
+                                "",
                                 filter_stav=stav_filter,
                                 limit=int(limit_rows),
                             )
@@ -3457,7 +3498,7 @@ elif "Veliteľský mostík" in menu:
                             from moduly.search_index_modul import nacitaj_pre_ui
 
                             hladanie = nacitaj_pre_ui(
-                                str(st.session_state.get("q_search_text") or ""),
+                                "",
                                 filter_stav=stav_filter,
                                 limit=int(limit_rows),
                             )
