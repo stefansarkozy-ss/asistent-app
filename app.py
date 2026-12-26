@@ -42,7 +42,6 @@ if "databaze" not in sys.modules:
 
 from databaze import get_connection, pocet_novych_dopytov, vloz_dopyt
 from dirigent import (
-    STAVY_DOPYTU,
     EtienNeurosytemConductor,
     na_eur,
 )
@@ -416,31 +415,35 @@ st.markdown(
         border: 1px solid rgba(56, 189, 248, 0.35);
         box-shadow: 0 12px 26px -10px rgba(15, 23, 42, 0.32);
     }
-    .st-key-db_query_toolbar [data-testid="stHorizontalBlock"] {
-        align-items: center !important;
-    }
-    .st-key-db_query_toolbar [data-testid="stColumn"]:nth-child(-n+2),
-    .st-key-db_query_toolbar [data-testid="column"]:nth-child(-n+2) {
-        align-self: flex-end !important;
-        display: flex !important;
-        flex-direction: column !important;
-        justify-content: flex-end !important;
-    }
-    .st-key-db_query_toolbar [data-testid="stColumn"]:first-child,
-    .st-key-db_query_toolbar [data-testid="column"]:first-child {
-        align-items: flex-start !important;
-    }
-    .st-key-db_query_toolbar [data-testid="stMarkdownContainer"] {
-        margin-bottom: 0 !important;
-    }
-    .st-key-db_query_toolbar [data-testid="stWidgetLabel"] {
+    .st-key-email_check_toolbar,
+    .st-key-db_query_toolbar {
+        margin-top: 0.1rem !important;
         margin-bottom: 0.25rem !important;
     }
-    .st-key-db_query_toolbar [data-testid="stSelectbox"] [role="group"],
-    .st-key-db_query_toolbar [data-testid="stNumberInputContainer"] {
-        min-height: 2.5rem !important;
-        height: 2.5rem !important;
-        box-sizing: border-box !important;
+    .st-key-email_check_toolbar [data-testid="stVerticalBlock"],
+    .st-key-db_query_toolbar [data-testid="stVerticalBlock"] {
+        gap: 0.2rem !important;
+    }
+    .st-key-db_query_toolbar [data-testid="stHorizontalBlock"],
+    .st-key-email_check_toolbar [data-testid="stHorizontalBlock"] {
+        align-items: center !important;
+    }
+    .st-key-db_query_toolbar [data-testid="stMarkdownContainer"],
+    .st-key-email_check_toolbar [data-testid="stMarkdownContainer"] {
+        margin-bottom: 0 !important;
+    }
+    .compact-section-title {
+        margin: 0;
+        padding: 0;
+        min-height: 2.5rem;
+        display: flex;
+        align-items: center;
+        font-size: 1.15rem;
+        font-weight: 700;
+        line-height: 1.25;
+        color: #0f172a;
+        overflow-wrap: anywhere;
+        white-space: nowrap;
     }
     .db-query-title {
         width: 100%;
@@ -483,9 +486,6 @@ st.markdown(
         letter-spacing: 0.04em;
         box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.35), 0 10px 22px rgba(185, 28, 28, 0.32);
     }
-    .st-key-email_check_toolbar [data-testid="stHorizontalBlock"] {
-        align-items: center !important;
-    }
     .st-key-email_check_toolbar .stButton > button {
         min-height: 2.5rem !important;
         white-space: normal !important;
@@ -519,6 +519,9 @@ st.markdown(
         .st-key-db_query_toolbar [data-testid="column"] {
             min-width: min(100%, 10.5rem) !important;
             flex: 1 1 10.5rem !important;
+        }
+        .compact-section-title {
+            white-space: normal;
         }
         .st-key-service_rows_block [data-testid="stHorizontalBlock"] {
             flex-wrap: wrap !important;
@@ -3246,7 +3249,6 @@ elif "Veliteľský mostík" in menu:
         unsafe_allow_html=True,
     )
 
-    st.subheader("E-maily")
     if not st.session_state.get("gmail_dry_run_nacitane"):
         st.session_state["gmail_dry_run_nacitane"] = True
         try:
@@ -3257,12 +3259,13 @@ elif "Veliteľský mostík" in menu:
                 "Kontrola e-mailov sa nespustila."
             )
     with st.container(key="email_check_toolbar"):
-        em_btn, em_stav = st.columns(
-            [1.2, 2.8],
+        em_nadpis, em_btn, em_stav = st.columns(
+            [0.85, 1.35, 2.4],
             vertical_alignment="center",
             gap="small",
             wrap=True,
         )
+        em_nadpis.markdown('<div class="compact-section-title">E-maily</div>', unsafe_allow_html=True)
         with em_btn:
             skontrolovat_emaily = st.button(
                 "Skontrolovať e-maily",
@@ -3297,7 +3300,6 @@ elif "Veliteľský mostík" in menu:
                 zapis_dopyty_z_vysledku(gmail_vysledok)
         except Exception:
             pass
-        st.subheader("Dopyty")
         dopyty = [v for v in (gmail_vysledok.get("vlakna") or []) if isinstance(v, dict)]
         for vlakno in dopyty:
             id_hash = str(vlakno.get("id_hash") or "x")
@@ -3372,14 +3374,17 @@ elif "Veliteľský mostík" in menu:
             pocet_novych = 0
 
         with st.container(key="db_query_toolbar"):
-            q_title, q_btn, q_filter, q_limit = st.columns(
-                [2.2, 1.3, 1.5, 1.1],
+            q_nadpis, q_title, q_btn = st.columns(
+                [0.85, 1.55, 1.35],
                 vertical_alignment="center",
                 gap="small",
                 wrap=True,
             )
             q_hladaj = ""
+            stav_filter = "VŠETKY"
+            limit_rows = 20
             st.session_state["q_search_text"] = ""
+            q_nadpis.markdown('<div class="compact-section-title">Dopyty</div>', unsafe_allow_html=True)
             if pocet_novych > 0:
                 q_title.markdown(
                     f'<div class="db-query-title"><span class="db-query-badge db-query-badge-alert">Databázový dopyt · {pocet_novych}</span></div>',
@@ -3391,19 +3396,6 @@ elif "Veliteľský mostík" in menu:
                     unsafe_allow_html=True,
                 )
             nacitat = q_btn.button("Načítať záznam", key="btn_query_db", use_container_width=True)
-            stav_filter = q_filter.selectbox(
-                "Filter stavu",
-                ["VŠETKY"] + STAVY_DOPYTU,
-                key="q_stav_select",
-            )
-            limit_rows = q_limit.number_input(
-                "Počet riadkov",
-                min_value=5,
-                max_value=200,
-                value=20,
-                step=5,
-                key="q_limit_num",
-            )
 
         if nacitat:
             try:
