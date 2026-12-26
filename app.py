@@ -504,16 +504,20 @@ st.markdown(
         overflow-wrap: anywhere !important;
     }
     .email-check-status {
-        width: 100%;
+        height: auto;
         min-height: 2.5rem;
-        display: flex;
-        align-items: center;
-        color: #334155;
-        font-size: 0.95rem;
-        line-height: 1.35;
+        max-width: 100%;
+        white-space: normal;
         overflow-wrap: anywhere;
         word-break: break-word;
-        white-space: normal;
+        text-align: left;
+        justify-content: flex-start;
+    }
+    .service-row-del-spacer {
+        display: block;
+        width: 100%;
+        min-height: 2.5rem;
+        height: 2.5rem;
     }
     .dopyt-akcia-suhrn {
         margin: 0;
@@ -888,6 +892,22 @@ def _zakladna_sluzba_pre_cennik(sluzba_text: str) -> str:
 
 def _predvolena_sadzba_pre_sluzbu(sluzba_nazov: str, krajina_kod: str) -> float:
     return round(max(0.0, _cislo(sadzba_za_hodinu(_zakladna_sluzba_pre_cennik(sluzba_nazov), krajina_kod), 0.0)), 2)
+
+
+def _krok_ceny_za_hodinu(kraj_kod: str) -> float:
+    return 50.0 if str(kraj_kod or "") == "ČR" else 5.0
+
+
+def _format_ceny_za_hodinu(kraj_kod: str) -> str:
+    return "%.0f" if str(kraj_kod or "") == "ČR" else "%.2f"
+
+
+def _zaokruhli_cenu_za_hodinu(hodnota: Any, kraj_kod: str) -> float:
+    krok = _krok_ceny_za_hodinu(kraj_kod)
+    cislo = max(0.0, _cislo(hodnota, 0.0))
+    if krok >= 50.0:
+        return float(int(round(cislo / krok) * krok))
+    return round(cislo, 2)
 
 
 def _vypocitaj_naklad_km_z_paliva(
@@ -1631,6 +1651,79 @@ def _on_riadok_sluzba_change(row_id: str) -> None:
 def _on_riadok_hodiny_change() -> None:
     _oznac_manualne_pole("hodiny")
     _prepocitaj_casy_sluzby_a_cesty(_aktualny_sucet_hodin_z_riadkov())
+
+
+def _on_riadok_sadzba_change(row_id: str) -> None:
+    kraj_kod = _aktualna_krajina_kod()
+    st.session_state[f"row_sadzba_{row_id}"] = _zaokruhli_cenu_za_hodinu(
+        st.session_state.get(f"row_sadzba_{row_id}"),
+        kraj_kod,
+    )
+
+
+def _vykresli_riadok_sluzby(
+    *,
+    idx_r: int,
+    rid: str,
+    sluzby_moznosti: list[str],
+    kraj_kod: str,
+    mena_kod: str,
+    sym_kod: str,
+    moze_zmazat: bool,
+) -> tuple[str, float, float]:
+    c_sl, c_hd, c_sz, c_sub, c_del = st.columns(
+        [2.3, 0.85, 1.1, 1.0, 0.42],
+        vertical_alignment="center",
+        gap="small",
+        wrap=True,
+    )
+    sl_sel = c_sl.selectbox(
+        f"Služba {idx_r + 1}",
+        sluzby_moznosti,
+        key=f"row_sluzba_{rid}",
+        on_change=_on_riadok_sluzba_change,
+        args=(rid,),
+    )
+    hd_val = c_hd.number_input(
+        "Hodiny (h)",
+        min_value=0.0,
+        max_value=24.0,
+        step=0.5,
+        key=f"row_hodiny_{rid}",
+        on_change=_on_riadok_hodiny_change,
+    )
+    sz_val = c_sz.number_input(
+        f"Cena / 1h ({sym_kod})",
+        min_value=0.0,
+        step=_krok_ceny_za_hodinu(kraj_kod),
+        format=_format_ceny_za_hodinu(kraj_kod),
+        key=f"row_sadzba_{rid}",
+        on_change=_on_riadok_sadzba_change,
+        args=(rid,),
+    )
+    desatiny = 0 if mena_kod == "CZK" else 2
+    medzisucet_r = round(
+        max(0.0, _cislo(hd_val, 0.0)) * max(0.0, _cislo(sz_val, 0.0)),
+        desatiny,
+    )
+    c_sub.markdown(
+        f'<div class="etien-line-subtotal">{peniaze(medzisucet_r, mena_kod)}</div>',
+        unsafe_allow_html=True,
+    )
+    if moze_zmazat:
+        c_del.button(
+            "✕",
+            key=f"btn_del_row_{rid}",
+            help="Odstrániť tento riadok služby",
+            on_click=_odstran_riadok_sluzby,
+            args=(rid,),
+        )
+    else:
+        c_del.markdown(
+            '<div class="service-row-del-spacer" aria-hidden="true"></div>',
+            unsafe_allow_html=True,
+        )
+    return str(sl_sel), max(0.0, _cislo(hd_val, 0.0)), max(0.0, _cislo(sz_val, 0.0))
 
 
 def _on_sluzba_od_change() -> None:
@@ -3449,7 +3542,7 @@ elif "Veliteľský mostík" in menu:
             with col_info:
                 if gmail_sprava:
                     st.markdown(
-                        f'<div class="email-check-status">{html.escape(gmail_sprava)}</div>',
+                        f'<div class="db-query-title"><span class="db-query-badge db-query-badge-idle email-check-status">{html.escape(gmail_sprava)}</span></div>',
                         unsafe_allow_html=True,
                     )
                 if pocet_novych > 0:
@@ -3732,7 +3825,6 @@ elif "Veliteľský mostík" in menu:
 
         rows_state = st.session_state.get(SERVICE_ROWS_KEY) or []
         polozky_s_hodinami_a_sadzbou: list[tuple[str, float, float]] = []
-        odstranit_id: str | None = None
 
         with st.container(key="service_rows_block"):
             for idx_r, r_item in enumerate(rows_state):
@@ -3746,58 +3838,22 @@ elif "Veliteľský mostík" in menu:
                         _predvolena_sadzba_pre_sluzbu(str(st.session_state[f"row_sluzba_{rid}"]), kraj_kod),
                     ),
                 )
-
-                if idx_r == 0:
-                    c_sl, c_hd, c_sz, c_sub = st.columns(
-                        [2.5, 0.9, 1.15, 1.05],
-                        vertical_alignment="center",
-                        gap="small",
-                        wrap=True,
-                    )
-                else:
-                    c_sl, c_hd, c_sz, c_sub, c_del = st.columns(
-                        [2.3, 0.85, 1.1, 1.0, 0.42],
-                        vertical_alignment="center",
-                        gap="small",
-                        wrap=True,
-                    )
-
-                sl_sel = c_sl.selectbox(
-                    f"Služba {idx_r + 1}",
-                    sluzby_moznosti,
-                    key=f"row_sluzba_{rid}",
-                    on_change=_on_riadok_sluzba_change,
-                    args=(rid,),
-                )
-                hd_val = c_hd.number_input(
-                    "Hodiny (h)",
-                    min_value=0.0,
-                    max_value=24.0,
-                    step=0.5,
-                    key=f"row_hodiny_{rid}",
-                    on_change=_on_riadok_hodiny_change,
-                )
-                sz_val = c_sz.number_input(
-                    f"Cena / 1h ({sym_kod})",
-                    min_value=0.0,
-                    step=5.0,
-                    key=f"row_sadzba_{rid}",
+                st.session_state[f"row_sadzba_{rid}"] = _zaokruhli_cenu_za_hodinu(
+                    st.session_state.get(f"row_sadzba_{rid}"),
+                    kraj_kod,
                 )
 
-                medzisucet_r = round(max(0.0, _cislo(hd_val, 0.0)) * max(0.0, _cislo(sz_val, 0.0)), 2)
-                c_sub.markdown(
-                    f'<div class="etien-line-subtotal">{peniaze(medzisucet_r, mena_kod)}</div>',
-                    unsafe_allow_html=True,
+                sl_sel, hd_val, sz_val = _vykresli_riadok_sluzby(
+                    idx_r=idx_r,
+                    rid=rid,
+                    sluzby_moznosti=sluzby_moznosti,
+                    kraj_kod=kraj_kod,
+                    mena_kod=mena_kod,
+                    sym_kod=sym_kod,
+                    moze_zmazat=idx_r > 0,
                 )
-                if idx_r > 0:
-                    if c_del.button("✕", key=f"btn_del_row_{rid}", help="Odstrániť tento riadok služby"):
-                        odstranit_id = rid
 
-                polozky_s_hodinami_a_sadzbou.append((str(sl_sel), max(0.0, _cislo(hd_val, 0.0)), max(0.0, _cislo(sz_val, 0.0))))
-
-            if odstranit_id is not None:
-                _odstran_riadok_sluzby(odstranit_id)
-                st.rerun()
+                polozky_s_hodinami_a_sadzbou.append((sl_sel, hd_val, sz_val))
 
             with st.container(key="add_service_wrap"):
                 add_col, _add_rest = st.columns([1.55, 3.45])
