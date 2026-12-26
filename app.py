@@ -438,6 +438,9 @@ st.markdown(
     }
     .st-key-inbox_dopyty_grid .stButton > button {
         min-height: 2.5rem !important;
+        height: 2.5rem !important;
+        padding-top: 0.35rem !important;
+        padding-bottom: 0.35rem !important;
         white-space: normal !important;
         overflow-wrap: anywhere !important;
     }
@@ -1369,7 +1372,7 @@ def _spusti_tichy_predstartovy_audit(
 ) -> list[str]:
     zavazne: list[str] = []
     if not str(ciel or "").strip():
-        zavazne.append("Chýba Cieľ / partner / región – doplňte kľúčový údaj pred uložením.")
+        zavazne.append("Chýba Organizácia / partner – doplňte kľúčový údaj pred uložením.")
     if (
         _cislo(hodiny, 0.0) < 0
         or _cislo(cas_cesta_h, 0.0) < 0
@@ -1708,9 +1711,15 @@ def _km_useku(odkial: str, kam: str) -> float | None:
     return None
 
 
+def _ciel_pre_trasu() -> str:
+    mesto = str(st.session_state.get("form_miesto_akcie") or "").strip()
+    org = str(st.session_state.get("form_miesto") or "").strip()
+    return mesto or org
+
+
 def _body_retaze() -> list[str]:
     start = str(st.session_state.get("form_vychodisko") or "Bratislava").strip() or "Bratislava"
-    ciel = str(st.session_state.get("form_miesto") or "").strip()
+    ciel = _ciel_pre_trasu()
     body = [start]
     for bod in _medzizastavky_ciste() + ([ciel] if ciel else []):
         if bez_diakritiky(bod) != bez_diakritiky(body[-1]):
@@ -1742,7 +1751,7 @@ def _chyba_trasy_bez_km() -> bool:
     if _aktualne_km_spolu() > 0.0:
         return False
     start = str(st.session_state.get("form_vychodisko") or "Bratislava").strip().casefold()
-    ciel = str(st.session_state.get("form_miesto") or "").strip()
+    ciel = _ciel_pre_trasu()
     if ciel and ciel.casefold() != start:
         return True
     return any(bod.casefold() != start for bod in _medzizastavky_ciste())
@@ -1782,7 +1791,7 @@ def _spusti_trasovanie_z_formulara(*, prepis_km: bool = True, prepis_cestu: bool
             st.session_state["form_km"] = float(km_retaze)
             st.session_state["form_km_tam_a_spat"] = False
     else:
-        miesto = str(st.session_state.get("form_miesto") or "").strip()
+        miesto = _ciel_pre_trasu()
         km_najdene = _km_tam_pre_miesto(miesto) if miesto else None
         if prepis_km and km_najdene is not None:
             st.session_state["form_km"] = float(km_najdene)
@@ -1907,7 +1916,7 @@ def _dopln_riadky_predvolby(sluzba: str | None, hodiny: float | None, kraj: str,
 def _nastav_krajinu_rychlo(kod: str) -> None:
     kraj = "ČR" if str(kod or "").strip().upper() in {"CZ", "ČR", "CR", "CZK"} else "SR"
     st.session_state["form_krajina_sel"] = kraj
-    _aktualizuj_menu_a_legislativu()
+    _on_krajina_alebo_palivo_change()
 
 
 def _aplikuj_rychlu_predvolbu_formulara(nazov: str) -> None:
@@ -1938,6 +1947,7 @@ def _aplikuj_rychlu_predvolbu_formulara(nazov: str) -> None:
             cesta_db = max(0.0, min(24.0, cesta_raw))
     st.session_state["cmd_dotaz_in"] = miesto
     st.session_state["form_miesto"] = miesto
+    st.session_state["form_miesto_akcie"] = miesto
     st.session_state.pop(AKTIVNY_DOPYT_ID_KEY, None)
     st.session_state["form_krajina_sel"] = kraj
     if "vychodisko" not in manual:
@@ -2829,13 +2839,20 @@ def _on_cmd_partner_change() -> None:
         _spusti_trasovanie_z_formulara(prepis_km=_cislo(st.session_state.get("form_km"), 0.0) <= 0.0)
 
 
+def _on_mesto_change() -> None:
+    cisty = str(st.session_state.get("form_miesto_akcie") or "").strip()
+    if cisty:
+        st.session_state[MISSING_TARGET_ATTEMPT_KEY] = False
+        st.session_state["form_krajina_sel"] = kod_krajiny(cisty)
+        _aktualizuj_menu_a_legislativu()
+    _spusti_trasovanie_z_formulara(prepis_km=True)
+
+
 def _on_form_miesto_change() -> None:
     moznosti = _ziskaj_sluzby_moznosti()
     cisty = str(st.session_state.get("form_miesto") or "").strip()
     if cisty:
         st.session_state[MISSING_TARGET_ATTEMPT_KEY] = False
-        st.session_state["form_krajina_sel"] = kod_krajiny(cisty)
-        _aktualizuj_menu_a_legislativu()
         _spusti_trasovanie_z_formulara(prepis_km=True)
     if not cisty:
         return
@@ -3206,6 +3223,9 @@ elif "Systém & Diagnostika" in menu:
     git_vetva = _nazov_git_vetvy()
     if git_vetva:
         st.caption(f"Git vetva: {git_vetva}")
+    st.caption(
+        f"Štart výjazdu: {str(st.session_state.get('form_vychodisko') or 'Bratislava').strip() or 'Bratislava'}"
+    )
     d1, d2, d3, d4, d5 = st.columns(5)
     if d1.button("🧬 Radar (len čítanie)", use_container_width=True, key="btn_diag_radar"):
         st.session_state[NAV_DIAG_KEY] = "radar"
@@ -3563,29 +3583,29 @@ elif "Veliteľský mostík" in menu:
                 unsafe_allow_html=True,
             )
 
-        f1, f2, f3, f4 = st.columns([1.05, 1.85, 1.15, 0.75])
+        f1, f2, f3 = st.columns([1.05, 1.85, 1.35])
         cmd_datum = f1.date_input("Dátum akcie", key="form_datum_akcie")
         form_miesto = f2.text_input(
-            "Cieľ / partner / región",
+            "Organizácia / partner",
             key="form_miesto",
             on_change=_on_form_miesto_change,
         )
-        form_vychodisko = f3.text_input(
-            "Východisko (štart)",
-            key="form_vychodisko",
-            on_change=_on_vychodisko_change,
+        form_miesto_akcie = f3.text_input(
+            "Mesto / obec",
+            key="form_miesto_akcie",
+            on_change=_on_mesto_change,
         )
-        k1, k2, k3 = st.columns([1.4, 1.1, 1.5])
+        if not str(st.session_state.get("form_vychodisko") or "").strip():
+            st.session_state["form_vychodisko"] = "Bratislava"
+        form_vychodisko = str(st.session_state.get("form_vychodisko") or "Bratislava").strip() or "Bratislava"
+        k1, k2 = st.columns([1.4, 1.1])
         k1.text_input("Kontakt e-mail", key="form_kontakt_email")
         k2.text_input("Kontakt telefón", key="form_kontakt_telefon")
-        k3.text_input("Miesto", key="form_miesto_akcie")
         st.text_input("Poznámka", key="form_poznamka")
-        kraj_kod = f4.selectbox(
-            "Krajina",
-            ["SR", "ČR"],
-            key="form_krajina_sel",
-            on_change=_on_krajina_alebo_palivo_change,
-        )
+        kraj_kod = str(st.session_state.get("form_krajina_sel") or "SR")
+        if kraj_kod not in LEGISLATIVA:
+            kraj_kod = "SR"
+            st.session_state["form_krajina_sel"] = kraj_kod
         mena_kod = LEGISLATIVA[kraj_kod]["mena"]
         sym_kod = LEGISLATIVA[kraj_kod]["symbol"]
         if str(st.session_state.get("form_mena") or "") != mena_kod:
@@ -3668,7 +3688,7 @@ elif "Veliteľský mostík" in menu:
                 on_change=_on_cesta_hodiny_change,
             )
 
-        kontext_vynimky = _kontext_vynimky(cmd_datum, form_miesto)
+        kontext_vynimky = _kontext_vynimky(cmd_datum, str(form_miesto or form_miesto_akcie or "").strip())
         potvrdena_vynimka = _synchronizuj_suhlas_vynimky(kontext_vynimky)
         sluzba_pre_kontrolu = _sluzba_z_riadkov_formulara()
         km_pre_kontrolu = _aktualne_km_spolu()
@@ -3680,11 +3700,11 @@ elif "Veliteľský mostík" in menu:
             km_pre_kontrolu,
             cesta_pre_kontrolu,
             ubyt_pre_kontrolu,
-            form_miesto,
+            str(form_miesto or form_miesto_akcie or "").strip(),
         )
         audit_vynimky = _audit_vynimky_formulara(
             datum=cmd_datum,
-            miesto=form_miesto,
+            miesto=str(form_miesto or form_miesto_akcie or "").strip(),
             sluzba=sluzba_pre_kontrolu,
             hodiny=_aktualny_sucet_hodin_z_riadkov(),
             cesta_h=cesta_pre_kontrolu,
@@ -3908,10 +3928,10 @@ elif "Veliteľský mostík" in menu:
             unsafe_allow_html=True,
         )
 
-        ma_vyplneny_ciel = bool(str(form_miesto or "").strip())
+        ma_vyplneny_ciel = bool(str(form_miesto or form_miesto_akcie or "").strip())
         prekrytie = _over_prekrytie_terminu(
             cmd_datum,
-            form_miesto,
+            str(form_miesto or form_miesto_akcie or "").strip(),
             kraj_kod,
             cesta_od_val.strftime("%H:%M"),
             sluzba_do_val.strftime("%H:%M"),
@@ -3988,12 +4008,12 @@ elif "Veliteľský mostík" in menu:
             nahlad_payload = build_inquiry_payload(
                 {
                     "dopyt_id": st.session_state.get(AKTIVNY_DOPYT_ID_KEY) or "",
-                    "klient": str(form_miesto or "").strip(),
-                    "partner": str(form_miesto or "").strip(),
+                    "klient": str(form_miesto or form_miesto_akcie or "").strip(),
+                    "partner": str(form_miesto or form_miesto_akcie or "").strip(),
                     "datum": cmd_datum.strftime("%Y-%m-%d"),
                     "cas_od": sluzba_od_val.strftime("%H:%M"),
                     "cas_do": sluzba_do_val.strftime("%H:%M"),
-                    "trasa": f"{str(form_vychodisko or 'Bratislava').strip()} → {str(form_miesto or '').strip()} · {text_km}",
+                    "trasa": f"{str(form_vychodisko or 'Bratislava').strip()} → {_ciel_pre_trasu()} · {text_km}",
                     "rozsah_prace": f"{sluzba_kombi} ({_sk_cislo(spolu_hodiny, 1)} h)",
                     "suma": peniaze(celkova_suma_balika, mena_kod),
                     "email": str(st.session_state.get("form_preview_email") or ""),
@@ -4010,9 +4030,9 @@ elif "Veliteľský mostík" in menu:
                 "cas_od": sluzba_od_val.strftime("%H:%M"),
                 "koniec": sluzba_do_val.strftime("%H:%M"),
                 "cas_do": sluzba_do_val.strftime("%H:%M"),
-                "miesto": str(form_miesto or "").strip(),
-                "partner": str(form_miesto or "").strip(),
-                "klient": str(form_miesto or "").strip(),
+                "miesto": str(form_miesto_akcie or form_miesto or "").strip(),
+                "partner": str(form_miesto or form_miesto_akcie or "").strip(),
+                "klient": str(form_miesto or form_miesto_akcie or "").strip(),
                 "km": float(km_spolu_efektivne),
                 "payload_hash": aktualny_hash,
                 "verzia": aktualny_hash or "1",
@@ -4083,7 +4103,7 @@ elif "Veliteľský mostík" in menu:
 
         if st.button("💾 Zapísať dopyt / výjazd (+ Kniha jázd)", type="primary", use_container_width=True, key="btn_uloz_dopyt_mostik"):
             predstartove_chyby = _spusti_tichy_predstartovy_audit(
-                ciel=form_miesto,
+                ciel=str(form_miesto or form_miesto_akcie or "").strip(),
                 hodiny=spolu_hodiny,
                 cas_cesta_h=form_cesta_pre_vypocet,
                 kilometre_spolu=km_spolu_efektivne,
@@ -4115,7 +4135,7 @@ elif "Veliteľský mostík" in menu:
                     if (celkove_okno_h >= 6.0 or "ki" in str(sluzba_kombi).lower() or "kríz" in str(sluzba_kombi).lower())
                     else 30
                 )
-                ciel_cisty = str(form_miesto).strip()
+                ciel_cisty = str(form_miesto or form_miesto_akcie or "").strip()
                 vychodisko_ciste = str(form_vychodisko or "Bratislava").strip()
                 datum_akcie_str = cmd_datum.strftime("%Y-%m-%d")
                 poznamka_zapis = (
@@ -4338,7 +4358,7 @@ elif "Veliteľský mostík" in menu:
                 from databaze import aktualizuj_dopyt
                 from moduly.gcal_sync_modul import zapis_formular_po_odsuhlaseni
 
-                ciel_cisty = str(form_miesto).strip()
+                ciel_cisty = str(form_miesto or form_miesto_akcie or "").strip()
                 datum_akcie_str = cmd_datum.strftime("%Y-%m-%d")
                 sluzba_na_zapis = _rozpoznaj_sluzbu_zo_skratky_alebo_textu(
                     str(sluzba_kombi or "").strip(), predvolena="Individuálna supervízia (SI)"
