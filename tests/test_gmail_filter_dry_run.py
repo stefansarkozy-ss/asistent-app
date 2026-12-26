@@ -1,6 +1,7 @@
 # Gmail filter, dry-run bez štítku a citlivostná brána. Žiadne živé Gmail volanie.
 from __future__ import annotations
 
+import os
 import unittest
 from unittest.mock import patch
 
@@ -55,6 +56,7 @@ class GmailFilterDryRunTests(unittest.TestCase):
         self.assertIn("in:inbox -label:Etien/Spracované", GMAIL_QUERY)
         self.assertIn("-label:Etien/Fakturacia", GMAIL_QUERY)
         self.assertIn("-label:Etien/Citlive", GMAIL_QUERY)
+        self.assertTrue(GMAIL_QUERY.startswith("in:inbox -label:Etien/Spracované"))
         self.assertIn("-category:promotions", GMAIL_QUERY)
         self.assertIn("-category:social", GMAIL_QUERY)
         self.assertIn("-category:forums", GMAIL_QUERY)
@@ -158,6 +160,19 @@ class GmailFilterDryRunTests(unittest.TestCase):
         self.assertIn("Dôvera – Istota – Bezpečie", vysledok.get("navrh_odpovede") or "")
         self.assertIn("Po–Pi 09:00–18:00", vysledok.get("navrh_odpovede") or "")
         self.assertNotIn("potvrdzujem termín", (vysledok.get("navrh_odpovede") or "").lower())
+
+    def test_hlavny_tok_nema_fa_ani_cervene_citlive_a_nacitava_raz(self) -> None:
+        koren = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(koren, "app.py"), encoding="utf-8") as subor:
+            zdroj = subor.read()
+        self.assertNotIn("Fakturácia / administratíva", zdroj)
+        self.assertNotIn("Citlivé / mimo AI", zdroj)
+        self.assertNotIn("Tvrdá stopka Etien/Citlive", zdroj)
+        self.assertIn("gmail_dry_run_nacitane", zdroj)
+        self.assertIn("Skontrolovať Gmail (dry-run)", zdroj)
+        self.assertIn("skontroluj_schranku(dry_run=True)", zdroj)
+        self.assertIn("-label:Etien/Fakturacia", zdroj)
+        self.assertIn("Etien/Spracované", zdroj)
 
 
 if __name__ == "__main__":

@@ -3108,9 +3108,12 @@ elif "Veliteľský mostík" in menu:
         "-category:promotions -category:social -category:forums -from:noreply. "
         "Nič sa neodosiela a štítok sa neprideľuje bez potvrdenia."
     )
-    if st.button("Skontrolovať Gmail (dry-run)", key="btn_gmail_dry_run"):
-        from moduly.gmail_filter_modul import skontroluj_schranku
+    from moduly.gmail_filter_modul import skontroluj_schranku
 
+    if not st.session_state.get("gmail_dry_run_nacitane"):
+        st.session_state["gmail_dry_run_vysledok"] = skontroluj_schranku(dry_run=True)
+        st.session_state["gmail_dry_run_nacitane"] = True
+    if st.button("Skontrolovať Gmail (dry-run)", key="btn_gmail_dry_run"):
         st.session_state["gmail_dry_run_vysledok"] = skontroluj_schranku(dry_run=True)
     gmail_vysledok = st.session_state.get("gmail_dry_run_vysledok")
     if isinstance(gmail_vysledok, dict):
@@ -3121,54 +3124,6 @@ elif "Veliteľský mostík" in menu:
             with st.expander(f"Karta dopytu {vlakno.get('id_hash') or '—'}", expanded=False):
                 for riadok in vlakno.get("prehlad") or []:
                     st.write(f"- {riadok}")
-        citlive = [v for v in (gmail_vysledok.get("citlive") or []) if isinstance(v, dict)]
-        if citlive:
-            st.subheader("Citlivé / mimo AI")
-            ids_citlive: list[str] = []
-            for vlakno in citlive:
-                st.error("Tvrdá stopka Etien/Citlive. Citlivý obsah vyžaduje ručné spracovanie mimo AI.")
-                msg_id = str(vlakno.get("id") or "").strip()
-                if msg_id:
-                    ids_citlive.append(msg_id)
-            potvrd_citlive = st.checkbox(
-                "Potvrdzujem ručné označenie citlivých vlákien štítkom Etien/Citlive",
-                value=False,
-                key="chk_gmail_citlive_stitok",
-            )
-            if st.button("Označiť Etien/Citlive", key="btn_gmail_citlive_stitok", disabled=not potvrd_citlive):
-                from moduly.gmail_filter_modul import LABEL_CITLIVE, oznac_stitkom
-
-                st.session_state["gmail_stitok_vysledok"] = oznac_stitkom(
-                    ids_citlive,
-                    nazov_stitku=LABEL_CITLIVE,
-                    potvrdene_clovekom=True,
-                    dry_run=False,
-                )
-        faktury = [v for v in (gmail_vysledok.get("fakturacia") or []) if isinstance(v, dict)]
-        if faktury:
-            st.subheader("Fakturácia / administratíva")
-            ids_fa: list[str] = []
-            for vlakno in faktury:
-                with st.expander(f"Administratíva {vlakno.get('id_hash') or '—'}", expanded=False):
-                    for riadok in vlakno.get("prehlad") or []:
-                        st.write(f"- {riadok}")
-                msg_id = str(vlakno.get("id") or "").strip()
-                if msg_id:
-                    ids_fa.append(msg_id)
-            potvrd_fa = st.checkbox(
-                "Potvrdzujem označenie fakturácie štítkom Etien/Fakturacia",
-                value=False,
-                key="chk_gmail_fa_stitok",
-            )
-            if st.button("Označiť Etien/Fakturacia", key="btn_gmail_fa_stitok", disabled=not potvrd_fa):
-                from moduly.gmail_filter_modul import LABEL_FAKTURACIA, oznac_stitkom
-
-                st.session_state["gmail_stitok_vysledok"] = oznac_stitkom(
-                    ids_fa,
-                    nazov_stitku=LABEL_FAKTURACIA,
-                    potvrdene_clovekom=True,
-                    dry_run=False,
-                )
         ids_na_stitok = [
             str(v.get("id") or "")
             for v in dopyty
@@ -3853,22 +3808,12 @@ elif "Veliteľský mostík" in menu:
             st.session_state["dispatch_policy_vysledok"] = dispatch_vysledok
             precheck = dispatch_vysledok.get("precheck") if isinstance(dispatch_vysledok.get("precheck"), dict) else {}
             kolizie = precheck.get("kolizie") if isinstance(precheck.get("kolizie"), list) else []
-            gmail_stav = st.session_state.get("gmail_dry_run_vysledok")
-            gmail_stav = gmail_stav if isinstance(gmail_stav, dict) else {}
-            ma_citlive = bool(gmail_stav.get("citlive"))
-            ma_fa = bool(gmail_stav.get("fakturacia"))
             chyba_termin = bool(precheck.get("ma_koliziu") or kolizie)
             hash_ok = dispatch_vysledok.get("hash_zhoda") is not False
             lokalita_chyba = (not ma_vyplneny_ciel) and bool(st.session_state.get(MISSING_TARGET_ATTEMPT_KEY, False))
             problem = ""
             navrh = ""
-            if ma_citlive:
-                problem = "Citlivé údaje: dispečing je zastavený."
-                navrh = "Čo s tým: tvrdá stopka pri citlivých dátach, spracujte ručne mimo AI."
-            elif ma_fa and not ma_vyplneny_ciel:
-                problem = "Vo fronte je fakturácia, nie dopyt na termín."
-                navrh = "Čo s tým: presunúť FA do administratívy."
-            elif lokalita_chyba:
+            if lokalita_chyba:
                 problem = "Chýba lokalita, termín sa nedá spoľahlivo overiť."
                 navrh = "Čo s tým: doplniť lokalitu."
             elif chyba_termin:

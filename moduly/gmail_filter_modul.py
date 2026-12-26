@@ -678,7 +678,6 @@ def skontroluj_schranku(
             return _prazdny_vysledok(GMAIL_NEPRIPOJENY, pripojeny=False, dry_run=dry)
     najdene = klient.vyhladaj(GMAIL_QUERY)
     vlakna: list[dict[str, Any]] = []
-    fakturacia: list[dict[str, Any]] = []
     citlive: list[dict[str, Any]] = []
     mimo_dopytov: list[dict[str, Any]] = []
     for sprava in najdene or []:
@@ -689,7 +688,6 @@ def skontroluj_schranku(
             citlive.append(_citlive_zaznam(sprava))
             continue
         if vetva == VETVA_FAKTURACIA:
-            fakturacia.append(_fakturacia_zaznam(sprava))
             continue
         if vetva == VETVA_MIMO:
             mimo_dopytov.append(_mimo_dopyt_zaznam(sprava, dovod))
@@ -702,7 +700,7 @@ def skontroluj_schranku(
     if not vlakna:
         vysledok = _prazdny_vysledok(PRAZDNA_SCHRANKA, pripojeny=True, dry_run=dry)
         vysledok["query"] = GMAIL_QUERY
-        vysledok["fakturacia"] = fakturacia
+        vysledok["fakturacia"] = []
         vysledok["citlive"] = citlive
         vysledok["mimo_dopytov"] = mimo_dopytov
         return vysledok
@@ -714,7 +712,7 @@ def skontroluj_schranku(
         "pocet": len(vlakna),
         "sprava": f"Nájdené relevantné vlákna: {len(vlakna)}. Nič sa neodosiela.",
         "vlakna": vlakna,
-        "fakturacia": fakturacia,
+        "fakturacia": [],
         "citlive": citlive,
         "mimo_dopytov": mimo_dopytov,
         "stitok_vytvoreny": False,

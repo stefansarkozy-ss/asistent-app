@@ -58,7 +58,7 @@ class GmailStyriVetvyTests(unittest.TestCase):
         self.assertIn("Po–Pi 09:00–18:00", vlakno.get("navrh_odpovede") or "")
         self.assertFalse(vysledok.get("odoslane"))
 
-    def test_fakturacia_nema_draft_ani_planovany_termin(self) -> None:
+    def test_fakturacia_sa_nenacita_ani_nezobrazi(self) -> None:
         sprava = {
             "id": "f1",
             "odosielatel": "Stripe <billing@stripe.com>",
@@ -70,12 +70,10 @@ class GmailStyriVetvyTests(unittest.TestCase):
         vysledok = skontroluj_schranku(FakeGmailKlient([sprava]), dry_run=True)
         self.assertEqual(vysledok.get("pocet"), 0)
         self.assertEqual(vysledok.get("vlakna"), [])
-        fa = (vysledok.get("fakturacia") or [{}])[0]
-        self.assertEqual(fa.get("navrh_odpovede"), "")
-        self.assertEqual(fa.get("priorita"), "")
-        self.assertNotEqual(fa.get("priorita"), "plánovaný termín")
-        self.assertEqual(fa.get("navrh_stitku"), LABEL_FAKTURACIA)
+        self.assertEqual(vysledok.get("fakturacia"), [])
         self.assertEqual(vysledok.get("sprava"), PRAZDNA_SCHRANKA)
+        self.assertFalse(vysledok.get("odoslane"))
+        self.assertIn("-label:Etien/Fakturacia", vysledok.get("query") or "")
 
     def test_citlive_ide_mimo_ai_bez_draftu(self) -> None:
         sprava = {
