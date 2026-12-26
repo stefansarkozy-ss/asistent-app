@@ -2774,7 +2774,6 @@ menu_moznosti = [
     "🚗 Kniha jázd (Automatická)",
     "💶 Financmajster (Ekonomika)",
     "🛠️ Systém & Diagnostika",
-    "🧪 Laboratórium / Red-team",
 ]
 
 if NAV_MENU_KEY not in st.session_state or st.session_state[NAV_MENU_KEY] not in menu_moznosti:
@@ -2786,11 +2785,6 @@ def _on_hlavna_navigacia() -> None:
 
 def _otvor_system_diagnostiku() -> None:
     st.session_state[NAV_MENU_KEY] = "🛠️ Systém & Diagnostika"
-    st.session_state[NAV_DIAG_KEY] = ""
-
-
-def _otvor_laboratorium() -> None:
-    st.session_state[NAV_MENU_KEY] = "🧪 Laboratórium / Red-team"
     st.session_state[NAV_DIAG_KEY] = ""
 
 
@@ -2807,19 +2801,11 @@ menu = st.sidebar.radio(
 )
 
 st.sidebar.markdown("---")
-_vykresli_outbox_suhrn()
-
 st.sidebar.button(
     "🛠️ Systém & Diagnostika",
     use_container_width=True,
     key="btn_otvor_system",
     on_click=_otvor_system_diagnostiku,
-)
-st.sidebar.button(
-    "🧪 Laboratórium / Red-team",
-    use_container_width=True,
-    key="btn_otvor_lab",
-    on_click=_otvor_laboratorium,
 )
 
 with st.sidebar.expander("Rýchla karta", expanded=False):
@@ -3106,17 +3092,6 @@ elif "Systém & Diagnostika" in menu:
         )
         st.caption("Palivo, cena a spotreba sa upravujú priamo vo formulári dopytu pod výpočtom.")
 
-elif "Laboratórium" in menu:
-    st.header("🧪 Laboratórium / Red-team")
-    st.caption("Interné simulácie, red-team návrhy a korekcie. Predvolene mimo prevádzkového dispečingu.")
-    st.selectbox(
-        "Scenár simulácie",
-        options=["ok", "piatok", "vikend", "hold", "mena"],
-        key="etien_retazec_vzor_scenar",
-    )
-    st.markdown("**Návrhy na vylepšenie**")
-    _vykresli_evolve_kartu(_evolve_pamet())
-
 elif "Veliteľský mostík" in menu:
     st.markdown(
         """
@@ -3128,7 +3103,11 @@ elif "Veliteľský mostík" in menu:
     )
 
     st.subheader("Gmail dry-run")
-    st.caption("Filter: in:inbox -label:Etien/Spracované. Nič sa neodosiela a štítok sa neprideľuje bez potvrdenia.")
+    st.caption(
+        "Filter: in:inbox -label:Etien/Spracované -label:Etien/Fakturacia -label:Etien/Citlive "
+        "-category:promotions -category:social -category:forums -from:noreply. "
+        "Nič sa neodosiela a štítok sa neprideľuje bez potvrdenia."
+    )
     if st.button("Skontrolovať Gmail (dry-run)", key="btn_gmail_dry_run"):
         from moduly.gmail_filter_modul import skontroluj_schranku
 
@@ -3136,17 +3115,64 @@ elif "Veliteľský mostík" in menu:
     gmail_vysledok = st.session_state.get("gmail_dry_run_vysledok")
     if isinstance(gmail_vysledok, dict):
         st.info(str(gmail_vysledok.get("sprava") or ""))
-        for vlakno in gmail_vysledok.get("vlakna") or []:
-            if not isinstance(vlakno, dict):
-                continue
-            with st.expander(f"Vlákno {vlakno.get('id_hash') or '—'}", expanded=False):
+        st.subheader("Dopyty")
+        dopyty = [v for v in (gmail_vysledok.get("vlakna") or []) if isinstance(v, dict)]
+        for vlakno in dopyty:
+            with st.expander(f"Karta dopytu {vlakno.get('id_hash') or '—'}", expanded=False):
                 for riadok in vlakno.get("prehlad") or []:
                     st.write(f"- {riadok}")
-                st.text(str(vlakno.get("navrh_odpovede") or ""))
+        citlive = [v for v in (gmail_vysledok.get("citlive") or []) if isinstance(v, dict)]
+        if citlive:
+            st.subheader("Citlivé / mimo AI")
+            ids_citlive: list[str] = []
+            for vlakno in citlive:
+                st.error("Tvrdá stopka Etien/Citlive. Citlivý obsah vyžaduje ručné spracovanie mimo AI.")
+                msg_id = str(vlakno.get("id") or "").strip()
+                if msg_id:
+                    ids_citlive.append(msg_id)
+            potvrd_citlive = st.checkbox(
+                "Potvrdzujem ručné označenie citlivých vlákien štítkom Etien/Citlive",
+                value=False,
+                key="chk_gmail_citlive_stitok",
+            )
+            if st.button("Označiť Etien/Citlive", key="btn_gmail_citlive_stitok", disabled=not potvrd_citlive):
+                from moduly.gmail_filter_modul import LABEL_CITLIVE, oznac_stitkom
+
+                st.session_state["gmail_stitok_vysledok"] = oznac_stitkom(
+                    ids_citlive,
+                    nazov_stitku=LABEL_CITLIVE,
+                    potvrdene_clovekom=True,
+                    dry_run=False,
+                )
+        faktury = [v for v in (gmail_vysledok.get("fakturacia") or []) if isinstance(v, dict)]
+        if faktury:
+            st.subheader("Fakturácia / administratíva")
+            ids_fa: list[str] = []
+            for vlakno in faktury:
+                with st.expander(f"Administratíva {vlakno.get('id_hash') or '—'}", expanded=False):
+                    for riadok in vlakno.get("prehlad") or []:
+                        st.write(f"- {riadok}")
+                msg_id = str(vlakno.get("id") or "").strip()
+                if msg_id:
+                    ids_fa.append(msg_id)
+            potvrd_fa = st.checkbox(
+                "Potvrdzujem označenie fakturácie štítkom Etien/Fakturacia",
+                value=False,
+                key="chk_gmail_fa_stitok",
+            )
+            if st.button("Označiť Etien/Fakturacia", key="btn_gmail_fa_stitok", disabled=not potvrd_fa):
+                from moduly.gmail_filter_modul import LABEL_FAKTURACIA, oznac_stitkom
+
+                st.session_state["gmail_stitok_vysledok"] = oznac_stitkom(
+                    ids_fa,
+                    nazov_stitku=LABEL_FAKTURACIA,
+                    potvrdene_clovekom=True,
+                    dry_run=False,
+                )
         ids_na_stitok = [
             str(v.get("id") or "")
-            for v in (gmail_vysledok.get("vlakna") or [])
-            if isinstance(v, dict) and str(v.get("id") or "").strip() and v.get("odmietnute") is not True
+            for v in dopyty
+            if str(v.get("id") or "").strip() and v.get("odmietnute") is not True
         ]
         if ids_na_stitok:
             potvrd_stitok = st.checkbox(
@@ -3162,6 +3188,25 @@ elif "Veliteľský mostík" in menu:
                     potvrdene_clovekom=True,
                     dry_run=False,
                 )
+        if dopyty:
+            for vlakno in dopyty:
+                if vlakno.get("odmietnute") is True or vlakno.get("citlive") is True:
+                    continue
+                id_hash = str(vlakno.get("id_hash") or "x")
+                exp_key = f"exp_gmail_odpoved_{id_hash}"
+                with st.expander(
+                    "Odpoveď (na vyžiadanie)",
+                    expanded=False,
+                    key=exp_key,
+                    on_change="rerun",
+                ):
+                    if st.session_state.get(exp_key):
+                        from moduly.gmail_filter_modul import navrh_odpovede
+
+                        navrh = navrh_odpovede(vlakno)
+                        if "+421 908 166 828" not in navrh:
+                            navrh = navrh.rstrip() + "\nTel.: +421 908 166 828"
+                        st.text(navrh)
         stitok_vysledok = st.session_state.get("gmail_stitok_vysledok")
         if isinstance(stitok_vysledok, dict) and stitok_vysledok.get("dovod"):
             st.caption(str(stitok_vysledok.get("dovod")))
@@ -3760,35 +3805,6 @@ elif "Veliteľský mostík" in menu:
         potvrdena_vynimka_val = bool(rozhodnutie["vynimka_potvrdena"])
 
         try:
-            from moduly.preview_hub_modul import kontext_z_formulara, render_preview_hub
-
-            poznamka_pi_ne = ""
-            if vyzaduje_odsuhlasenie and potvrdena_vynimka_val:
-                poznamka_pi_ne = "Schválenie Pi–Ne: čas + práca"
-            render_preview_hub(
-                kontext_z_formulara(
-                    {
-                        "dopyt_id": st.session_state.get(AKTIVNY_DOPYT_ID_KEY) or "",
-                        "klient": str(form_miesto or "").strip(),
-                        "partner": str(form_miesto or "").strip(),
-                        "datum": cmd_datum.strftime("%Y-%m-%d"),
-                        "cas_od": sluzba_od_val.strftime("%H:%M"),
-                        "cas_do": sluzba_do_val.strftime("%H:%M"),
-                        "trasa": f"{str(form_vychodisko or 'Bratislava').strip()} → {str(form_miesto or '').strip()} · {text_km}",
-                        "rozsah_prace": f"{sluzba_kombi} ({_sk_cislo(spolu_hodiny, 1)} h)",
-                        "suma": peniaze(celkova_suma_balika, mena_kod),
-                        "poznamka_pi_ne": poznamka_pi_ne,
-                        "vyzaduje_pi_ne": bool(vyzaduje_odsuhlasenie),
-                        "email": str(st.session_state.get("form_preview_email") or ""),
-                        "telefon": str(st.session_state.get("form_preview_telefon") or ""),
-                        "mena": mena_kod,
-                    }
-                )
-            )
-        except Exception as exc:
-            st.caption(f"Náhľady pred odoslaním sa nepodarilo vykresliť: {type(exc).__name__}: {exc}")
-
-        try:
             from moduly.calendar_guard_modul import vypocitaj_etag
             from moduly.dispatch_policy_modul import vyhodnot_pre_nahlad, vysvetlenie_dispatch
             from moduly.preview_hub_modul import PREVIEW_HASH_KEY, build_inquiry_payload, payload_hash
@@ -3835,22 +3851,52 @@ elif "Veliteľský mostík" in menu:
             st.session_state["calendar_payload_hash"] = aktualny_hash
             st.session_state["calendar_etag"] = aktualny_etag
             st.session_state["dispatch_policy_vysledok"] = dispatch_vysledok
-            st.markdown("**Dispečing pred zápisom**")
-            kolizie = ((dispatch_vysledok.get("precheck") or {}).get("kolizie") or [])
-            if kolizie:
-                for kolizia in kolizie:
-                    if isinstance(kolizia, dict):
-                        st.caption(
-                            f"Kolízia: {kolizia.get('od') or '—'}–{kolizia.get('do') or '—'} · {kolizia.get('nazov') or 'Udalosť'}"
-                        )
-            st.caption(_text_bez_hashu(vysvetlenie_dispatch(dispatch_vysledok)))
-            st.caption(f"Travel buffer {dispatch_vysledok.get('buffer_minut') or '—'} min")
-            with st.expander("Technický detail dispečingu", expanded=False):
-                st.caption(
-                    f"ETag {(aktualny_etag or '')[:12]} · payload_hash {(aktualny_hash or '')[:12]}"
-                )
+            precheck = dispatch_vysledok.get("precheck") if isinstance(dispatch_vysledok.get("precheck"), dict) else {}
+            kolizie = precheck.get("kolizie") if isinstance(precheck.get("kolizie"), list) else []
+            gmail_stav = st.session_state.get("gmail_dry_run_vysledok")
+            gmail_stav = gmail_stav if isinstance(gmail_stav, dict) else {}
+            ma_citlive = bool(gmail_stav.get("citlive"))
+            ma_fa = bool(gmail_stav.get("fakturacia"))
+            chyba_termin = bool(precheck.get("ma_koliziu") or kolizie)
+            hash_ok = dispatch_vysledok.get("hash_zhoda") is not False
+            lokalita_chyba = (not ma_vyplneny_ciel) and bool(st.session_state.get(MISSING_TARGET_ATTEMPT_KEY, False))
+            problem = ""
+            navrh = ""
+            if ma_citlive:
+                problem = "Citlivé údaje: dispečing je zastavený."
+                navrh = "Čo s tým: tvrdá stopka pri citlivých dátach, spracujte ručne mimo AI."
+            elif ma_fa and not ma_vyplneny_ciel:
+                problem = "Vo fronte je fakturácia, nie dopyt na termín."
+                navrh = "Čo s tým: presunúť FA do administratívy."
+            elif lokalita_chyba:
+                problem = "Chýba lokalita, termín sa nedá spoľahlivo overiť."
+                navrh = "Čo s tým: doplniť lokalitu."
+            elif chyba_termin:
+                problem = "Termín koliduje alebo travel buffer nesedí."
+                navrh = "Čo s tým: posun termínu alebo online forma."
+            elif not hash_ok:
+                problem = "Náhľad sa zmenil, dispečing treba prepočítať."
+                navrh = "Čo s tým: skontrolujte údaje a zopakujte náhľad."
+            if problem:
+                st.warning(problem)
+                st.caption(navrh)
+                with st.expander("Detail problému", expanded=False):
+                    if kolizie:
+                        for kolizia in kolizie:
+                            if isinstance(kolizia, dict):
+                                st.caption(
+                                    f"Kolízia: {kolizia.get('od') or '—'}–{kolizia.get('do') or '—'} · {kolizia.get('nazov') or 'Udalosť'}"
+                                )
+                    st.caption(_text_bez_hashu(vysvetlenie_dispatch(dispatch_vysledok)))
+                    st.caption(f"Travel buffer {dispatch_vysledok.get('buffer_minut') or '—'} min")
+                    st.caption(
+                        f"ETag {(aktualny_etag or '')[:12]} · payload_hash {(aktualny_hash or '')[:12]}"
+                    )
         except Exception as exc:
-            st.caption(f"Dispečing sa nepodarilo vyhodnotiť: {type(exc).__name__}")
+            st.warning("Dispečing sa nepodarilo vyhodnotiť.")
+            st.caption("Čo s tým: skontrolujte údaje a skúste znova.")
+            with st.expander("Detail problému", expanded=False):
+                st.caption(type(exc).__name__)
 
         sync_col, fa_col, _sync_rest = st.columns([1.15, 1.4, 2.45])
         with sync_col:
