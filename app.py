@@ -515,6 +515,22 @@ st.markdown(
         word-break: break-word;
         white-space: normal;
     }
+    .dopyt-akcia-suhrn {
+        margin: 0;
+        padding: 0.15rem 0;
+        color: #0f172a;
+        font-size: 0.95rem;
+        line-height: 1.35;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+        white-space: normal;
+    }
+    .st-key-dopyty_akcne_riadky .stButton > button,
+    .st-key-dopyty_akcne_riadky [data-testid="stPopover"] button {
+        min-height: 2.35rem !important;
+        white-space: normal !important;
+        overflow-wrap: anywhere !important;
+    }
     @media (max-width: 768px) {
         .st-key-inbox_dopyty_grid [data-testid="stHorizontalBlock"],
         .st-key-email_check_toolbar [data-testid="stHorizontalBlock"],
@@ -532,6 +548,14 @@ st.markdown(
         }
         .compact-section-title {
             white-space: normal;
+        }
+        .st-key-dopyty_akcne_riadky [data-testid="stHorizontalBlock"] {
+            flex-wrap: wrap !important;
+        }
+        .st-key-dopyty_akcne_riadky [data-testid="stColumn"],
+        .st-key-dopyty_akcne_riadky [data-testid="column"] {
+            min-width: min(100%, 7.5rem) !important;
+            flex: 1 1 7.5rem !important;
         }
         .st-key-service_rows_block [data-testid="stHorizontalBlock"] {
             flex-wrap: wrap !important;
@@ -2107,8 +2131,9 @@ def prenes_dopyt_do_etien_command(polozka: dict[str, Any], prepni_na_mostik: boo
         d.get("vynimka_potvrdena", False) or ("VÝNIMKA" in stav_txt) or ("VYNIMKA" in stav_txt)
     )
     payload = {
-        "partner": str(d.get("partner") or d.get("miesto") or d.get("organizacia") or "").strip(),
+        "partner": str(d.get("org") or d.get("partner") or d.get("organizacia") or d.get("miesto") or "").strip(),
         "miesto": str(d.get("miesto") or d.get("partner") or "").strip(),
+        "org": str(d.get("org") or d.get("partner") or d.get("organizacia") or "").strip(),
         "sluzba": sluzba_norm,
         "datum_akcie": str(d.get("datum_akcie") or d.get("datum") or datetime.now().date().isoformat())[:10],
         "hodiny": hod,
@@ -2144,7 +2169,7 @@ def _aplikuj_predvyplnenie_etien_command(sluzby_moznosti: list[str]) -> None:
         st.session_state.pop(ETIEN_COMMAND_PREFILL_KEY, None)
         return
 
-    partner_val = str(prefill.get("miesto") or prefill.get("partner") or "").strip()
+    partner_val = str(prefill.get("partner") or prefill.get("org") or prefill.get("miesto") or "").strip()
     kraj_val = kod_krajiny(prefill.get("krajina") or partner_val or "SR")
     sluzby_zoz = _rozpoznaj_sluzby_zo_skratky_alebo_textu(
         str(prefill.get("sluzba") or "Individuálna supervízia (SI)").strip()
@@ -2184,7 +2209,7 @@ def _aplikuj_predvyplnenie_etien_command(sluzby_moznosti: list[str]) -> None:
         st.session_state["form_kontakt_telefon"] = str(prefill.get("telefon") or "").strip()
     if str(prefill.get("poznamka") or "").strip():
         st.session_state["form_poznamka"] = str(prefill.get("poznamka") or "").strip()
-    miesto_akcie = str(prefill.get("miesto_akcie") or prefill.get("miesto") or partner_val).strip()
+    miesto_akcie = str(prefill.get("miesto_akcie") or prefill.get("miesto") or "").strip()
     if miesto_akcie:
         st.session_state["form_miesto_akcie"] = miesto_akcie
     _prepocitaj_casy_sluzby_a_cesty(hod_val)
@@ -2812,6 +2837,67 @@ def _bezpecne_volaj_dirigenta(conductor: EtienNeurosytemConductor, fn_name: str,
         return default
 
 
+def _text_pola_dopytu(hodnota: Any) -> str:
+    if hodnota is None:
+        return ""
+    try:
+        if pd.isna(hodnota):
+            return ""
+    except Exception:
+        pass
+    return str(hodnota).strip()
+
+
+def _suhrn_dopytu(zaznam: dict[str, Any]) -> str:
+    d = zaznam if isinstance(zaznam, dict) else {}
+    did = _text_pola_dopytu(d.get("id")) or "—"
+    datum = (_text_pola_dopytu(d.get("datum_akcie") or d.get("datum_vytvorenia")) or "—")[:10]
+    sluzba = _text_pola_dopytu(d.get("sluzby") or d.get("sluzba")) or "—"
+    org = _text_pola_dopytu(d.get("org") or d.get("organizacia") or d.get("partner"))
+    sluzba_org = f"{sluzba} / {org}" if org and org != sluzba else sluzba
+    mesto = _text_pola_dopytu(d.get("miesto")) or "—"
+    krajina = _text_pola_dopytu(d.get("krajina")) or "—"
+    stav = _text_pola_dopytu(d.get("stav")) or "—"
+    return f"#{did} · {datum} · {sluzba_org} · {mesto} · {krajina} · {stav}"
+
+
+def _obnov_zoznam_dopytov(stav_filter: str, limit_rows: int) -> None:
+    try:
+        from moduly.search_index_modul import nacitaj_pre_ui
+
+        hladanie = nacitaj_pre_ui(
+            "",
+            filter_stav=stav_filter,
+            limit=int(limit_rows),
+        )
+        st.session_state["db_query_df"] = pd.DataFrame(hladanie.get("vysledky") or [])
+        st.session_state["db_query_index_stav"] = str(hladanie.get("popis") or "")
+    except Exception:
+        st.session_state["db_query_df"] = _bezpecne_volaj_dirigenta(
+            neuro,
+            "query_dopyty_db",
+            pd.DataFrame(),
+            filter_stav=stav_filter,
+            limit=int(limit_rows),
+        )
+        st.session_state["db_query_index_stav"] = "Index: fallback cez pôvodný výpis."
+
+
+def _nacitaj_dopyt_pre_akciu(dopyt_id: int, fallback: dict[str, Any] | None = None) -> dict[str, Any]:
+    try:
+        from databaze import nacitaj_dopyt
+
+        zaznam = nacitaj_dopyt(int(dopyt_id))
+        if isinstance(zaznam, dict) and zaznam:
+            return zaznam
+    except Exception:
+        pass
+    if isinstance(fallback, dict) and fallback:
+        return fallback
+    nacitany = _bezpecne_volaj_dirigenta(neuro, "nacitaj_dopyt_podla_id", {}, dopyt_id)
+    return nacitany if isinstance(nacitany, dict) else {}
+
+
 neuro = get_etien_conductor()
 _snimka = nacitaj_dirigent_snimku(neuro, int(st.session_state.get("dirigent_cache_token", 0)))
 psych_report = _snimka["psych_report"]
@@ -3272,6 +3358,21 @@ elif "Systém & Diagnostika" in menu:
         )
         st.caption("Palivo, cena a spotreba sa upravujú priamo vo formulári dopytu pod výpočtom.")
 
+    index_stav = str(st.session_state.get("db_query_index_stav") or "").strip()
+    if not index_stav:
+        try:
+            from moduly.search_index_modul import stav_indexu
+
+            index_stav = str((stav_indexu() or {}).get("popis") or "").strip()
+        except Exception:
+            index_stav = ""
+    if index_stav:
+        st.caption(index_stav)
+    df_diag = st.session_state.get("db_query_df")
+    if isinstance(df_diag, pd.DataFrame) and not df_diag.empty:
+        with st.expander("Hromadný prehľad dopytov", expanded=False):
+            st.dataframe(df_diag, use_container_width=True, hide_index=True)
+
 elif "Veliteľský mostík" in menu:
     st.markdown(
         """
@@ -3363,6 +3464,7 @@ elif "Veliteľský mostík" in menu:
                     )
 
         if nacitat:
+            st.session_state.pop("dopyt_vymaz_pending_id", None)
             try:
                 from moduly.search_index_modul import nacitaj_pre_ui
 
@@ -3382,97 +3484,85 @@ elif "Veliteľský mostík" in menu:
                     limit=int(limit_rows),
                 )
                 st.session_state["db_query_index_stav"] = "Index: fallback cez pôvodný výpis."
-        index_stav = str(st.session_state.get("db_query_index_stav") or "").strip()
-        if index_stav:
-            st.caption(index_stav)
         df_q = st.session_state.get("db_query_df")
         if isinstance(df_q, pd.DataFrame) and not df_q.empty:
-            st.dataframe(df_q, use_container_width=True, hide_index=True)
-
-            valid_ids = []
-            if "id" in df_q.columns:
-                for val in df_q["id"].dropna().tolist():
+            with st.container(key="dopyty_akcne_riadky"):
+                for zaznam in df_q.to_dict(orient="records"):
                     try:
-                        iv = int(val)
-                        if iv > 0 and iv not in valid_ids:
-                            valid_ids.append(iv)
+                        dopyt_id = int(zaznam.get("id"))
                     except Exception:
-                        pass
-            if valid_ids:
-                st.markdown("**Spracovanie / prenos / vymazanie vybraného dopytu (podľa ID):**")
-                ac1, ac2, ac3, ac4, ac5 = st.columns([1.1, 1.8, 1.1, 1.1, 1.0], wrap=True)
-                vybrane_id = ac1.selectbox("ID dopytu", valid_ids, key="act_dopyt_id")
-                novy_stav = ac2.selectbox(
-                    "Nový stav",
-                    ["SCHVÁLENÉ", "VYJEDNÁVANIE", "FAKTUROVANÉ", "ZAMIETNUTÉ"],
-                    key="act_dopyt_stav",
-                )
-                if ac3.button("✅ Spracovať", key="btn_spracovat_dopyt"):
-                    st.session_state[FRAGMENT_AKCIA_KEY] = (
-                        f"Dopyt #{vybrane_id} mení stav v databáze. Rozpracovaná karta ostáva."
-                    )
-                    if _bezpecne_volaj_dirigenta(neuro, "update_dopyt_stav_db", False, vybrane_id, novy_stav):
-                        try:
-                            from moduly.search_index_modul import nacitaj_pre_ui
-
-                            hladanie = nacitaj_pre_ui(
-                                "",
-                                filter_stav=stav_filter,
-                                limit=int(limit_rows),
+                        continue
+                    if dopyt_id <= 0:
+                        continue
+                    with st.container(border=True, key=f"dopyt_riadok_{dopyt_id}"):
+                        c_sum, c_open, c_stav, c_cmd, c_del = st.columns(
+                            [4.6, 0.85, 1.05, 1.1, 1.0],
+                            vertical_alignment="center",
+                            wrap=True,
+                        )
+                        c_sum.markdown(
+                            f'<p class="dopyt-akcia-suhrn">{html.escape(_suhrn_dopytu(zaznam))}</p>',
+                            unsafe_allow_html=True,
+                        )
+                        if c_open.button("Otvoriť", key=f"btn_dopyt_otvor_{dopyt_id}", use_container_width=True):
+                            st.session_state.pop("dopyt_vymaz_pending_id", None)
+                            celkovy_zaznam = _nacitaj_dopyt_pre_akciu(dopyt_id, zaznam)
+                            if celkovy_zaznam:
+                                prenes_dopyt_do_etien_command(celkovy_zaznam, prepni_na_mostik=True)
+                                if not str(st.session_state.get(FRAGMENT_AKCIA_KEY) or "").startswith("Rozpracovaná"):
+                                    st.session_state[AKTIVNY_DOPYT_ID_KEY] = dopyt_id
+                                    st.session_state[FRAGMENT_AKCIA_KEY] = f"Dopyt #{dopyt_id} je otvorený."
+                                    st.toast(f"Dopyt #{dopyt_id} je otvorený.")
+                                st.rerun()
+                            else:
+                                st.session_state[FRAGMENT_AKCIA_KEY] = f"Dopyt #{dopyt_id} sa nepodarilo načítať."
+                                st.rerun()
+                        with c_stav.popover("Spracovať", use_container_width=True):
+                            novy_stav = st.selectbox(
+                                "Nový stav",
+                                ["SCHVÁLENÉ", "VYJEDNÁVANIE", "FAKTUROVANÉ", "ZAMIETNUTÉ"],
+                                key=f"act_dopyt_stav_{dopyt_id}",
                             )
-                            st.session_state["db_query_df"] = pd.DataFrame(hladanie.get("vysledky") or [])
-                            st.session_state["db_query_index_stav"] = str(hladanie.get("popis") or "")
-                        except Exception:
-                            st.session_state["db_query_df"] = _bezpecne_volaj_dirigenta(
-                                neuro,
-                                "query_dopyty_db",
-                                pd.DataFrame(),
-                                filter_stav=stav_filter,
-                                limit=int(limit_rows),
-                            )
-                        osviez_dirigent_cache()
-                        st.rerun()
-                    else:
-                        st.warning(f"Dopyt #{vybrane_id} sa nepodarilo aktualizovať.")
-
-                if ac4.button("🎯 Do Command", key="btn_prenes_dopyt_command"):
-                    celkovy_zaznam = _bezpecne_volaj_dirigenta(neuro, "nacitaj_dopyt_podla_id", None, vybrane_id)
-                    if not celkovy_zaznam:
-                        match_df = df_q[df_q["id"] == vybrane_id]
-                        celkovy_zaznam = match_df.iloc[0].to_dict() if not match_df.empty else {}
-                    if celkovy_zaznam:
-                        prenes_dopyt_do_etien_command(celkovy_zaznam, prepni_na_mostik=True)
-                        st.rerun()
-                    else:
-                        st.warning(f"Nepodarilo sa načítať údaje dopytu #{vybrane_id}.")
-
-                if ac5.button("🗑️ Vymazať", key="btn_vymazat_dopyt"):
-                    st.session_state[FRAGMENT_AKCIA_KEY] = (
-                        f"Dopyt #{vybrane_id} sa maže z databázy. Rozpracovaná karta ostáva."
-                    )
-                    if _bezpecne_volaj_dirigenta(neuro, "delete_dopyt_db", False, vybrane_id):
-                        try:
-                            from moduly.search_index_modul import nacitaj_pre_ui
-
-                            hladanie = nacitaj_pre_ui(
-                                "",
-                                filter_stav=stav_filter,
-                                limit=int(limit_rows),
-                            )
-                            st.session_state["db_query_df"] = pd.DataFrame(hladanie.get("vysledky") or [])
-                            st.session_state["db_query_index_stav"] = str(hladanie.get("popis") or "")
-                        except Exception:
-                            st.session_state["db_query_df"] = _bezpecne_volaj_dirigenta(
-                                neuro,
-                                "query_dopyty_db",
-                                pd.DataFrame(),
-                                filter_stav=stav_filter,
-                                limit=int(limit_rows),
-                            )
-                        osviez_dirigent_cache()
-                        st.rerun()
-                    else:
-                        st.warning(f"Dopyt #{vybrane_id} sa nepodarilo vymazať.")
+                            if st.button("Uložiť stav", key=f"btn_dopyt_uloz_stav_{dopyt_id}", use_container_width=True):
+                                if _bezpecne_volaj_dirigenta(neuro, "update_dopyt_stav_db", False, dopyt_id, novy_stav):
+                                    _obnov_zoznam_dopytov(stav_filter, int(limit_rows))
+                                    osviez_dirigent_cache()
+                                    st.session_state[FRAGMENT_AKCIA_KEY] = f"Dopyt #{dopyt_id} má stav {novy_stav}."
+                                    st.toast(f"Dopyt #{dopyt_id} má stav {novy_stav}.")
+                                    st.rerun()
+                                else:
+                                    st.session_state[FRAGMENT_AKCIA_KEY] = (
+                                        f"Dopyt #{dopyt_id} sa nepodarilo aktualizovať."
+                                    )
+                                    st.rerun()
+                        if c_cmd.button("Do Command", key=f"btn_dopyt_command_{dopyt_id}", use_container_width=True):
+                            st.session_state.pop("dopyt_vymaz_pending_id", None)
+                            celkovy_zaznam = _nacitaj_dopyt_pre_akciu(dopyt_id, zaznam)
+                            if celkovy_zaznam:
+                                prenes_dopyt_do_etien_command(celkovy_zaznam, prepni_na_mostik=True)
+                                if str(st.session_state.get(FRAGMENT_AKCIA_KEY) or "").startswith("Do karty"):
+                                    st.toast(f"Dopyt #{dopyt_id} je v Command.")
+                                st.rerun()
+                            else:
+                                st.session_state[FRAGMENT_AKCIA_KEY] = f"Dopyt #{dopyt_id} sa nepodarilo načítať."
+                                st.rerun()
+                        pending_vymaz = st.session_state.get("dopyt_vymaz_pending_id")
+                        if pending_vymaz == dopyt_id:
+                            if c_del.button("Potvrdiť", key=f"btn_dopyt_potvrd_vymaz_{dopyt_id}", use_container_width=True):
+                                if _bezpecne_volaj_dirigenta(neuro, "delete_dopyt_db", False, dopyt_id):
+                                    st.session_state.pop("dopyt_vymaz_pending_id", None)
+                                    _obnov_zoznam_dopytov(stav_filter, int(limit_rows))
+                                    osviez_dirigent_cache()
+                                    st.session_state[FRAGMENT_AKCIA_KEY] = f"Dopyt #{dopyt_id} je vymazaný."
+                                    st.toast(f"Dopyt #{dopyt_id} je vymazaný.")
+                                    st.rerun()
+                                else:
+                                    st.session_state[FRAGMENT_AKCIA_KEY] = f"Dopyt #{dopyt_id} sa nepodarilo vymazať."
+                                    st.rerun()
+                        elif c_del.button("Vymazať", key=f"btn_dopyt_vymaz_{dopyt_id}", use_container_width=True):
+                            st.session_state["dopyt_vymaz_pending_id"] = dopyt_id
+                            st.session_state[FRAGMENT_AKCIA_KEY] = f"Dopyt #{dopyt_id}: potvrďte vymazanie."
+                            st.rerun()
 
         akcia_fragmentu = str(st.session_state.get(FRAGMENT_AKCIA_KEY) or "").strip()
         if akcia_fragmentu:
