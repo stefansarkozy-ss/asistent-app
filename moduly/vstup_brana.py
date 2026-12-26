@@ -500,6 +500,9 @@ def nacitaj_realne_sms() -> list[dict[str, Any]]:
         return []
 
 
+IMAP_SEARCH_ALL_POVOLENY = False
+
+
 def nacitaj_realne_emaily(
     imap_server: str,
     email_adresa: str,
@@ -509,6 +512,8 @@ def nacitaj_realne_emaily(
     limit: int = 25,
 ) -> list[dict[str, Any]]:
     """Načíta reálne e-maily cez IMAP bez označovania ako prečítané v schránke."""
+    if IMAP_SEARCH_ALL_POVOLENY is not True:
+        return []
     server = str(imap_server or "").strip()
     adresa = str(email_adresa or "").strip()
     heslo = str(heslo_alebo_app_heslo or "")

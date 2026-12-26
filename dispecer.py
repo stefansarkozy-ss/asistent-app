@@ -180,6 +180,15 @@ def naplanuj_a_zapis(obj: dict[str, Any] | None, dry_run: bool = True) -> dict[s
     schvalene = obj.get("schvalene_clovekom") is True
     dry_run_aktivny = dry_run is not False
     gcal_write_enabled = obj.get("gcal_write_enabled") is True
+    try:
+        from moduly.gcal_sync_modul import GCAL_OSTRY_ZAPIS_POVOLENY
+
+        if GCAL_OSTRY_ZAPIS_POVOLENY is not True:
+            dry_run_aktivny = True
+            gcal_write_enabled = False
+    except Exception:
+        dry_run_aktivny = True
+        gcal_write_enabled = False
 
     vysledok: dict[str, Any] = {
         "ok": False,

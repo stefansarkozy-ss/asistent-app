@@ -650,7 +650,13 @@ class EtienNeurosytemConductor:
         return list(dict.fromkeys(navrhy))
 
     def self_heal_and_optimize(self) -> dict:
-        """Synchronizuje schválené dopyty bez fakturačného podkladu a čistí prázdne stavy."""
+        """Samooprava je vypnutá: live DB sa bez ručnej kontroly nemení."""
+        return {
+            "invoices_fixed": 0,
+            "null_ids_repaired": 0,
+            "status": "VYPNUTE",
+            "dovod": "Samooprava je vypnutá. Live DB sa bez kontroly nemení.",
+        }
         fixes_report: dict[str, Any] = {"invoices_fixed": 0, "null_ids_repaired": 0, "status": "OPTIMAL"}
         try:
             repaired_cnt = self.repair_null_ids_db()

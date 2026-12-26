@@ -937,6 +937,19 @@ class DispecerEngine:
         stav_zapisu = "PRIPRAVENÉ_PRE_GCAL"
         sprava = "Pripravený kalendárový blok (vrátane navrhovaného odchodu a cesty)."
 
+        try:
+            from moduly.gcal_sync_modul import GCAL_OSTRY_ZAPIS_POVOLENY
+        except Exception:
+            GCAL_OSTRY_ZAPIS_POVOLENY = False
+        if GCAL_OSTRY_ZAPIS_POVOLENY is not True:
+            return {
+                "ok": False,
+                "blocked": True,
+                "status": "DRY_RUN",
+                "event_id": "",
+                "message": "Zápis do Google Kalendára je vypnutý (DRY-RUN / bez jednorazového povolenia).",
+            }
+
         if _gcal_sync_modul is not None:
             for fn_name in ("uloz_udalost_z_vyjazdu", "vytvor_udalost_z_dopytu", "sync_outgoing_event"):
                 fn = getattr(_gcal_sync_modul, fn_name, None)
@@ -1396,14 +1409,6 @@ def uloz_vyjazd(
             gcal_write_enabled = False
             dry_run = True
             schvalene_clovekom = False
-            try:
-                import streamlit as st
-
-                gcal_write_enabled = st.session_state.get("gcal_write_enabled") is True
-                dry_run = st.session_state.get("gcal_dry_run") is not False
-                schvalene_clovekom = st.session_state.get("gcal_schvalene_clovekom") is True
-            except Exception:
-                pass
             gcal_payload = {
                     "partner": str(blok.get("organizacia") or vypocet.get("partner") or ""),
                     "miesto": str(blok.get("miesto_vykonu") or vypocet.get("lokalita") or ""),

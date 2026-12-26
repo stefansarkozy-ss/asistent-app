@@ -977,11 +977,18 @@ def vymaz_dopyt(dopyt_id: int) -> tuple[bool, str]:
         return False, f"Chyba pri mazaní dopytu #{dopyt_id}: {exc}"
 
 
+SONDAR_IMAP_POVOLENY = False
+
+
 def skontrolovat_imap_schranku(
     validator: Any = None,
     okno_hodin: int = 24,
 ) -> str:
     global _LAST_STATUS_MSG, _LAST_AUTO_CHECK_TS
+    if SONDAR_IMAP_POVOLENY is not True:
+        msg = "Sondár IMAP je vypnutý. Ostáva jeden kontrolovaný vstupný tok."
+        _LAST_STATUS_MSG = msg
+        return msg
     init_db()
     _LAST_AUTO_CHECK_TS = time.time()
 
@@ -1106,6 +1113,8 @@ def _slucka_pozadia(interval_sekundy: int = 7200) -> None:
 
 def _spusti_24_7_pozadie(interval_sekundy: int | None = None) -> None:
     global _POZADIE_STARTED
+    if SONDAR_IMAP_POVOLENY is not True:
+        return
     if os.getenv("ETIEN_DISABLE_BG_POLLER", "").strip().lower() in {"1", "true", "yes", "ano"}:
         return
 

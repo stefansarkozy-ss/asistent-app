@@ -20,6 +20,7 @@ REZIM_DRAFT = "draft"
 REZIM_DRY_RUN = "dry_run"
 REZIM_LIVE = "live"
 REZIMY = (REZIM_DRAFT, REZIM_DRY_RUN, REZIM_LIVE)
+PREDVOLENY_REZIM = REZIM_DRAFT
 
 SmtpOdosielatel = Callable[[dict[str, Any]], dict[str, Any]]
 TwilioOdosielatel = Callable[[dict[str, Any]], dict[str, Any]]
@@ -122,7 +123,7 @@ def _email_ok(adresa: str) -> bool:
 
 
 def _rezim(hodnota: Any) -> str:
-    rezim = str(hodnota or REZIM_DRAFT).strip().lower()
+    rezim = str(hodnota or PREDVOLENY_REZIM).strip().lower()
     if rezim in {"koncept", "draft", "dry-run", "dry_run", "preview"}:
         return REZIM_DRAFT if rezim != "dry_run" and rezim != "dry-run" else REZIM_DRY_RUN
     if rezim in {"live", "odoslat", "odoslať"}:

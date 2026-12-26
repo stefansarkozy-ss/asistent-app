@@ -75,12 +75,18 @@ CHRÁNENÉ_GCAL_OKNA = (
 )
 
 
+# Wave 2: ostrý zápis ostáva vypnutý. Trojitá brána a calendar_guard ostávajú v kóde.
+GCAL_OSTRY_ZAPIS_POVOLENY = False
+
+
 def gcal_zapis_povoleny(
     gcal_write_enabled: bool = False,
     dry_run: bool = True,
     schvalene_clovekom: bool = False,
 ) -> bool:
     """Riadený zápis platí len pri explicitnej trojici poistiek."""
+    if GCAL_OSTRY_ZAPIS_POVOLENY is not True:
+        return False
     return gcal_write_enabled is True and dry_run is False and schvalene_clovekom is True
 
 

@@ -2266,6 +2266,13 @@ def _spusti_retazec_objednavky(
 
 
 def _gcal_jednorazovy_zapis_povoleny() -> bool:
+    try:
+        from moduly.gcal_sync_modul import GCAL_OSTRY_ZAPIS_POVOLENY
+
+        if GCAL_OSTRY_ZAPIS_POVOLENY is not True:
+            return False
+    except Exception:
+        return False
     return (
         st.session_state.get("gcal_write_enabled") is True
         and st.session_state.get("gcal_dry_run") is False
@@ -2864,13 +2871,8 @@ if diag_view == "samooprava":
                 st.info(sprava)
     else:
         st.success("Žiadne anomálie na diagnostiku.")
-    if st.button("🛠️ Opraviť problémy na pozadí", key="btn_fix_anomalies_diag"):
-        res_fix = _bezpecne_volaj_dirigenta(neuro, "self_heal_and_optimize", {"invoices_fixed": 0})
-        if not isinstance(res_fix, dict):
-            res_fix = {"invoices_fixed": 0}
-        osviez_dirigent_cache()
-        st.success(f"Opravených podkladov: {res_fix.get('invoices_fixed', 0)}")
-        st.rerun()
+    st.caption("Samooprava je vypnutá. Live databáza sa bez ručnej kontroly nemení.")
+    st.button("🛠️ Opraviť problémy na pozadí", key="btn_fix_anomalies_diag", disabled=True)
 
 elif diag_view == "sondar":
     st.header("📥 Sondár – stav")
@@ -2893,14 +2895,17 @@ elif diag_view == "gcal":
         st.metric("Lokálne väzby", int(pocet_vazieb or 0))
     except Exception:
         st.info("Lokálne väzby sa nepodarilo načítať.")
+    st.caption("Zápis do Google Kalendára je vypnutý. Ostáva dry-run, calendar guard a podpis.")
     c_gcal_1, c_gcal_2, c_gcal_3 = st.columns(3)
     with c_gcal_1:
-        st.checkbox("gcal_write_enabled", key="gcal_write_enabled")
+        st.checkbox("gcal_write_enabled", key="gcal_write_enabled", disabled=True)
     with c_gcal_2:
-        dry_run_ui = st.checkbox("dry_run", value=bool(st.session_state.get("gcal_dry_run", True)), key="gcal_dry_run_ui")
-        st.session_state["gcal_dry_run"] = bool(dry_run_ui)
+        st.checkbox("dry_run", value=True, key="gcal_dry_run_ui", disabled=True)
+        st.session_state["gcal_dry_run"] = True
     with c_gcal_3:
-        st.checkbox("schvalene_clovekom", key="gcal_schvalene_clovekom")
+        st.checkbox("schvalene_clovekom", key="gcal_schvalene_clovekom", disabled=True)
+    st.session_state["gcal_write_enabled"] = False
+    st.session_state["gcal_schvalene_clovekom"] = False
     if st.button("Obnoviť bezpečný režim", key="btn_gcal_obnov_dry_run"):
         _obnov_bezpecny_gcal_rezim()
         st.rerun()
@@ -3814,7 +3819,10 @@ elif "Veliteľský mostík" in menu:
                 "Sync do GCal",
                 value=False,
                 key="chk_sync_gcal",
+                disabled=True,
+                help="Zápis do kalendára je vypnutý. Ostáva dry-run a podpis.",
             )
+            sync_do_gcal = False
         with fa_col:
             pripravit_koncept_fa = st.checkbox(
                 "Pripraviť koncept FA",
