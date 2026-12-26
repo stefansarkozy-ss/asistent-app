@@ -1,0 +1,151 @@
+# Gmail filter, dry-run bez štítku a citlivostná brána. Žiadne živé Gmail volanie.
+from __future__ import annotations
+
+import unittest
+from unittest.mock import patch
+
+from moduly.gmail_filter_modul import (
+    GMAIL_QUERY,
+    LABEL_SPRACOVANE,
+    PRAZDNA_SCHRANKA,
+    oznac_spracovane,
+    skontroluj_schranku,
+    spracuj_spravu_dry_run,
+)
+
+
+class FakeGmailKlient:
+    def __init__(self, spravy: list[dict] | None = None, stitky: list[str] | None = None) -> None:
+        self.spravy = list(spravy or [])
+        self.stitky = list(stitky or ["INBOX"])
+        self.posledny_query = ""
+        self.vytvorene_stitky: list[str] = []
+        self.pridelene: list[tuple[str, str]] = []
+
+    def vyhladaj(self, query: str) -> list[dict]:
+        self.posledny_query = query
+        return list(self.spravy)
+
+    def zoznam_stitkov(self) -> list[str]:
+        return list(self.stitky)
+
+    def vytvor_stitok(self, nazov: str) -> None:
+        self.vytvorene_stitky.append(nazov)
+        self.stitky.append(nazov)
+
+    def pridaj_stitok(self, message_id: str, nazov: str) -> None:
+        self.pridelene.append((message_id, nazov))
+
+
+class GmailFilterDryRunTests(unittest.TestCase):
+    def test_filter_pouziva_jednu_zalozku(self) -> None:
+        klient = FakeGmailKlient(
+            [
+                {
+                    "id": "m1",
+                    "odosielatel": "Centrum Trnava",
+                    "predmet": "Supervízia v marci",
+                    "datum": "2026-12-26",
+                    "text": "Dobrý deň, prosíme o supervíziu v marci.",
+                }
+            ]
+        )
+        vysledok = skontroluj_schranku(klient, dry_run=True)
+        self.assertEqual(klient.posledny_query, "in:inbox -label:Etien/Spracované")
+        self.assertEqual(vysledok.get("query"), GMAIL_QUERY)
+        self.assertEqual(vysledok.get("pocet"), 1)
+
+    def test_dry_run_neprideli_stitok_ani_nevytvori_label(self) -> None:
+        klient = FakeGmailKlient(
+            [
+                {
+                    "id": "m2",
+                    "odosielatel": "Škola",
+                    "predmet": "Termín",
+                    "datum": "2026-12-26",
+                    "text": "Individuálna supervízia online SR 12.1.2027.",
+                }
+            ]
+        )
+        vysledok = skontroluj_schranku(klient, dry_run=True)
+        self.assertTrue(vysledok.get("dry_run"))
+        self.assertFalse(vysledok.get("stitky_pridelene"))
+        self.assertFalse(vysledok.get("stitok_vytvoreny"))
+        self.assertEqual(klient.pridelene, [])
+        self.assertEqual(klient.vytvorene_stitky, [])
+        blok = oznac_spracovane(["m2"], klient, potvrdene_clovekom=True, dry_run=True)
+        self.assertTrue(blok.get("blocked"))
+        self.assertEqual(klient.pridelene, [])
+        self.assertEqual(klient.vytvorene_stitky, [])
+
+    def test_stitok_az_po_potvrdeni_a_mimo_dry_run(self) -> None:
+        klient = FakeGmailKlient(stitky=["INBOX"])
+        bez_podpisu = oznac_spracovane(["m3"], klient, potvrdene_clovekom=False, dry_run=False)
+        self.assertTrue(bez_podpisu.get("blocked"))
+        self.assertEqual(klient.vytvorene_stitky, [])
+        hotovo = oznac_spracovane(["m3"], klient, potvrdene_clovekom=True, dry_run=False)
+        self.assertTrue(hotovo.get("ok"))
+        self.assertEqual(klient.vytvorene_stitky, [LABEL_SPRACOVANE])
+        self.assertEqual(klient.pridelene, [("m3", LABEL_SPRACOVANE)])
+
+    def test_citliva_sprava_nejde_do_cloudu_ani_dopytov(self) -> None:
+        with patch("sekretarka._volaj_gemini") as gemini, patch("databaze.vloz_dopyt") as vloz, patch(
+            "moduly.outbox_modul.zarad_job"
+        ) as outbox:
+            vysledok = spracuj_spravu_dry_run(
+                {
+                    "id": "m4",
+                    "odosielatel": "Centrum",
+                    "predmet": "Posudok",
+                    "datum": "2026-12-26",
+                    "text": "Posudok k dieťaťu klienta, r.č. 850101/1234.",
+                }
+            )
+        self.assertTrue(vysledok.get("odmietnute"))
+        self.assertEqual(vysledok.get("predmet"), "")
+        self.assertEqual(vysledok.get("odosielatel"), "")
+        gemini.assert_not_called()
+        vloz.assert_not_called()
+        outbox.assert_not_called()
+
+    def test_prazdna_schranka_vrati_jednu_vetu(self) -> None:
+        vysledok = skontroluj_schranku(FakeGmailKlient([]), dry_run=True)
+        self.assertEqual(vysledok.get("sprava"), PRAZDNA_SCHRANKA)
+        self.assertEqual(vysledok.get("vlakna"), [])
+
+    def test_newsletter_sa_odfiltruje(self) -> None:
+        klient = FakeGmailKlient(
+            [
+                {
+                    "id": "n1",
+                    "odosielatel": "noreply@example.com",
+                    "predmet": "Newsletter",
+                    "datum": "2026-12-26",
+                    "text": "Akcia",
+                    "headers": {"List-Unsubscribe": "<mailto:off@example.com>"},
+                }
+            ]
+        )
+        vysledok = skontroluj_schranku(klient, dry_run=True)
+        self.assertEqual(vysledok.get("sprava"), PRAZDNA_SCHRANKA)
+
+    def test_supervizia_hlasi_chybajuce_udaje(self) -> None:
+        vysledok = spracuj_spravu_dry_run(
+            {
+                "id": "m5",
+                "odosielatel": "Centrum Nitra",
+                "predmet": "Supervízia v marci",
+                "datum": "2026-12-26",
+                "text": "Dobrý deň, potrebujeme supervíziu v marci.",
+            }
+        )
+        self.assertIn("skupinová vs. individuálna", vysledok.get("chybajuce_udaje") or [])
+        self.assertIn("online vs. výjazd", vysledok.get("chybajuce_udaje") or [])
+        self.assertIn("SR/ČR", vysledok.get("chybajuce_udaje") or [])
+        self.assertIn("Dôvera – Istota – Bezpečie", vysledok.get("navrh_odpovede") or "")
+        self.assertIn("Po–Pi 09:00–18:00", vysledok.get("navrh_odpovede") or "")
+        self.assertNotIn("potvrdzujem termín", (vysledok.get("navrh_odpovede") or "").lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

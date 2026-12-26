@@ -1,0 +1,399 @@
+# Gmail jedna záložka: in:inbox -label:Etien/Spracované
+# Predvolene dry-run. Nič sa neodosiela, štítok sa neprideľuje bez potvrdenia.
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+from typing import Any, Protocol
+
+from moduly.citlivost_modul import priprav_text_na_spracovanie
+
+GMAIL_QUERY = "in:inbox -label:Etien/Spracované"
+LABEL_SPRACOVANE = "Etien/Spracované"
+PRAZDNA_SCHRANKA = "V schránke nie je nový relevantný e-mail."
+GMAIL_NEPRIPOJENY = "Gmail nie je pripojený."
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+_NEWSLETTER_VZORY = (
+    "newsletter",
+    "noreply",
+    "no-reply",
+    "donotreply",
+    "do-not-reply",
+    "mailer-daemon",
+    "notifications@",
+    "notification@",
+    "unsubscribe",
+)
+_PODPIS_ODDELOVAC = re.compile(r"\n-- \n|\nS pozdravom|\nS pozdravem|\nBest regards", re.I)
+
+
+class GmailKlient(Protocol):
+    def vyhladaj(self, query: str) -> list[dict[str, Any]]:
+        ...
+
+    def zoznam_stitkov(self) -> list[str]:
+        ...
+
+    def vytvor_stitok(self, nazov: str) -> None:
+        ...
+
+    def pridaj_stitok(self, message_id: str, nazov: str) -> None:
+        ...
+
+
+def gmail_token_cesty() -> list[str]:
+    return [
+        os.path.join(BASE_DIR, "gmail_token.json"),
+        os.path.join(BASE_DIR, "token_gmail.json"),
+        os.path.join(BASE_DIR, "credentials", "gmail_token.json"),
+    ]
+
+
+def gmail_je_pripojeny() -> bool:
+    return any(os.path.isfile(cesta) for cesta in gmail_token_cesty())
+
+
+def _hash_id(hodnota: Any) -> str:
+    return hashlib.sha256(str(hodnota or "").encode("utf-8")).hexdigest()[:12]
+
+
+def _bezpecny_text(hodnota: Any) -> str:
+    return str(hodnota or "").strip()
+
+
+def _odstran_podpis(text: str) -> str:
+    cast = _PODPIS_ODDELOVAC.split(str(text or ""), maxsplit=1)[0]
+    return cast.strip()
+
+
+def je_sumova_sprava(sprava: dict[str, Any] | None) -> bool:
+    data = sprava if isinstance(sprava, dict) else {}
+    headers = data.get("headers") if isinstance(data.get("headers"), dict) else {}
+    spoj = " ".join(
+        [
+            _bezpecny_text(data.get("odosielatel")),
+            _bezpecny_text(data.get("predmet")),
+            _bezpecny_text(headers.get("List-Unsubscribe")),
+            _bezpecny_text(headers.get("Precedence")),
+            _bezpecny_text(headers.get("Auto-Submitted")),
+        ]
+    ).lower()
+    if headers.get("List-Unsubscribe") or str(headers.get("Precedence") or "").lower() in {"bulk", "junk", "list"}:
+        return True
+    if str(headers.get("Auto-Submitted") or "").lower() not in {"", "no"}:
+        return True
+    return any(vzor in spoj for vzor in _NEWSLETTER_VZORY)
+
+
+def _typ_sluzby(text: str) -> str:
+    nizke = text.lower()
+    if "supervíz" in nizke or "superviz" in nizke:
+        return "supervízia"
+    if "kríz" in nizke or "kriz" in nizke:
+        return "krízová intervencia"
+    if "vzdeláv" in nizke or "kurz" in nizke:
+        return "vzdelávanie"
+    if "konzult" in nizke:
+        return "konzultácia"
+    return "neuvedené"
+
+
+def _chybajuce_udaje(text: str, typ_sluzby: str) -> list[str]:
+    nizke = text.lower()
+    chyba: list[str] = []
+    if typ_sluzby == "supervízia":
+        if not any(v in nizke for v in ("skupin", "individu")):
+            chyba.append("skupinová vs. individuálna")
+    if not any(v in nizke for v in ("online", "výjazd", "vyjazd", "osobne", "na mieste")):
+        chyba.append("online vs. výjazd")
+    if not any(v in nizke for v in (" sr", "sr ", "čr", "cr ", "slovens", "česk", "cesk")):
+        if not re.search(r"\b(sr|čr|cr)\b", nizke):
+            chyba.append("SR/ČR")
+    if not re.search(r"\d{1,2}[./-]\d{1,2}([./-]\d{2,4})?|\b(január|február|marec|apríl|máj|jún|júl|august|september|október|november|december|pondelok|utorok|streda|štvrtok|piatok)\b", nizke):
+        chyba.append("termín")
+    return chyba
+
+
+def _priorita(text: str) -> str:
+    nizke = text.lower()
+    if any(v in nizke for v in ("akút", "akut", "kríz", "kriz", "urgent", "hneď", "hned")):
+        return "akútna kríza"
+    return "plánovaný termín"
+
+
+def navrh_odpovede(prehlad: dict[str, Any] | None) -> str:
+    data = prehlad if isinstance(prehlad, dict) else {}
+    if data.get("citlive") is True:
+        return (
+            "Táto správa vyžaduje ručné spracovanie mimo AI. "
+            "Nič sa neodosiela a cloud sa nevolá."
+        )
+    chyba = [str(x) for x in (data.get("chybajuce_udaje") or []) if str(x).strip()]
+    riadky = ["Dobrý deň,", "", "ďakujem za správu."]
+    if data.get("priorita") == "akútna kríza":
+        riadky.append("Správu som prijal. Ozveme sa v najbližšom pracovnom čase.")
+    elif chyba:
+        riadky.append("Aby sme vedeli pripraviť návrh termínu, potrebujem doplniť:")
+        riadky.extend(f"- {polozka}" for polozka in chyba)
+    else:
+        riadky.append("Pripravím návrh termínu na kontrolu. Nič zatiaľ nepotvrdzujem.")
+    riadky.extend(
+        [
+            "",
+            "Dostupnosť: Po–Pi 09:00–18:00 (SR/ČR).",
+            "Etien Institut · Dôvera – Istota – Bezpečie",
+        ]
+    )
+    return "\n".join(riadky)
+
+
+def spracuj_spravu_dry_run(sprava: dict[str, Any] | None) -> dict[str, Any]:
+    data = sprava if isinstance(sprava, dict) else {}
+    predmet = _bezpecny_text(data.get("predmet"))
+    telo = _odstran_podpis(_bezpecny_text(data.get("text")))
+    odosielatel = _bezpecny_text(data.get("odosielatel") or data.get("institucia"))
+    datum = _bezpecny_text(data.get("datum"))
+    msg_id = _bezpecny_text(data.get("id"))
+    kontrola = priprav_text_na_spracovanie(f"{odosielatel}\n{predmet}\n{telo}")
+    if not kontrola.get("povolene"):
+        return {
+            "id": msg_id,
+            "id_hash": _hash_id(msg_id),
+            "citlive": True,
+            "odmietnute": True,
+            "odosielatel": "",
+            "predmet": "",
+            "datum": datum,
+            "typ_sluzby": "",
+            "chybajuce_udaje": [],
+            "priorita": "",
+            "prehlad": ["Citlivý obsah vyžaduje ručné spracovanie mimo AI."],
+            "navrh_odpovede": navrh_odpovede({"citlive": True}),
+            "stitok_prideleny": False,
+            "dry_run": True,
+        }
+    bezpecny = _bezpecny_text(kontrola.get("text"))
+    typ = _typ_sluzby(bezpecny)
+    chyba = _chybajuce_udaje(bezpecny, typ)
+    priorita = _priorita(bezpecny)
+    prehlad = {
+        "id": msg_id,
+        "id_hash": _hash_id(msg_id),
+        "citlive": False,
+        "odmietnute": False,
+        "odosielatel": odosielatel,
+        "predmet": predmet,
+        "datum": datum,
+        "typ_sluzby": typ,
+        "chybajuce_udaje": chyba,
+        "priorita": priorita,
+        "dry_run": True,
+        "stitok_prideleny": False,
+    }
+    prehlad["prehlad"] = [
+        f"Odosielateľ / inštitúcia: {odosielatel or 'neuvedené'}",
+        f"Predmet a dátum: {predmet or 'bez predmetu'} · {datum or 'bez dátumu'}",
+        f"Typ služby: {typ}",
+        f"Chýbajúce údaje: {', '.join(chyba) if chyba else 'žiadne zistené'}",
+        f"Priorita: {priorita}",
+    ]
+    prehlad["navrh_odpovede"] = navrh_odpovede(prehlad)
+    return prehlad
+
+
+def _prazdny_vysledok(sprava: str, *, pripojeny: bool, dry_run: bool) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "dry_run": dry_run is not False,
+        "query": GMAIL_QUERY,
+        "pripojeny": pripojeny,
+        "pocet": 0,
+        "sprava": sprava,
+        "vlakna": [],
+        "stitok_vytvoreny": False,
+        "stitky_pridelene": False,
+        "odoslane": False,
+        "cloud": False,
+        "dopyty_zapis": False,
+        "outbox": False,
+    }
+
+
+def skontroluj_schranku(
+    klient: GmailKlient | None = None,
+    *,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Načíta inbox podľa jednej záložky. Dry-run nič nezapisuje a štítok neprideľuje."""
+    dry = dry_run is not False
+    if klient is None:
+        if not gmail_je_pripojeny():
+            return _prazdny_vysledok(GMAIL_NEPRIPOJENY, pripojeny=False, dry_run=dry)
+        klient = LiveGmailKlient()
+    najdene = klient.vyhladaj(GMAIL_QUERY)
+    vlakna: list[dict[str, Any]] = []
+    for sprava in najdene or []:
+        if not isinstance(sprava, dict):
+            continue
+        if je_sumova_sprava(sprava):
+            continue
+        vlakna.append(spracuj_spravu_dry_run(sprava))
+    if not vlakna:
+        vysledok = _prazdny_vysledok(PRAZDNA_SCHRANKA, pripojeny=True, dry_run=dry)
+        vysledok["query"] = GMAIL_QUERY
+        return vysledok
+    return {
+        "ok": True,
+        "dry_run": dry,
+        "query": GMAIL_QUERY,
+        "pripojeny": True,
+        "pocet": len(vlakna),
+        "sprava": f"Nájdené relevantné vlákna: {len(vlakna)}. Nič sa neodosiela.",
+        "vlakna": vlakna,
+        "stitok_vytvoreny": False,
+        "stitky_pridelene": False,
+        "odoslane": False,
+        "cloud": False,
+        "dopyty_zapis": False,
+        "outbox": False,
+    }
+
+
+def oznac_spracovane(
+    message_ids: list[str] | None,
+    klient: GmailKlient | None = None,
+    *,
+    potvrdene_clovekom: bool = False,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Štítok Etien/Spracované až po náhľade a explicitnom potvrdení."""
+    if potvrdene_clovekom is not True:
+        return {
+            "ok": False,
+            "blocked": True,
+            "stitok_vytvoreny": False,
+            "stitky_pridelene": False,
+            "dovod": "Štítok Etien/Spracované sa prideľuje len po ľudskom potvrdení.",
+        }
+    if dry_run is not False:
+        return {
+            "ok": False,
+            "blocked": True,
+            "stitok_vytvoreny": False,
+            "stitky_pridelene": False,
+            "dovod": "Dry-run štítok neprideľuje.",
+        }
+    if klient is None:
+        if not gmail_je_pripojeny():
+            return {
+                "ok": False,
+                "blocked": True,
+                "stitok_vytvoreny": False,
+                "stitky_pridelene": False,
+                "dovod": GMAIL_NEPRIPOJENY,
+            }
+        klient = LiveGmailKlient()
+    vytvoreny = False
+    if LABEL_SPRACOVANE not in set(klient.zoznam_stitkov()):
+        klient.vytvor_stitok(LABEL_SPRACOVANE)
+        vytvoreny = True
+    pridelene = 0
+    for msg_id in message_ids or []:
+        cid = _bezpecny_text(msg_id)
+        if not cid:
+            continue
+        klient.pridaj_stitok(cid, LABEL_SPRACOVANE)
+        pridelene += 1
+    return {
+        "ok": True,
+        "blocked": False,
+        "stitok_vytvoreny": vytvoreny,
+        "stitky_pridelene": pridelene > 0,
+        "pocet": pridelene,
+        "dovod": "",
+    }
+
+
+class LiveGmailKlient:
+    """Živé Gmail API. Volá sa len keď existuje gmail token. Nevytvára kľúče."""
+
+    def __init__(self) -> None:
+        self._service = _zostav_gmail_service()
+
+    def vyhladaj(self, query: str) -> list[dict[str, Any]]:
+        if query != GMAIL_QUERY:
+            raise ValueError("Gmail filter musí ostať in:inbox -label:Etien/Spracované.")
+        odpoved = (
+            self._service.users()
+            .messages()
+            .list(userId="me", q=GMAIL_QUERY, maxResults=20)
+            .execute()
+        )
+        vysledok: list[dict[str, Any]] = []
+        for polozka in odpoved.get("messages") or []:
+            msg_id = _bezpecny_text((polozka or {}).get("id"))
+            if not msg_id:
+                continue
+            raw = (
+                self._service.users()
+                .messages()
+                .get(userId="me", id=msg_id, format="full")
+                .execute()
+            )
+            vysledok.append(_rozbal_gmail_spravu(raw))
+        return vysledok
+
+    def zoznam_stitkov(self) -> list[str]:
+        odpoved = self._service.users().labels().list(userId="me").execute()
+        return [_bezpecny_text(s.get("name")) for s in (odpoved.get("labels") or []) if isinstance(s, dict)]
+
+    def vytvor_stitok(self, nazov: str) -> None:
+        self._service.users().labels().create(
+            userId="me",
+            body={"name": nazov, "labelListVisibility": "labelShow", "messageListVisibility": "show"},
+        ).execute()
+
+    def pridaj_stitok(self, message_id: str, nazov: str) -> None:
+        labels = self._service.users().labels().list(userId="me").execute()
+        label_id = ""
+        for stitok in labels.get("labels") or []:
+            if isinstance(stitok, dict) and _bezpecny_text(stitok.get("name")) == nazov:
+                label_id = _bezpecny_text(stitok.get("id"))
+                break
+        if not label_id:
+            raise RuntimeError("Štítok Etien/Spracované sa nepodarilo nájsť.")
+        self._service.users().messages().modify(
+            userId="me",
+            id=message_id,
+            body={"addLabelIds": [label_id]},
+        ).execute()
+
+
+def _zostav_gmail_service() -> Any:
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.discovery import build
+
+    token_path = next((cesta for cesta in gmail_token_cesty() if os.path.isfile(cesta)), "")
+    if not token_path:
+        raise RuntimeError(GMAIL_NEPRIPOJENY)
+    creds = Credentials.from_authorized_user_file(token_path)
+    return build("gmail", "v1", credentials=creds, cache_discovery=False)
+
+
+def _rozbal_gmail_spravu(raw: dict[str, Any] | None) -> dict[str, Any]:
+    data = raw if isinstance(raw, dict) else {}
+    payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
+    headers = {}
+    for item in payload.get("headers") or []:
+        if isinstance(item, dict) and item.get("name"):
+            headers[str(item.get("name"))] = str(item.get("value") or "")
+    return {
+        "id": _bezpecny_text(data.get("id")),
+        "odosielatel": headers.get("From", ""),
+        "predmet": headers.get("Subject", ""),
+        "datum": headers.get("Date", ""),
+        "text": _bezpecny_text(data.get("snippet")),
+        "headers": headers,
+    }

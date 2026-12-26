@@ -3127,6 +3127,45 @@ elif "Veliteľský mostík" in menu:
         unsafe_allow_html=True,
     )
 
+    st.subheader("Gmail dry-run")
+    st.caption("Filter: in:inbox -label:Etien/Spracované. Nič sa neodosiela a štítok sa neprideľuje bez potvrdenia.")
+    if st.button("Skontrolovať Gmail (dry-run)", key="btn_gmail_dry_run"):
+        from moduly.gmail_filter_modul import skontroluj_schranku
+
+        st.session_state["gmail_dry_run_vysledok"] = skontroluj_schranku(dry_run=True)
+    gmail_vysledok = st.session_state.get("gmail_dry_run_vysledok")
+    if isinstance(gmail_vysledok, dict):
+        st.info(str(gmail_vysledok.get("sprava") or ""))
+        for vlakno in gmail_vysledok.get("vlakna") or []:
+            if not isinstance(vlakno, dict):
+                continue
+            with st.expander(f"Vlákno {vlakno.get('id_hash') or '—'}", expanded=False):
+                for riadok in vlakno.get("prehlad") or []:
+                    st.write(f"- {riadok}")
+                st.text(str(vlakno.get("navrh_odpovede") or ""))
+        ids_na_stitok = [
+            str(v.get("id") or "")
+            for v in (gmail_vysledok.get("vlakna") or [])
+            if isinstance(v, dict) and str(v.get("id") or "").strip() and v.get("odmietnute") is not True
+        ]
+        if ids_na_stitok:
+            potvrd_stitok = st.checkbox(
+                "Potvrdzujem označenie náhľadu štítkom Etien/Spracované",
+                value=False,
+                key="chk_gmail_stitok",
+            )
+            if st.button("Označiť Etien/Spracované", key="btn_gmail_stitok", disabled=not potvrd_stitok):
+                from moduly.gmail_filter_modul import oznac_spracovane
+
+                st.session_state["gmail_stitok_vysledok"] = oznac_spracovane(
+                    ids_na_stitok,
+                    potvrdene_clovekom=True,
+                    dry_run=False,
+                )
+        stitok_vysledok = st.session_state.get("gmail_stitok_vysledok")
+        if isinstance(stitok_vysledok, dict) and stitok_vysledok.get("dovod"):
+            st.caption(str(stitok_vysledok.get("dovod")))
+
     @st.fragment(run_every="30s")
     def _sekcia_databazovy_dopyt() -> None:
         try:
