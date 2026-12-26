@@ -1,4 +1,4 @@
-# Gmail jedna záložka: in:inbox -label:Etien/Spracované
+# Gmail jedna záložka: in:inbox -label:Etien/Spracované + vylúčenie zjavného šumu
 # Predvolene dry-run. Nič sa neodosiela, štítok sa neprideľuje bez potvrdenia.
 from __future__ import annotations
 
@@ -10,8 +10,22 @@ from typing import Any, Protocol
 
 from moduly.citlivost_modul import priprav_text_na_spracovanie
 
-GMAIL_QUERY = "in:inbox -label:Etien/Spracované"
+GMAIL_QUERY = (
+    "in:inbox -label:Etien/Spracované -label:Etien/Fakturacia -label:Etien/Citlive "
+    "-category:promotions -category:social -category:forums -from:noreply"
+)
 LABEL_SPRACOVANE = "Etien/Spracované"
+LABEL_FAKTURACIA = "Etien/Fakturacia"
+LABEL_CITLIVE = "Etien/Citlive"
+POVOLENE_STITKY = (LABEL_SPRACOVANE, LABEL_FAKTURACIA, LABEL_CITLIVE)
+VETVA_DOPYT = "dopyt"
+VETVA_FAKTURACIA = "fakturacia"
+VETVA_CITLIVE = "citlive"
+VETVA_MIMO = "mimo"
+CITLIVE_UPOZORNENIE = (
+    "Citlivý obsah vyžaduje ručné spracovanie mimo AI. "
+    "Nič sa neodosiela a cloud sa nevolá."
+)
 PRAZDNA_SCHRANKA = "V schránke nie je nový relevantný e-mail."
 GMAIL_NEPRIPOJENY = "Gmail nie je pripojený."
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -44,6 +58,105 @@ _NEWSLETTER_VZORY = (
     "unsubscribe",
 )
 _PODPIS_ODDELOVAC = re.compile(r"\n-- \n|\nS pozdravom|\nS pozdravem|\nBest regards", re.I)
+_EMAIL_VZOR = re.compile(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", re.I)
+DOVOD_NABOR = "šum: nábor"
+DOVOD_ESHOP = "šum: e-shop"
+DOVOD_MARKETING = "šum: marketing"
+DOVOD_VLASTNY_TEST = "šum: vlastný test"
+DOVOD_BEZ_DOPYTU = "šum: bez dopytu"
+_NABOR_VZORY = (
+    "hiring",
+    "contractor",
+    "recruiter",
+    "recruitment",
+    "nábor",
+    "nabor",
+    "pracovná ponuka",
+    "pracovna ponuka",
+    "job offer",
+    "monisaenterprise.com",
+)
+_ESHOP_VZORY = (
+    "alza.sk",
+    "alza.cz",
+    "zásielka",
+    "zasielka",
+    "doprava zdarma",
+    "sledovanie zásielky",
+    "sledovanie zasielky",
+    "reklamáci",
+    "reklamaci",
+)
+_FAKTURACIA_VZORY = (
+    "faktúr",
+    "faktur",
+    "invoice",
+    "výzva na úhradu",
+    "vyzva na uhradu",
+    "úhrad",
+    "uhrad",
+    "účtenk",
+    "uctenk",
+    "stripe",
+    "websupport",
+    "csas",
+    "hosting",
+)
+_CITLIVE_NAVYSE = (
+    "liek",
+    "recept",
+    "diagnóz",
+    "diagnoz",
+    "lekársk",
+    "lekarsk",
+    "zdravotn",
+)
+_INSTITUCNE_VZORY = (
+    "cdr",
+    "dss",
+    "škola",
+    "skola",
+    "úrad",
+    "urad",
+    "centrum",
+    "inštitút",
+    "institut",
+    "rodina",
+)
+_MARKETING_VZORY = (
+    "vianoce",
+    "vianoc",
+    "šťastný nový rok",
+    "stastny novy rok",
+    "šťastné a veselé",
+    "stastne a vesele",
+    "newsletter",
+    "unsubscribe",
+    "odhlásiť",
+    "odhlasit",
+    "marketing",
+    "akciová ponuka",
+    "akciova ponuka",
+)
+_SLUZBA_VZORY = (
+    "supervíz",
+    "superviz",
+    "metasuperv",
+    "konzult",
+    "kríz",
+    "kriz",
+    "intervenci",
+    "low arousal",
+    "lowarousal",
+    "vzdeláv",
+    "vzdelav",
+    "tréning",
+    "trening",
+    "kouč",
+    "kouc",
+    "psychosoci",
+    "poradenstv",
+)
 
 
 class GmailKlient(Protocol):
@@ -226,33 +339,199 @@ def _odstran_podpis(text: str) -> str:
     return cast.strip()
 
 
-def je_sumova_sprava(sprava: dict[str, Any] | None) -> bool:
+def _spoj_spravu(sprava: dict[str, Any] | None) -> str:
     data = sprava if isinstance(sprava, dict) else {}
     headers = data.get("headers") if isinstance(data.get("headers"), dict) else {}
-    spoj = " ".join(
+    return " ".join(
         [
             _bezpecny_text(data.get("odosielatel")),
             _bezpecny_text(data.get("predmet")),
+            _bezpecny_text(data.get("text")),
+            _bezpecny_text(headers.get("From")),
+            _bezpecny_text(headers.get("Subject")),
             _bezpecny_text(headers.get("List-Unsubscribe")),
             _bezpecny_text(headers.get("Precedence")),
             _bezpecny_text(headers.get("Auto-Submitted")),
         ]
     ).lower()
+
+
+def _emaily_z_textu(text: str) -> set[str]:
+    return {najdeny.group(0).lower() for najdeny in _EMAIL_VZOR.finditer(str(text or ""))}
+
+
+def _vlastne_ucty() -> set[str]:
+    ucty: set[str] = set()
+    for kluc in (
+        "ETIEN_SMTP_FROM",
+        "SMTP_FROM",
+        "ETIEN_SMTP_USER",
+        "SMTP_USER",
+        "ETIEN_IMAP_USER",
+        "EMAIL_USER",
+        "ETIEN_GMAIL_UCET",
+    ):
+        ucty.update(_emaily_z_textu(_env_hodnota(kluc)))
+    return ucty
+
+
+def _ma_jasny_dopyt_sluzby(text: str) -> bool:
+    nizke = str(text or "").lower()
+    return any(vzor in nizke for vzor in _SLUZBA_VZORY)
+
+
+def _ma_kontext_institucie(text: str) -> bool:
+    nizke = str(text or "").lower()
+    return any(vzor in nizke for vzor in _INSTITUCNE_VZORY)
+
+
+def _ma_kontext_dopytu(sprava: dict[str, Any] | None) -> bool:
+    spoj = _spoj_spravu(sprava)
+    return _ma_jasny_dopyt_sluzby(spoj) or _ma_kontext_institucie(spoj)
+
+
+def je_citliva_sprava(sprava: dict[str, Any] | None) -> bool:
+    data = sprava if isinstance(sprava, dict) else {}
+    predmet = _bezpecny_text(data.get("predmet"))
+    telo = _odstran_podpis(_bezpecny_text(data.get("text")))
+    odosielatel = _bezpecny_text(data.get("odosielatel") or data.get("institucia"))
+    kontrola = priprav_text_na_spracovanie(f"{odosielatel}\n{predmet}\n{telo}")
+    if not kontrola.get("povolene"):
+        return True
+    spoj = f"{odosielatel}\n{predmet}\n{telo}".lower()
+    return any(vzor in spoj for vzor in _CITLIVE_NAVYSE)
+
+
+def je_fakturacia_sprava(sprava: dict[str, Any] | None) -> bool:
+    return any(vzor in _spoj_spravu(sprava) for vzor in _FAKTURACIA_VZORY)
+
+
+def zarad_vetvu(sprava: dict[str, Any] | None) -> tuple[str, str]:
+    """Pred extrakciou: citlivé, fakturácia, mimo dopytov, alebo dopyt."""
+    if je_citliva_sprava(sprava):
+        return VETVA_CITLIVE, "citlivé"
+    if je_fakturacia_sprava(sprava):
+        return VETVA_FAKTURACIA, "fakturácia"
+    dovod = dovod_mimo_dopytov(sprava)
+    if dovod:
+        return VETVA_MIMO, dovod
+    if _ma_kontext_dopytu(sprava):
+        return VETVA_DOPYT, ""
+    return VETVA_MIMO, DOVOD_BEZ_DOPYTU
+
+
+def _je_vlastny_odosielatel(sprava: dict[str, Any] | None) -> bool:
+    data = sprava if isinstance(sprava, dict) else {}
+    headers = data.get("headers") if isinstance(data.get("headers"), dict) else {}
+    odosielatel = " ".join(
+        [
+            _bezpecny_text(data.get("odosielatel")),
+            _bezpecny_text(headers.get("From")),
+        ]
+    )
+    vlastne = _vlastne_ucty()
+    if not vlastne:
+        return False
+    return bool(_emaily_z_textu(odosielatel) & vlastne)
+
+
+def dovod_mimo_dopytov(sprava: dict[str, Any] | None) -> str:
+    """Predfilter pred extrakciou. Vráti dôvod vyradenia, alebo prázdny reťazec."""
+    data = sprava if isinstance(sprava, dict) else {}
+    headers = data.get("headers") if isinstance(data.get("headers"), dict) else {}
+    spoj = _spoj_spravu(data)
+    if _je_vlastny_odosielatel(data) and not _ma_jasny_dopyt_sluzby(spoj):
+        return DOVOD_VLASTNY_TEST
+    if any(vzor in spoj for vzor in _NABOR_VZORY) or re.search(r"\bjob\b", spoj):
+        return DOVOD_NABOR
+    if any(vzor in spoj for vzor in _ESHOP_VZORY):
+        return DOVOD_ESHOP
     if headers.get("List-Unsubscribe") or str(headers.get("Precedence") or "").lower() in {"bulk", "junk", "list"}:
-        return True
+        return DOVOD_MARKETING
     if str(headers.get("Auto-Submitted") or "").lower() not in {"", "no"}:
-        return True
-    return any(vzor in spoj for vzor in _NEWSLETTER_VZORY)
+        return DOVOD_MARKETING
+    if any(vzor in spoj for vzor in _MARKETING_VZORY) or any(vzor in spoj for vzor in _NEWSLETTER_VZORY):
+        return DOVOD_MARKETING
+    return ""
+
+
+def je_sumova_sprava(sprava: dict[str, Any] | None) -> bool:
+    return bool(dovod_mimo_dopytov(sprava))
+
+
+def _mimo_dopyt_zaznam(sprava: dict[str, Any], dovod: str) -> dict[str, Any]:
+    msg_id = _bezpecny_text(sprava.get("id"))
+    return {
+        "id": msg_id,
+        "id_hash": _hash_id(msg_id),
+        "dovod": dovod,
+        "vetva": VETVA_MIMO,
+        "mimo_dopytov": True,
+        "navrh_odpovede": "",
+        "navrh_stitku": LABEL_SPRACOVANE,
+        "stitok_prideleny": False,
+        "dry_run": True,
+    }
+
+
+def _citlive_zaznam(sprava: dict[str, Any]) -> dict[str, Any]:
+    msg_id = _bezpecny_text(sprava.get("id"))
+    return {
+        "id": msg_id,
+        "id_hash": _hash_id(msg_id),
+        "vetva": VETVA_CITLIVE,
+        "citlive": True,
+        "odmietnute": True,
+        "odosielatel": "",
+        "predmet": "",
+        "prehlad": [CITLIVE_UPOZORNENIE],
+        "navrh_odpovede": "",
+        "priorita": "",
+        "navrh_stitku": LABEL_CITLIVE,
+        "stitok_prideleny": False,
+        "dry_run": True,
+    }
+
+
+def _fakturacia_zaznam(sprava: dict[str, Any]) -> dict[str, Any]:
+    msg_id = _bezpecny_text(sprava.get("id"))
+    return {
+        "id": msg_id,
+        "id_hash": _hash_id(msg_id),
+        "vetva": VETVA_FAKTURACIA,
+        "odosielatel": _bezpecny_text(sprava.get("odosielatel")),
+        "predmet": _bezpecny_text(sprava.get("predmet")),
+        "datum": _bezpecny_text(sprava.get("datum")),
+        "prehlad": [
+            f"Odosielateľ: {_bezpecny_text(sprava.get('odosielatel')) or 'neuvedené'}",
+            f"Predmet a dátum: {_bezpecny_text(sprava.get('predmet')) or 'bez predmetu'} · {_bezpecny_text(sprava.get('datum')) or 'bez dátumu'}",
+            "Typ: fakturácia / administratíva",
+            f"Navrhovaný štítok: {LABEL_FAKTURACIA}",
+        ],
+        "navrh_odpovede": "",
+        "priorita": "",
+        "navrh_stitku": LABEL_FAKTURACIA,
+        "stitok_prideleny": False,
+        "dry_run": True,
+    }
 
 
 def _typ_sluzby(text: str) -> str:
     nizke = text.lower()
+    if "metasuperv" in nizke:
+        return "metasupervízia"
     if "supervíz" in nizke or "superviz" in nizke:
         return "supervízia"
-    if "kríz" in nizke or "kriz" in nizke:
+    if "kríz" in nizke or "kriz" in nizke or "intervenci" in nizke:
         return "krízová intervencia"
-    if "vzdeláv" in nizke or "kurz" in nizke:
+    if "low arousal" in nizke or "lowarousal" in nizke:
+        return "Low Arousal poradenstvo"
+    if "vzdeláv" in nizke or "vzdelav" in nizke or "tréning" in nizke or "trening" in nizke or "kurz" in nizke:
         return "vzdelávanie"
+    if "kouč" in nizke or "kouc" in nizke:
+        return "koučing"
+    if "psychosoci" in nizke or "poradenstv" in nizke:
+        return "psychosociálne poradenstvo"
     if "konzult" in nizke:
         return "konzultácia"
     return "neuvedené"
@@ -284,10 +563,7 @@ def _priorita(text: str) -> str:
 def navrh_odpovede(prehlad: dict[str, Any] | None) -> str:
     data = prehlad if isinstance(prehlad, dict) else {}
     if data.get("citlive") is True:
-        return (
-            "Táto správa vyžaduje ručné spracovanie mimo AI. "
-            "Nič sa neodosiela a cloud sa nevolá."
-        )
+        return CITLIVE_UPOZORNENIE
     chyba = [str(x) for x in (data.get("chybajuce_udaje") or []) if str(x).strip()]
     riadky = ["Dobrý deň,", "", "ďakujem za správu."]
     if data.get("priorita") == "akútna kríza":
@@ -327,8 +603,10 @@ def spracuj_spravu_dry_run(sprava: dict[str, Any] | None) -> dict[str, Any]:
             "typ_sluzby": "",
             "chybajuce_udaje": [],
             "priorita": "",
-            "prehlad": ["Citlivý obsah vyžaduje ručné spracovanie mimo AI."],
-            "navrh_odpovede": navrh_odpovede({"citlive": True}),
+            "prehlad": [CITLIVE_UPOZORNENIE],
+            "navrh_odpovede": "",
+            "vetva": VETVA_CITLIVE,
+            "navrh_stitku": LABEL_CITLIVE,
             "stitok_prideleny": False,
             "dry_run": True,
         }
@@ -349,6 +627,8 @@ def spracuj_spravu_dry_run(sprava: dict[str, Any] | None) -> dict[str, Any]:
         "priorita": priorita,
         "dry_run": True,
         "stitok_prideleny": False,
+        "vetva": VETVA_DOPYT,
+        "navrh_stitku": LABEL_SPRACOVANE,
     }
     prehlad["prehlad"] = [
         f"Odosielateľ / inštitúcia: {odosielatel or 'neuvedené'}",
@@ -370,6 +650,9 @@ def _prazdny_vysledok(sprava: str, *, pripojeny: bool, dry_run: bool) -> dict[st
         "pocet": 0,
         "sprava": sprava,
         "vlakna": [],
+        "fakturacia": [],
+        "citlive": [],
+        "mimo_dopytov": [],
         "stitok_vytvoreny": False,
         "stitky_pridelene": False,
         "odoslane": False,
@@ -395,15 +678,33 @@ def skontroluj_schranku(
             return _prazdny_vysledok(GMAIL_NEPRIPOJENY, pripojeny=False, dry_run=dry)
     najdene = klient.vyhladaj(GMAIL_QUERY)
     vlakna: list[dict[str, Any]] = []
+    fakturacia: list[dict[str, Any]] = []
+    citlive: list[dict[str, Any]] = []
+    mimo_dopytov: list[dict[str, Any]] = []
     for sprava in najdene or []:
         if not isinstance(sprava, dict):
             continue
-        if je_sumova_sprava(sprava):
+        vetva, dovod = zarad_vetvu(sprava)
+        if vetva == VETVA_CITLIVE:
+            citlive.append(_citlive_zaznam(sprava))
             continue
-        vlakna.append(spracuj_spravu_dry_run(sprava))
+        if vetva == VETVA_FAKTURACIA:
+            fakturacia.append(_fakturacia_zaznam(sprava))
+            continue
+        if vetva == VETVA_MIMO:
+            mimo_dopytov.append(_mimo_dopyt_zaznam(sprava, dovod))
+            continue
+        spracovane = spracuj_spravu_dry_run(sprava)
+        if spracovane.get("citlive") is True:
+            citlive.append(_citlive_zaznam(sprava))
+            continue
+        vlakna.append(spracovane)
     if not vlakna:
         vysledok = _prazdny_vysledok(PRAZDNA_SCHRANKA, pripojeny=True, dry_run=dry)
         vysledok["query"] = GMAIL_QUERY
+        vysledok["fakturacia"] = fakturacia
+        vysledok["citlive"] = citlive
+        vysledok["mimo_dopytov"] = mimo_dopytov
         return vysledok
     return {
         "ok": True,
@@ -413,6 +714,9 @@ def skontroluj_schranku(
         "pocet": len(vlakna),
         "sprava": f"Nájdené relevantné vlákna: {len(vlakna)}. Nič sa neodosiela.",
         "vlakna": vlakna,
+        "fakturacia": fakturacia,
+        "citlive": citlive,
+        "mimo_dopytov": mimo_dopytov,
         "stitok_vytvoreny": False,
         "stitky_pridelene": False,
         "odoslane": False,
@@ -422,21 +726,31 @@ def skontroluj_schranku(
     }
 
 
-def oznac_spracovane(
+def oznac_stitkom(
     message_ids: list[str] | None,
     klient: GmailKlient | None = None,
     *,
+    nazov_stitku: str = LABEL_SPRACOVANE,
     potvrdene_clovekom: bool = False,
     dry_run: bool = True,
 ) -> dict[str, Any]:
-    """Štítok Etien/Spracované až po náhľade a explicitnom potvrdení."""
+    """Etien štítok až po náhľade a explicitnom potvrdení. Dry-run nič nezapisuje."""
+    stitok = _bezpecny_text(nazov_stitku) or LABEL_SPRACOVANE
+    if stitok not in POVOLENE_STITKY:
+        return {
+            "ok": False,
+            "blocked": True,
+            "stitok_vytvoreny": False,
+            "stitky_pridelene": False,
+            "dovod": "Povolené sú len štítky Etien/Spracované, Etien/Fakturacia a Etien/Citlive.",
+        }
     if potvrdene_clovekom is not True:
         return {
             "ok": False,
             "blocked": True,
             "stitok_vytvoreny": False,
             "stitky_pridelene": False,
-            "dovod": "Štítok Etien/Spracované sa prideľuje len po ľudskom potvrdení.",
+            "dovod": f"Štítok {stitok} sa prideľuje len po ľudskom potvrdení.",
         }
     if dry_run is not False:
         return {
@@ -466,15 +780,15 @@ def oznac_spracovane(
                 "dovod": GMAIL_NEPRIPOJENY,
             }
     vytvoreny = False
-    if LABEL_SPRACOVANE not in set(klient.zoznam_stitkov()):
-        klient.vytvor_stitok(LABEL_SPRACOVANE)
+    if stitok not in set(klient.zoznam_stitkov()):
+        klient.vytvor_stitok(stitok)
         vytvoreny = True
     pridelene = 0
     for msg_id in message_ids or []:
         cid = _bezpecny_text(msg_id)
         if not cid:
             continue
-        klient.pridaj_stitok(cid, LABEL_SPRACOVANE)
+        klient.pridaj_stitok(cid, stitok)
         pridelene += 1
     return {
         "ok": True,
@@ -482,8 +796,26 @@ def oznac_spracovane(
         "stitok_vytvoreny": vytvoreny,
         "stitky_pridelene": pridelene > 0,
         "pocet": pridelene,
+        "stitok": stitok,
         "dovod": "",
     }
+
+
+def oznac_spracovane(
+    message_ids: list[str] | None,
+    klient: GmailKlient | None = None,
+    *,
+    potvrdene_clovekom: bool = False,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Štítok Etien/Spracované až po náhľade a explicitnom potvrdení."""
+    return oznac_stitkom(
+        message_ids,
+        klient,
+        nazov_stitku=LABEL_SPRACOVANE,
+        potvrdene_clovekom=potvrdene_clovekom,
+        dry_run=dry_run,
+    )
 
 
 class LiveGmailKlient:
@@ -494,7 +826,7 @@ class LiveGmailKlient:
 
     def vyhladaj(self, query: str) -> list[dict[str, Any]]:
         if query != GMAIL_QUERY:
-            raise ValueError("Gmail filter musí ostať in:inbox -label:Etien/Spracované.")
+            raise ValueError("Gmail filter musí ostať in:inbox -label:Etien/Spracované s vylúčením šumu.")
         odpoved = (
             self._service.users()
             .messages()

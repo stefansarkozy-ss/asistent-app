@@ -51,7 +51,14 @@ class GmailFilterDryRunTests(unittest.TestCase):
             ]
         )
         vysledok = skontroluj_schranku(klient, dry_run=True)
-        self.assertEqual(klient.posledny_query, "in:inbox -label:Etien/Spracované")
+        self.assertEqual(klient.posledny_query, GMAIL_QUERY)
+        self.assertIn("in:inbox -label:Etien/Spracované", GMAIL_QUERY)
+        self.assertIn("-label:Etien/Fakturacia", GMAIL_QUERY)
+        self.assertIn("-label:Etien/Citlive", GMAIL_QUERY)
+        self.assertIn("-category:promotions", GMAIL_QUERY)
+        self.assertIn("-category:social", GMAIL_QUERY)
+        self.assertIn("-category:forums", GMAIL_QUERY)
+        self.assertIn("-from:noreply", GMAIL_QUERY)
         self.assertEqual(vysledok.get("query"), GMAIL_QUERY)
         self.assertEqual(vysledok.get("pocet"), 1)
 
@@ -128,6 +135,12 @@ class GmailFilterDryRunTests(unittest.TestCase):
         )
         vysledok = skontroluj_schranku(klient, dry_run=True)
         self.assertEqual(vysledok.get("sprava"), PRAZDNA_SCHRANKA)
+        self.assertEqual(vysledok.get("pocet"), 0)
+        self.assertEqual(vysledok.get("vlakna"), [])
+        mimo = vysledok.get("mimo_dopytov") or []
+        self.assertEqual(len(mimo), 1)
+        self.assertEqual(mimo[0].get("dovod"), "šum: marketing")
+        self.assertEqual(mimo[0].get("navrh_odpovede"), "")
 
     def test_supervizia_hlasi_chybajuce_udaje(self) -> None:
         vysledok = spracuj_spravu_dry_run(
