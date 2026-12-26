@@ -7,5 +7,7 @@ moduly/__pycache__/
 credentials.json
 token.json
 gcal_token.json
+gmail_token.json
+token_gmail.json
 zalohy_db/
 logs/

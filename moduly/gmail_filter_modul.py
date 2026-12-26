@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 from typing import Any, Protocol
@@ -14,6 +15,22 @@ LABEL_SPRACOVANE = "Etien/Spracované"
 PRAZDNA_SCHRANKA = "V schránke nie je nový relevantný e-mail."
 GMAIL_NEPRIPOJENY = "Gmail nie je pripojený."
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ENV_PATH = os.path.join(BASE_DIR, ".env")
+
+_GMAIL_SCOPE_VZORY = (
+    "googleapis.com/auth/gmail",
+    "mail.google.com",
+)
+_ENV_TOKEN_KLUCE = (
+    "ETIEN_GMAIL_TOKEN_JSON",
+    "GMAIL_TOKEN_JSON",
+    "GMAIL_TOKEN",
+)
+_ENV_CREDENTIALS_KLUCE = (
+    "ETIEN_GMAIL_CREDENTIALS_JSON",
+    "GMAIL_CREDENTIALS_JSON",
+    "GMAIL_CREDENTIALS",
+)
 
 _NEWSLETTER_VZORY = (
     "newsletter",
@@ -43,16 +60,157 @@ class GmailKlient(Protocol):
         ...
 
 
+def _env_hodnota(*nazvy: str) -> str:
+    """Číta voliteľnú premennú z prostredia alebo lokálneho .env. Hodnotu neloguje."""
+    for nazov in nazvy:
+        hodnota = str(os.environ.get(nazov) or "").strip()
+        if hodnota:
+            return hodnota
+    if not os.path.isfile(ENV_PATH):
+        return ""
+    try:
+        with open(ENV_PATH, encoding="utf-8-sig") as subor:
+            riadky = subor.readlines()
+    except OSError:
+        return ""
+    hladane = {nazov for nazov in nazvy}
+    for riadok in riadky:
+        text = riadok.strip()
+        if not text or text.startswith("#") or "=" not in text:
+            continue
+        kluc, hodnota = text.split("=", 1)
+        if kluc.strip() in hladane:
+            return hodnota.strip().strip("'").strip('"')
+    return ""
+
+
+def _absolutna_cesta(cesta: str) -> str:
+    text = str(cesta or "").strip()
+    if not text:
+        return ""
+    if os.path.isabs(text):
+        return text
+    return os.path.join(BASE_DIR, text)
+
+
+def _nacitaj_json_subor(cesta: str) -> dict[str, Any] | None:
+    if not cesta or not os.path.isfile(cesta):
+        return None
+    try:
+        with open(cesta, encoding="utf-8") as subor:
+            data = json.load(subor)
+    except (OSError, ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _token_scopes(data: dict[str, Any] | None) -> list[str]:
+    raw = (data or {}).get("scopes")
+    if isinstance(raw, str):
+        return [cast.strip() for cast in raw.replace(",", " ").split() if cast.strip()]
+    if isinstance(raw, (list, tuple)):
+        return [str(cast).strip() for cast in raw if str(cast).strip()]
+    return []
+
+
+def _ma_gmail_scope(scopes: list[str]) -> bool:
+    for scope in scopes:
+        nizke = scope.lower()
+        if any(vzor in nizke for vzor in _GMAIL_SCOPE_VZORY):
+            return True
+    return False
+
+
+def je_platny_gmail_oauth_token(cesta: str, *, vyzaduj_gmail_scope: bool = True) -> bool:
+    """Overí authorized-user JSON. Calendar token.json bez Gmail scope neprejde."""
+    data = _nacitaj_json_subor(cesta)
+    if not data:
+        return False
+    if not (data.get("refresh_token") or data.get("token")):
+        return False
+    scopes = _token_scopes(data)
+    if _ma_gmail_scope(scopes):
+        return True
+    if scopes:
+        return False
+    return not vyzaduj_gmail_scope
+
+
+def je_platny_oauth_klient(cesta: str) -> bool:
+    data = _nacitaj_json_subor(cesta)
+    if not data:
+        return False
+    blok = data.get("installed") if isinstance(data.get("installed"), dict) else data.get("web")
+    if not isinstance(blok, dict):
+        return False
+    return bool(str(blok.get("client_id") or "").strip())
+
+
 def gmail_token_cesty() -> list[str]:
-    return [
-        os.path.join(BASE_DIR, "gmail_token.json"),
-        os.path.join(BASE_DIR, "token_gmail.json"),
-        os.path.join(BASE_DIR, "credentials", "gmail_token.json"),
-    ]
+    cesty: list[str] = []
+    env_cesta = _absolutna_cesta(_env_hodnota(*_ENV_TOKEN_KLUCE))
+    if env_cesta:
+        cesty.append(env_cesta)
+    cesty.extend(
+        [
+            os.path.join(BASE_DIR, "gmail_token.json"),
+            os.path.join(BASE_DIR, "token_gmail.json"),
+            os.path.join(BASE_DIR, "credentials", "gmail_token.json"),
+            os.path.join(BASE_DIR, "token.json"),
+        ]
+    )
+    videne: set[str] = set()
+    unikatne: list[str] = []
+    for cesta in cesty:
+        kluc = os.path.normcase(os.path.abspath(cesta))
+        if kluc in videne:
+            continue
+        videne.add(kluc)
+        unikatne.append(cesta)
+    return unikatne
+
+
+def gmail_credentials_cesty() -> list[str]:
+    cesty: list[str] = []
+    env_cesta = _absolutna_cesta(_env_hodnota(*_ENV_CREDENTIALS_KLUCE))
+    if env_cesta:
+        cesty.append(env_cesta)
+    cesty.extend(
+        [
+            os.path.join(BASE_DIR, "credentials.json"),
+            os.path.join(BASE_DIR, "credentials", "credentials.json"),
+            os.path.join(BASE_DIR, "moduly", "credentials.json"),
+        ]
+    )
+    videne: set[str] = set()
+    unikatne: list[str] = []
+    for cesta in cesty:
+        kluc = os.path.normcase(os.path.abspath(cesta))
+        if kluc in videne:
+            continue
+        videne.add(kluc)
+        unikatne.append(cesta)
+    return unikatne
+
+
+def najdi_gmail_token() -> str:
+    for cesta in gmail_token_cesty():
+        je_token_json = os.path.normcase(os.path.basename(cesta)) == os.path.normcase("token.json")
+        # token.json je GCal fallback: Gmail len pri explicitnom Gmail scope.
+        if je_platny_gmail_oauth_token(cesta, vyzaduj_gmail_scope=je_token_json):
+            return cesta
+    return ""
+
+
+def najdi_gmail_credentials() -> str:
+    for cesta in gmail_credentials_cesty():
+        if je_platny_oauth_klient(cesta):
+            return cesta
+    return ""
 
 
 def gmail_je_pripojeny() -> bool:
-    return any(os.path.isfile(cesta) for cesta in gmail_token_cesty())
+    return bool(najdi_gmail_token())
 
 
 def _hash_id(hodnota: Any) -> str:
@@ -231,7 +389,10 @@ def skontroluj_schranku(
     if klient is None:
         if not gmail_je_pripojeny():
             return _prazdny_vysledok(GMAIL_NEPRIPOJENY, pripojeny=False, dry_run=dry)
-        klient = LiveGmailKlient()
+        try:
+            klient = LiveGmailKlient()
+        except Exception:
+            return _prazdny_vysledok(GMAIL_NEPRIPOJENY, pripojeny=False, dry_run=dry)
     najdene = klient.vyhladaj(GMAIL_QUERY)
     vlakna: list[dict[str, Any]] = []
     for sprava in najdene or []:
@@ -294,7 +455,16 @@ def oznac_spracovane(
                 "stitky_pridelene": False,
                 "dovod": GMAIL_NEPRIPOJENY,
             }
-        klient = LiveGmailKlient()
+        try:
+            klient = LiveGmailKlient()
+        except Exception:
+            return {
+                "ok": False,
+                "blocked": True,
+                "stitok_vytvoreny": False,
+                "stitky_pridelene": False,
+                "dovod": GMAIL_NEPRIPOJENY,
+            }
     vytvoreny = False
     if LABEL_SPRACOVANE not in set(klient.zoznam_stitkov()):
         klient.vytvor_stitok(LABEL_SPRACOVANE)
@@ -375,10 +545,32 @@ def _zostav_gmail_service() -> Any:
     from google.oauth2.credentials import Credentials
     from googleapiclient.discovery import build
 
-    token_path = next((cesta for cesta in gmail_token_cesty() if os.path.isfile(cesta)), "")
+    token_path = najdi_gmail_token()
     if not token_path:
         raise RuntimeError(GMAIL_NEPRIPOJENY)
-    creds = Credentials.from_authorized_user_file(token_path)
+    token_data = _nacitaj_json_subor(token_path) or {}
+    if not token_data.get("client_id") or not token_data.get("client_secret"):
+        klient_cesta = najdi_gmail_credentials()
+        klient = _nacitaj_json_subor(klient_cesta) if klient_cesta else None
+        blok = None
+        if isinstance(klient, dict):
+            if isinstance(klient.get("installed"), dict):
+                blok = klient.get("installed")
+            elif isinstance(klient.get("web"), dict):
+                blok = klient.get("web")
+        if isinstance(blok, dict):
+            token_data = dict(token_data)
+            token_data.setdefault("client_id", blok.get("client_id"))
+            token_data.setdefault("client_secret", blok.get("client_secret"))
+            token_data.setdefault("token_uri", blok.get("token_uri") or "https://oauth2.googleapis.com/token")
+            creds = Credentials.from_authorized_user_info(token_data)
+        else:
+            creds = Credentials.from_authorized_user_file(token_path)
+    else:
+        creds = Credentials.from_authorized_user_file(token_path)
+    scopes = [str(s) for s in (getattr(creds, "scopes", None) or [])]
+    if scopes and not _ma_gmail_scope(scopes):
+        raise RuntimeError(GMAIL_NEPRIPOJENY)
     return build("gmail", "v1", credentials=creds, cache_discovery=False)
 
 
