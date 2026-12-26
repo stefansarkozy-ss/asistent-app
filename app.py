@@ -1178,7 +1178,7 @@ _GMAIL_SECRETS_KLUCE = (
 def _gmail_prazdny_vysledok(sprava: str) -> dict[str, Any]:
     return {
         "ok": True,
-        "dry_run": True,
+        "dry_run": False,
         "pripojeny": False,
         "pocet": 0,
         "sprava": sprava,
@@ -1214,15 +1214,15 @@ def _gmail_ma_token() -> bool:
         return False
 
 
-def _gmail_dry_run_s_timeoutom(timeout_s: float) -> dict[str, Any]:
-    """Spustí Gmail dry-run v daemon vlákne. UI čaká najviac timeout_s."""
+def _gmail_kontrola_s_timeoutom(timeout_s: float) -> dict[str, Any]:
+    """Ostré čítanie schránky v daemon vlákne. UI čaká najviac timeout_s."""
     vysledok: dict[str, Any] = {}
 
     def _beh() -> None:
         try:
             from moduly.gmail_filter_modul import skontroluj_schranku
 
-            vysledok["data"] = skontroluj_schranku(dry_run=True)
+            vysledok["data"] = skontroluj_schranku(dry_run=False)
         except Exception:
             vysledok["chyba"] = True
 
@@ -1230,23 +1230,21 @@ def _gmail_dry_run_s_timeoutom(timeout_s: float) -> dict[str, Any]:
     vlakno.start()
     vlakno.join(float(timeout_s))
     if vlakno.is_alive():
-        return _gmail_prazdny_vysledok(
-            "Gmail kontrola trvala príliš dlho. Použite tlačidlo."
-        )
+        return _gmail_prazdny_vysledok("Kontrola e-mailov trvala príliš dlho.")
     data = vysledok.get("data")
     if isinstance(data, dict):
         return data
-    return _gmail_prazdny_vysledok("Gmail kontrola sa nespustila.")
+    return _gmail_prazdny_vysledok("Kontrola e-mailov sa nespustila.")
 
 
-def _gmail_auto_dry_run() -> dict[str, Any]:
-    """Jednorazový auto dry-run. Bez tokenu nespúšťa sieť a nikdy nerobí rerun."""
+def _gmail_auto_kontrola() -> dict[str, Any]:
+    """Jednorazové ostré čítanie pri štarte. Bez tokenu nespúšťa sieť a nerobí rerun."""
     ma_token = _gmail_ma_token()
     ma_secrets = _gmail_ma_secrets()
     if not ma_token:
         return _gmail_prazdny_vysledok("Gmail nie je pripojený.")
     if ma_token or ma_secrets:
-        return _gmail_dry_run_s_timeoutom(GMAIL_AUTO_TIMEOUT_S)
+        return _gmail_kontrola_s_timeoutom(GMAIL_AUTO_TIMEOUT_S)
     return _gmail_prazdny_vysledok("Gmail nie je pripojený.")
 
 
@@ -2993,7 +2991,7 @@ elif diag_view == "gcal":
         st.metric("Lokálne väzby", int(pocet_vazieb or 0))
     except Exception:
         st.info("Lokálne väzby sa nepodarilo načítať.")
-    st.caption("Zápis do Google Kalendára je vypnutý. Ostáva dry-run, calendar guard a podpis.")
+    st.caption("Zápis do Google Kalendára prebehne až po odsúhlasení formulára.")
     c_gcal_1, c_gcal_2, c_gcal_3 = st.columns(3)
     with c_gcal_1:
         st.checkbox("gcal_write_enabled", key="gcal_write_enabled", disabled=True)
@@ -3155,6 +3153,12 @@ elif diag_view == "radar":
 elif "Systém & Diagnostika" in menu:
     st.header("🛠️ Systém & Diagnostika")
     st.caption("Radar, Sondár, Kalendár, samooprava a detailný Outbox ostávajú mimo bežného dispečingu.")
+    try:
+        from moduly.gmail_filter_modul import GMAIL_QUERY
+
+        st.caption(f"Gmail filter: {GMAIL_QUERY}")
+    except Exception:
+        pass
     git_vetva = _nazov_git_vetvy()
     if git_vetva:
         st.caption(f"Git vetva: {git_vetva}")
@@ -3214,28 +3218,25 @@ elif "Veliteľský mostík" in menu:
         unsafe_allow_html=True,
     )
 
-    st.subheader("Gmail dry-run")
-    st.caption(
-        "Filter: in:inbox -label:Etien/Spracované -label:Etien/Fakturacia -label:Etien/Citlive "
-        "-category:promotions -category:social -category:forums -from:noreply. "
-        "Nič sa neodosiela a štítok sa neprideľuje bez potvrdenia."
-    )
+    st.subheader("E-maily")
     if not st.session_state.get("gmail_dry_run_nacitane"):
         st.session_state["gmail_dry_run_nacitane"] = True
         try:
-            st.session_state["gmail_dry_run_vysledok"] = _gmail_auto_dry_run()
+            with st.spinner("Prebieha kontrola e-mailov…"):
+                st.session_state["gmail_dry_run_vysledok"] = _gmail_auto_kontrola()
         except Exception:
             st.session_state["gmail_dry_run_vysledok"] = _gmail_prazdny_vysledok(
-                "Gmail kontrola sa nespustila."
+                "Kontrola e-mailov sa nespustila."
             )
-    if st.button("Skontrolovať Gmail (dry-run)", key="btn_gmail_dry_run"):
+    if st.button("Skontrolovať e-maily", key="btn_gmail_dry_run"):
         try:
-            st.session_state["gmail_dry_run_vysledok"] = _gmail_dry_run_s_timeoutom(
-                GMAIL_RUCNE_TIMEOUT_S
-            )
+            with st.spinner("Prebieha kontrola e-mailov…"):
+                st.session_state["gmail_dry_run_vysledok"] = _gmail_kontrola_s_timeoutom(
+                    GMAIL_RUCNE_TIMEOUT_S
+                )
         except Exception:
             st.session_state["gmail_dry_run_vysledok"] = _gmail_prazdny_vysledok(
-                "Gmail kontrola sa nespustila."
+                "Kontrola e-mailov sa nespustila."
             )
     gmail_vysledok = st.session_state.get("gmail_dry_run_vysledok")
     if isinstance(gmail_vysledok, dict):
@@ -4006,7 +4007,7 @@ elif "Veliteľský mostík" in menu:
                 value=False,
                 key="chk_sync_gcal",
                 disabled=True,
-                help="Zápis do kalendára je vypnutý. Ostáva dry-run a podpis.",
+                help="Kalendár sa zapisuje až po odsúhlasení formulára.",
             )
             sync_do_gcal = False
         with fa_col:
@@ -4342,7 +4343,9 @@ elif "Veliteľský mostík" in menu:
                 if vysledok_gcal.get("zapisane_do_kalendara") or (
                     vysledok_gcal.get("ok") and str(vysledok_gcal.get("gcal_event_id") or "").strip()
                 ):
-                    st.success(str(vysledok_gcal.get("message") or "Udalosť je v Google Kalendári."))
+                    sprava_gcal = str(vysledok_gcal.get("message") or "Udalosť je v Google Kalendári.")
+                    st.success(sprava_gcal)
+                    st.toast(sprava_gcal)
                     odkaz = str(vysledok_gcal.get("htmlLink") or vysledok_gcal.get("url") or "").strip()
                     if odkaz:
                         st.markdown(f"[Otvoriť udalosť v kalendári]({odkaz})")

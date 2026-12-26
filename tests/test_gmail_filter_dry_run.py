@@ -169,26 +169,36 @@ class GmailFilterDryRunTests(unittest.TestCase):
         self.assertNotIn("Citlivé / mimo AI", zdroj)
         self.assertNotIn("Tvrdá stopka Etien/Citlive", zdroj)
         self.assertIn("gmail_dry_run_nacitane", zdroj)
-        self.assertIn("Skontrolovať Gmail (dry-run)", zdroj)
-        self.assertIn("skontroluj_schranku(dry_run=True)", zdroj)
-        self.assertIn("-label:Etien/Fakturacia", zdroj)
-        self.assertIn("Etien/Spracované", zdroj)
+        self.assertIn('st.subheader("E-maily")', zdroj)
+        self.assertIn("Skontrolovať e-maily", zdroj)
+        self.assertIn('st.spinner("Prebieha kontrola e-mailov…")', zdroj)
+        self.assertIn("skontroluj_schranku(dry_run=False)", zdroj)
+        self.assertNotIn("Gmail dry-run", zdroj)
+        self.assertNotIn("Filter: in:inbox", zdroj)
+        self.assertNotIn("Skontrolovať Gmail (dry-run)", zdroj)
+        self.assertIn("GMAIL_QUERY", zdroj)
         self.assertIn("GMAIL_AUTO_TIMEOUT_S", zdroj)
-        self.assertIn("_gmail_auto_dry_run", zdroj)
+        self.assertIn("_gmail_auto_kontrola", zdroj)
         self.assertIn("vlakno.join", zdroj)
         self.assertIn('st.session_state["gmail_dry_run_nacitane"] = True', zdroj)
         auto_idx = zdroj.find('if not st.session_state.get("gmail_dry_run_nacitane"):')
-        tlacidlo_idx = zdroj.find('if st.button("Skontrolovať Gmail (dry-run)"')
+        tlacidlo_idx = zdroj.find('if st.button("Skontrolovať e-maily"')
         self.assertGreater(auto_idx, 0)
         self.assertGreater(tlacidlo_idx, auto_idx)
         auto_blok = zdroj[auto_idx:tlacidlo_idx]
         self.assertIn("try:", auto_blok)
         self.assertIn("except Exception:", auto_blok)
+        self.assertIn("st.spinner", auto_blok)
         self.assertNotIn("st.rerun()", auto_blok)
         self.assertLess(
             auto_blok.find('st.session_state["gmail_dry_run_nacitane"] = True'),
-            auto_blok.find("_gmail_auto_dry_run()"),
+            auto_blok.find("_gmail_auto_kontrola()"),
         )
+        with open(os.path.join(koren, "moduly", "gmail_filter_modul.py"), encoding="utf-8") as gmail_subor:
+            gmail_zdroj = gmail_subor.read()
+        self.assertIn("-label:Etien/Fakturacia", gmail_zdroj)
+        self.assertIn("Etien/Spracované", gmail_zdroj)
+        self.assertIn("Etien/Citlive", gmail_zdroj)
 
 
 if __name__ == "__main__":

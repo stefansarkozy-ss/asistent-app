@@ -77,6 +77,7 @@ CHRÁNENÉ_GCAL_OKNA = (
 
 # Automatický / dispečerský zápis ostáva vypnutý. Ostrý zápis platí len po odsúhlasení formulára.
 GCAL_OSTRY_ZAPIS_POVOLENY = False
+GCAL_HITL_ZAPIS_POVOLENY = True
 
 
 def gcal_zapis_povoleny(
@@ -1419,14 +1420,14 @@ def zapis_formular_po_odsuhlaseni(
     potvrdene_clovekom: bool = False,
 ) -> dict[str, Any]:
     """Zapíše formulár do Google Kalendára až po explicitnom odsúhlasení."""
-    if potvrdene_clovekom is not True:
+    if GCAL_HITL_ZAPIS_POVOLENY is not True or potvrdene_clovekom is not True:
         return {
             "ok": False,
             "blocked": True,
             "status": "DRY_RUN",
             "zapisane_do_kalendara": False,
             "odoslane": False,
-            "message": "Pred odsúhlasením sa do kalendára nič nezapisuje.",
+            "message": "Najprv odsúhlaste vyplnený formulár.",
         }
     data = formular if isinstance(formular, dict) else {}
     from moduly.calendar_guard_modul import vypocitaj_etag, vypocitaj_payload_hash_zapisu

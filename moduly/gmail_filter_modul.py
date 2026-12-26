@@ -1,5 +1,5 @@
 # Gmail jedna záložka: in:inbox -label:Etien/Spracované + vylúčenie zjavného šumu
-# Predvolene dry-run. Nič sa neodosiela, štítok sa neprideľuje bez potvrdenia.
+# Ostré čítanie dopytov. Nič sa neodosiela, štítok sa neprideľuje bez potvrdenia.
 from __future__ import annotations
 
 import base64
@@ -703,10 +703,10 @@ def _prazdny_vysledok(sprava: str, *, pripojeny: bool, dry_run: bool) -> dict[st
 def skontroluj_schranku(
     klient: GmailKlient | None = None,
     *,
-    dry_run: bool = True,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Načíta inbox podľa jednej záložky. Dry-run nič nezapisuje a štítok neprideľuje."""
-    dry = dry_run is not False
+    """Načíta inbox podľa jednej záložky. Štítok sa neprideľuje a e-mail sa neodosiela."""
+    dry = dry_run is True
     if klient is None:
         if not gmail_je_pripojeny():
             return _prazdny_vysledok(GMAIL_NEPRIPOJENY, pripojeny=False, dry_run=dry)
@@ -749,7 +749,7 @@ def skontroluj_schranku(
         "query": GMAIL_QUERY,
         "pripojeny": True,
         "pocet": len(vlakna),
-        "sprava": f"Nájdené relevantné vlákna: {len(vlakna)}. Nič sa neodosiela.",
+        "sprava": f"Nájdené dopyty: {len(vlakna)}.",
         "vlakna": vlakna,
         "fakturacia": [],
         "citlive": citlive,
