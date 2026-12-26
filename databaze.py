@@ -636,6 +636,15 @@ def vloz_dopyt(*args, **kwargs) -> int:
     if not ciste:
         return 0
 
+    from moduly.citlivost_modul import priprav_payload_pre_zapis
+
+    kontrola = priprav_payload_pre_zapis(ciste)
+    if not kontrola.get("povolene"):
+        return 0
+    ciste = {k: v for k, v in dict(kontrola.get("payload") or {}).items() if k in POVOLENE_POLIA and k != "id"}
+    if not ciste:
+        return 0
+
     if not ciste.get("datum_vytvorenia"):
         ciste["datum_vytvorenia"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if not ciste.get("stav"):
@@ -681,6 +690,15 @@ def aktualizuj_dopyt(dopyt_id: int, polia: dict) -> None:
         return
 
     ciste = {k: v for k, v in polia.items() if k in POVOLENE_POLIA and k != "id"}
+    if not ciste:
+        return
+
+    from moduly.citlivost_modul import priprav_payload_pre_zapis
+
+    kontrola = priprav_payload_pre_zapis(ciste)
+    if not kontrola.get("povolene"):
+        return
+    ciste = {k: v for k, v in dict(kontrola.get("payload") or {}).items() if k in POVOLENE_POLIA and k != "id"}
     if not ciste:
         return
 

@@ -678,8 +678,13 @@ def _najdi_otvorene_vlakno(conn: sqlite3.Connection, partner: str, miesto: str, 
 
 
 def uloz_alebo_zluc_dopyt(polozka: dict[str, Any]) -> tuple[int | None, str]:
+    from moduly.citlivost_modul import priprav_payload_pre_zapis
+
+    kontrola = priprav_payload_pre_zapis(polozka if isinstance(polozka, dict) else {})
+    if not kontrola.get("povolene"):
+        return None, "ODMIETNUTE"
     init_db()
-    norm = _normalizuj_polozku_dopytu(polozka)
+    norm = _normalizuj_polozku_dopytu(dict(kontrola.get("payload") or {}))
     now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     text_spoj = f"{norm['predmet']} {norm['obsah']}".strip()
 

@@ -354,8 +354,20 @@ def zarad_job(
     kanal = str(channel or "").strip().lower()
     if kanal not in KANALY:
         raise ValueError(f"Neznámy outbox kanál: {channel}")
+    from moduly.citlivost_modul import priprav_payload_pre_zapis
+
+    kontrola = priprav_payload_pre_zapis(payload)
+    if not kontrola.get("povolene"):
+        return {
+            "ok": False,
+            "created": False,
+            "status": "PARKED",
+            "channel": kanal,
+            "last_error": str(kontrola.get("dovod") or "Citlivý obsah vyžaduje ručné spracovanie mimo AI."),
+            "odmietnute": True,
+        }
     init_outbox_table(db_path)
-    telo = dict(payload or {})
+    telo = dict(kontrola.get("payload") or {})
     correlation_id = str(telo.get("correlation_id") or "").strip() or uuid.uuid4().hex
     telo["correlation_id"] = correlation_id
     kluc = make_idempotency_key(kanal, entity_id, telo)

@@ -388,6 +388,17 @@ def extrahuj_objednavku(surovy_text: str) -> dict[str, Any]:
             sprava="Najprv vložte text objednávky. Prázdny formulár sa nespracúva.",
         )
 
+    from moduly.citlivost_modul import priprav_text_na_spracovanie
+
+    kontrola = priprav_text_na_spracovanie(text)
+    if not kontrola.get("povolene"):
+        return _chyba(
+            "",
+            chyba="CITLIVE_UDAJE",
+            sprava=str(kontrola.get("dovod") or "Citlivý obsah vyžaduje ručné spracovanie mimo AI."),
+        )
+    text = str(kontrola.get("text") or text)
+
     nazov, kluc = _najdi_api_kluc()
     if not kluc:
         return _chyba_kluca(text)

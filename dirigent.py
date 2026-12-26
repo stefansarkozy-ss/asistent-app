@@ -1255,12 +1255,21 @@ class EtienNeurosytemConductor:
             cas_prijatia = str(s.get("cas_prijatia") or datetime.now().strftime("%Y-%m-%d %H:%M")).strip()
 
             obsah = f"{predmet}\n{text}".strip() if predmet and predmet not in text else (text or predmet or "Správa bez textu")
+            from moduly.citlivost_modul import priprav_text_na_spracovanie
+
+            kontrola = priprav_text_na_spracovanie(f"{odosielatel}\n{obsah}")
+            if not kontrola.get("povolene"):
+                preskocenych += 1
+                self.last_io_error = str(kontrola.get("dovod") or "Citlivý obsah vyžaduje ručné spracovanie mimo AI.")
+                continue
+            obsah = str(priprav_text_na_spracovanie(obsah).get("text") or obsah)
+            odosielatel = str(priprav_text_na_spracovanie(odosielatel).get("text") or odosielatel)
             if self._je_sprava_uz_v_dopytoch(msg_id, obsah):
                 preskocenych += 1
                 continue
 
             try:
-                self.save_message_to_db(
+                nove_id = self.save_message_to_db(
                     {
                         "id": msg_id,
                         "kanal": kanal,
@@ -1272,7 +1281,10 @@ class EtienNeurosytemConductor:
                     hodiny=6.0,
                     datum_akcie=cas_prijatia[:10],
                 )
-                ulozenych += 1
+                if int(nove_id or 0) > 0:
+                    ulozenych += 1
+                else:
+                    preskocenych += 1
             except Exception as e:
                 chyby_zapisu += 1
                 self.last_io_error = f"Chyba zápisu správy do DB: {type(e).__name__}: {e}"
@@ -1312,6 +1324,15 @@ class EtienNeurosytemConductor:
     ) -> int:
         odosielatel = str(sprava.get("odosielatel") or "Klient / Inštitúcia")[:120]
         text_spravy = str(sprava.get("text") or "")
+        from moduly.citlivost_modul import priprav_text_na_spracovanie
+
+        kontrola = priprav_text_na_spracovanie(f"{odosielatel}\n{text_spravy}\n{sluzby}")
+        if not kontrola.get("povolene"):
+            self.last_io_error = str(kontrola.get("dovod") or "Citlivý obsah vyžaduje ručné spracovanie mimo AI.")
+            return 0
+        text_spravy = str(priprav_text_na_spracovanie(text_spravy).get("text") or "")
+        odosielatel = str(priprav_text_na_spracovanie(odosielatel).get("text") or odosielatel)[:120]
+        sluzby = str(priprav_text_na_spracovanie(sluzby).get("text") or sluzby)
         kontext = rozpoznej_kontext_lokality(f"{odosielatel} | {text_spravy}")
         krajina = kod_krajiny(kontext.get("krajina") or "SR")
         mena = LEGISLATIVA[krajina]["mena"]
