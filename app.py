@@ -3688,10 +3688,6 @@ elif "Veliteľský mostík" in menu:
         if not str(st.session_state.get("form_vychodisko") or "").strip():
             st.session_state["form_vychodisko"] = "Bratislava"
         form_vychodisko = str(st.session_state.get("form_vychodisko") or "Bratislava").strip() or "Bratislava"
-        k1, k2 = st.columns([1.4, 1.1])
-        k1.text_input("Kontakt e-mail", key="form_kontakt_email")
-        k2.text_input("Kontakt telefón", key="form_kontakt_telefon")
-        st.text_input("Poznámka", key="form_poznamka")
         kraj_kod = str(st.session_state.get("form_krajina_sel") or "SR")
         if kraj_kod not in LEGISLATIVA:
             kraj_kod = "SR"
@@ -3702,50 +3698,6 @@ elif "Veliteľský mostík" in menu:
             _aktualizuj_menu_a_legislativu()
             mena_kod = LEGISLATIVA[kraj_kod]["mena"]
             sym_kod = LEGISLATIVA[kraj_kod]["symbol"]
-
-        with st.container(key="cez_panel"):
-            cez_zaznamy = _medzizastavky_zaznamy()
-            ma_cez = bool(_medzizastavky_ciste())
-            c_cez, c_nav, c_info = st.columns([0.62, 1.45, 2.9], vertical_alignment="center")
-            c_cez.button(
-                "+ Cez",
-                key="btn_pridaj_cez",
-                type="tertiary",
-                on_click=_pridaj_medzizastavku,
-                disabled=len(cez_zaznamy) >= 4,
-            )
-            if ma_cez:
-                c_nav.checkbox(
-                    "Návrat do východiska",
-                    key=NAVRAT_KEY,
-                    on_change=_on_navrat_change,
-                )
-                body = _body_retaze()
-                odhad = _odhad_km_retaze()
-                trasa_txt = " → ".join(body)
-                if odhad and odhad > 0:
-                    c_info.markdown(
-                        f'<p class="etien-trasa-stav">{html.escape(trasa_txt)} · {odhad:g} km z tabuľky</p>',
-                        unsafe_allow_html=True,
-                    )
-                else:
-                    c_info.markdown(
-                        '<p class="etien-trasa-stav">Úsek nie je v tabuľke. Kilometre doplňte ručne, bez násobenia ×2.</p>',
-                        unsafe_allow_html=True,
-                    )
-            for z in cez_zaznamy:
-                zid = z["id"]
-                st.session_state.setdefault(f"form_cez_{zid}", z["nazov"])
-                c_in, c_del = st.columns([5.2, 0.45], vertical_alignment="bottom")
-                c_in.text_input(
-                    "Cez",
-                    key=f"form_cez_{zid}",
-                    label_visibility="collapsed",
-                    placeholder="Cez (medzizastávka)",
-                    on_change=_on_cez_change,
-                    args=(zid,),
-                )
-                c_del.button("✕", key=f"btn_zmaz_cez_{zid}", on_click=_zmaz_medzizastavku, args=(zid,))
 
         with st.container(key="time_row_box"):
             t1, t2, t3, t4, t5 = st.columns([0.96, 0.96, 1.02, 1.02, 1.28], gap="small")
@@ -3777,32 +3729,6 @@ elif "Veliteľský mostík" in menu:
                 key="form_cesta",
                 on_change=_on_cesta_hodiny_change,
             )
-
-        kontext_vynimky = _kontext_vynimky(cmd_datum, str(form_miesto or form_miesto_akcie or "").strip())
-        potvrdena_vynimka = _synchronizuj_suhlas_vynimky(kontext_vynimky)
-        sluzba_pre_kontrolu = _sluzba_z_riadkov_formulara()
-        km_pre_kontrolu = _aktualne_km_spolu()
-        cesta_pre_kontrolu = 0.0 if km_pre_kontrolu <= 0.0 else max(0.0, _cislo(form_cesta, 0.0))
-        ubyt_pre_kontrolu = max(0.0, _cislo(st.session_state.get("form_ubyt"), 0.0))
-        zasah_ho, dovody_ho = _zasah_do_home_office(
-            cmd_datum,
-            sluzba_pre_kontrolu,
-            km_pre_kontrolu,
-            cesta_pre_kontrolu,
-            ubyt_pre_kontrolu,
-            str(form_miesto or form_miesto_akcie or "").strip(),
-        )
-        audit_vynimky = _audit_vynimky_formulara(
-            datum=cmd_datum,
-            miesto=str(form_miesto or form_miesto_akcie or "").strip(),
-            sluzba=sluzba_pre_kontrolu,
-            hodiny=_aktualny_sucet_hodin_z_riadkov(),
-            cesta_h=cesta_pre_kontrolu,
-            km=km_pre_kontrolu,
-            ubytovanie=ubyt_pre_kontrolu,
-            krajina=kraj_kod,
-            vynimka_potvrdena=bool(potvrdena_vynimka and zasah_ho),
-        )
 
         rows_state = st.session_state.get(SERVICE_ROWS_KEY) or []
         polozky_s_hodinami_a_sadzbou: list[tuple[str, float, float]] = []
@@ -3881,6 +3807,81 @@ elif "Veliteľský mostík" in menu:
                     type="tertiary",
                     on_click=_pridaj_riadok_sluzby,
                 )
+
+        kontext_vynimky = _kontext_vynimky(cmd_datum, str(form_miesto or form_miesto_akcie or "").strip())
+        potvrdena_vynimka = _synchronizuj_suhlas_vynimky(kontext_vynimky)
+        sluzba_pre_kontrolu = _sluzba_z_riadkov_formulara()
+        km_pre_kontrolu = _aktualne_km_spolu()
+        cesta_pre_kontrolu = 0.0 if km_pre_kontrolu <= 0.0 else max(0.0, _cislo(form_cesta, 0.0))
+        ubyt_pre_kontrolu = max(0.0, _cislo(st.session_state.get("form_ubyt"), 0.0))
+        zasah_ho, dovody_ho = _zasah_do_home_office(
+            cmd_datum,
+            sluzba_pre_kontrolu,
+            km_pre_kontrolu,
+            cesta_pre_kontrolu,
+            ubyt_pre_kontrolu,
+            str(form_miesto or form_miesto_akcie or "").strip(),
+        )
+        audit_vynimky = _audit_vynimky_formulara(
+            datum=cmd_datum,
+            miesto=str(form_miesto or form_miesto_akcie or "").strip(),
+            sluzba=sluzba_pre_kontrolu,
+            hodiny=_aktualny_sucet_hodin_z_riadkov(),
+            cesta_h=cesta_pre_kontrolu,
+            km=km_pre_kontrolu,
+            ubytovanie=ubyt_pre_kontrolu,
+            krajina=kraj_kod,
+            vynimka_potvrdena=bool(potvrdena_vynimka and zasah_ho),
+        )
+
+        k1, k2 = st.columns([1.4, 1.1])
+        k1.text_input("Kontakt e-mail", key="form_kontakt_email")
+        k2.text_input("Kontakt telefón", key="form_kontakt_telefon")
+        st.text_input("Poznámka", key="form_poznamka")
+
+        with st.container(key="cez_panel"):
+            cez_zaznamy = _medzizastavky_zaznamy()
+            ma_cez = bool(_medzizastavky_ciste())
+            c_cez, c_nav, c_info = st.columns([0.62, 1.45, 2.9], vertical_alignment="center")
+            c_cez.button(
+                "+ Cez",
+                key="btn_pridaj_cez",
+                type="tertiary",
+                on_click=_pridaj_medzizastavku,
+                disabled=len(cez_zaznamy) >= 4,
+            )
+            if ma_cez:
+                c_nav.checkbox(
+                    "Návrat do východiska",
+                    key=NAVRAT_KEY,
+                    on_change=_on_navrat_change,
+                )
+                body = _body_retaze()
+                odhad = _odhad_km_retaze()
+                trasa_txt = " → ".join(body)
+                if odhad and odhad > 0:
+                    c_info.markdown(
+                        f'<p class="etien-trasa-stav">{html.escape(trasa_txt)} · {odhad:g} km z tabuľky</p>',
+                        unsafe_allow_html=True,
+                    )
+                else:
+                    c_info.markdown(
+                        '<p class="etien-trasa-stav">Úsek nie je v tabuľke. Kilometre doplňte ručne, bez násobenia ×2.</p>',
+                        unsafe_allow_html=True,
+                    )
+            for z in cez_zaznamy:
+                zid = z["id"]
+                st.session_state.setdefault(f"form_cez_{zid}", z["nazov"])
+                c_in, c_del = st.columns([5.2, 0.45], vertical_alignment="bottom")
+                c_in.text_input(
+                    "Cez",
+                    key=f"form_cez_{zid}",
+                    label_visibility="collapsed",
+                    placeholder="Cez (medzizastávka)",
+                    on_change=_on_cez_change,
+                    args=(zid,),
+                )
+                c_del.button("✕", key=f"btn_zmaz_cez_{zid}", on_click=_zmaz_medzizastavku, args=(zid,))
 
         st.markdown('<div class="etien-section-box">', unsafe_allow_html=True)
         k1, k2, k6 = st.columns([1.2, 1.0, 1.0])
