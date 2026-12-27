@@ -2774,6 +2774,8 @@ def _obnov_bezpecny_gcal_rezim() -> None:
     st.session_state["gcal_dry_run"] = True
     st.session_state["gcal_dry_run_ui"] = True
     st.session_state["gcal_schvalene_clovekom"] = False
+    st.session_state["gcal_write_enabled_ui"] = False
+    st.session_state["gcal_schvalene_clovekom_ui"] = False
     try:
         neuro.obnov_bezpecny_gcal_rezim()
     except Exception:
@@ -3472,19 +3474,24 @@ elif diag_view == "gcal":
     except Exception:
         st.info("Lokálne väzby sa nepodarilo načítať.")
     st.caption("Zápis do Google Kalendára prebehne až po odsúhlasení formulára.")
+    st.session_state["gcal_write_enabled"] = False
+    st.session_state["gcal_dry_run"] = True
+    st.session_state["gcal_schvalene_clovekom"] = False
+    st.session_state["gcal_write_enabled_ui"] = False
+    st.session_state["gcal_dry_run_ui"] = True
+    st.session_state["gcal_schvalene_clovekom_ui"] = False
     c_gcal_1, c_gcal_2, c_gcal_3 = st.columns(3)
     with c_gcal_1:
-        st.checkbox("gcal_write_enabled", key="gcal_write_enabled", disabled=True)
+        st.checkbox("gcal_write_enabled", key="gcal_write_enabled_ui", disabled=True)
     with c_gcal_2:
-        st.checkbox("dry_run", value=True, key="gcal_dry_run_ui", disabled=True)
-        st.session_state["gcal_dry_run"] = True
+        st.checkbox("dry_run", key="gcal_dry_run_ui", disabled=True)
     with c_gcal_3:
-        st.checkbox("schvalene_clovekom", key="gcal_schvalene_clovekom", disabled=True)
-    st.session_state["gcal_write_enabled"] = False
-    st.session_state["gcal_schvalene_clovekom"] = False
-    if st.button("Obnoviť bezpečný režim", key="btn_gcal_obnov_dry_run"):
-        _obnov_bezpecny_gcal_rezim()
-        st.rerun()
+        st.checkbox("schvalene_clovekom", key="gcal_schvalene_clovekom_ui", disabled=True)
+    st.button(
+        "Obnoviť bezpečný režim",
+        key="btn_gcal_obnov_dry_run",
+        on_click=_obnov_bezpecny_gcal_rezim,
+    )
 
 elif diag_view == "retazec":
     st.header("🔗 Reťazec objednávky")
