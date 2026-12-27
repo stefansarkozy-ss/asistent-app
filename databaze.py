@@ -15,6 +15,7 @@ __all__ = [
     "init_db",
     "pocet_novych_dopytov",
     "vloz_dopyt",
+    "zaisti_zakladne_tabulky",
 ]
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -100,6 +101,31 @@ POVOLENE_POLIA_FAKTURY = {
     "json_payload",
 }
 
+STLPCE_VNUTORNE_FAKTURY = {
+    "dopyt_id": "INTEGER",
+    "datum_generovania": "TEXT",
+    "entita": "TEXT",
+    "odberatel": "TEXT",
+    "popis_sluzieb": "TEXT",
+    "suma_celkom": "REAL DEFAULT 0.0",
+    "mena": "TEXT DEFAULT 'EUR'",
+    "stav_podkladu": "TEXT DEFAULT 'PRIPRAVENÉ'",
+    "json_payload": "TEXT",
+    "parovaci_kluc": "TEXT",
+    "idoklady_stav": "TEXT",
+    "zona": "TEXT",
+}
+
+STLPCE_PARTNERI = {
+    "ico": "TEXT",
+    "dic": "TEXT",
+    "nazov": "TEXT",
+    "adresa": "TEXT",
+    "krajina": "TEXT",
+    "zdroj": "TEXT",
+    "datum_pridania": "TEXT",
+}
+
 STLPCE_KNIHA_JAZD = {
     "dopyt_id": "INTEGER",
     "datum_jazdy": "TEXT",
@@ -144,6 +170,65 @@ def _dopln_stlpce(conn: sqlite3.Connection, tabulka: str, stlpce: dict[str, str]
             conn.execute(f"ALTER TABLE {tabulka} ADD COLUMN {nazov} {typ}")
 
 
+def _zaisti_vnutorne_faktury(conn: sqlite3.Connection) -> None:
+    """Vytvorí chýbajúcu tabuľku vnutorne_faktury a doplní stĺpce. Riadky nemení."""
+    existujuce = _existujuce_stlpce(conn, "vnutorne_faktury")
+    if not existujuce:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS vnutorne_faktury (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                dopyt_id INTEGER,
+                datum_generovania TEXT,
+                entita TEXT,
+                odberatel TEXT,
+                popis_sluzieb TEXT,
+                suma_celkom REAL DEFAULT 0.0,
+                mena TEXT DEFAULT 'EUR',
+                stav_podkladu TEXT DEFAULT 'PRIPRAVENÉ',
+                json_payload TEXT,
+                parovaci_kluc TEXT,
+                idoklady_stav TEXT,
+                zona TEXT
+            )
+            """
+        )
+    _dopln_stlpce(conn, "vnutorne_faktury", STLPCE_VNUTORNE_FAKTURY)
+
+
+def _zaisti_partnerov(conn: sqlite3.Connection) -> None:
+    """Vytvorí chýbajúcu tabuľku partneri a doplní stĺpce. Riadky nemení."""
+    existujuce = _existujuce_stlpce(conn, "partneri")
+    if not existujuce:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS partneri (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ico TEXT,
+                dic TEXT,
+                nazov TEXT,
+                adresa TEXT,
+                krajina TEXT,
+                zdroj TEXT,
+                datum_pridania TEXT
+            )
+            """
+        )
+    _dopln_stlpce(conn, "partneri", STLPCE_PARTNERI)
+
+
+def zaisti_zakladne_tabulky() -> None:
+    """Idempotentne vytvorí chýbajúce dopyty, vnutorne_faktury a partneri. Existujúce riadky nemení."""
+    conn = get_connection()
+    try:
+        _zaisti_stlpce_dopytov(conn)
+        _zaisti_vnutorne_faktury(conn)
+        _zaisti_partnerov(conn)
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _zaisti_stlpce_dopytov(conn: sqlite3.Connection) -> set[str]:
     """Doplní chýbajúce stĺpce dopyty bez mazania a bez prepisu existujúcich riadkov."""
     existujuce = _existujuce_stlpce(conn, "dopyty")
@@ -180,7 +265,23 @@ def _zaisti_stlpce_dopytov(conn: sqlite3.Connection) -> set[str]:
             """
         )
     _dopln_stlpce(conn, "dopyty", OCAKAVANE_STLPCE_DOPYTOV)
+    _zaisti_unique_message_id(conn)
     return _existujuce_stlpce(conn, "dopyty")
+
+
+def _zaisti_unique_message_id(conn: sqlite3.Connection) -> None:
+    """Doplní UNIQUE index na neprázdne message_id. Existujúce NULL riadky nemení ani nezlučuje."""
+    try:
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_dopyty_message_id
+            ON dopyty(message_id)
+            WHERE message_id IS NOT NULL AND message_id != ''
+            """
+        )
+    except sqlite3.Error:
+        # Duplicitné neprázdne message_id sa nemažú; index sa doplní až po ručnej kontrole.
+        pass
 
 
 def _filtruj_polia_podla_schemy(polia: dict[str, Any], existujuce: set[str]) -> dict[str, Any]:

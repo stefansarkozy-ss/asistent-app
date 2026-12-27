@@ -422,13 +422,18 @@ def odchod_a_koniec(
     hodiny: Any,
     minuty_tam: Any,
     minuty_po: Any = 0,
+    *,
+    po_min: Any | None = None,
 ) -> tuple[datetime, datetime, datetime]:
+    """Vypočíta odchod, začiatok služby a koniec. `po_min` je alias pre `minuty_po`."""
+    if po_min is not None:
+        minuty_po = po_min
     hod_val = max(0.0, _cislo(hodiny, 0.0))
     pred_min = int(round(max(0.0, _cislo(minuty_tam, 0.0))))
-    po_min = int(round(max(0.0, _cislo(minuty_po, 0.0))))
+    po_min_val = int(round(max(0.0, _cislo(minuty_po, 0.0))))
     zaciatok = datetime.combine(datum_obj, cas_obj)
     odchod = zaciatok - timedelta(minutes=pred_min)
-    koniec = zaciatok + timedelta(hours=hod_val, minutes=po_min)
+    koniec = zaciatok + timedelta(hours=hod_val, minutes=po_min_val)
     return odchod, zaciatok, koniec
 
 
@@ -456,7 +461,7 @@ def casove_okno_sluzby_a_cesty(
         t_start,
         hod_s,
         polovica_cesty_min + (rezerva_m if polovica_cesty_min > 0 else 0),
-        po_min=0,
+        minuty_po=0,
     )
     navrat_dt = sluzba_do_dt + timedelta(minutes=polovica_cesty_min + (rezerva_m if polovica_cesty_min > 0 else 0))
 

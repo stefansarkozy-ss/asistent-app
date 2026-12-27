@@ -7,6 +7,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import math
+import os
 import sqlite3
 import urllib.parse
 from typing import Any
@@ -15,10 +16,18 @@ import pandas as pd
 import streamlit as st
 
 try:
-    from databaze import get_connection, init_all_tables
+    from databaze import DB_PATH, get_connection, init_all_tables
 except Exception:
-    def get_connection(db_path: str = "asistent.db") -> sqlite3.Connection:
-        conn = sqlite3.connect(db_path, check_same_thread=False)
+    try:
+        from databaze import DB_PATH
+    except Exception:
+        DB_PATH = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "asistent.db",
+        )
+
+    def get_connection(db_path: str | None = None) -> sqlite3.Connection:
+        conn = sqlite3.connect(db_path or DB_PATH, check_same_thread=False, timeout=30)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -167,9 +176,10 @@ except Exception:
     def casove_okno_sluzby_a_cesty(
         datum_obj: dt.date,
         zaciatok_sluzby: Any,
-        hodiny_sluzby: float,
-        km_efektivne: float = 0.0,
-        hodiny_cesty_zadane: float = 0.0,
+        hodiny_sluzby: Any,
+        km_efektivne: Any = 0.0,
+        hodiny_cesty_zadane: Any = 0.0,
+        rezerva_minuty: Any = 15,
     ) -> dict[str, Any]:
         t_start = dt.time(9, 0)
         if isinstance(zaciatok_sluzby, dt.time):
@@ -180,16 +190,28 @@ except Exception:
                 t_start = dt.time(hh, mm)
             except Exception:
                 pass
+        hod_s = max(0.0, float(hodiny_sluzby or 0.0))
+        km_val = max(0.0, float(km_efektivne or 0.0))
+        hod_c_zad = max(0.0, float(hodiny_cesty_zadane or 0.0))
+        try:
+            rezerva_m = int(round(max(0.0, float(rezerva_minuty if rezerva_minuty is not None else 15))))
+        except (TypeError, ValueError):
+            rezerva_m = 15
         s_od = dt.datetime.combine(datum_obj, t_start)
-        s_do = s_od + dt.timedelta(hours=max(0.0, hodiny_sluzby))
-        hod_c = round(hodiny_cesty_zadane if hodiny_cesty_zadane > 0 else (km_efektivne / 70.0), 2)
-        pol_min = int(round((hod_c * 60.0) / 2.0)) + (15 if hod_c > 0 else 0)
+        s_do = s_od + dt.timedelta(hours=hod_s)
+        hod_c = round(hod_c_zad if hod_c_zad > 0 else (km_val / 70.0), 2)
+        pol_min = int(round((hod_c * 60.0) / 2.0)) if km_val > 0 or hod_c_zad > 0 else 0
+        if pol_min > 0:
+            pol_min += rezerva_m
+        cesta_od = s_od - dt.timedelta(minutes=pol_min)
+        cesta_do = s_do + dt.timedelta(minutes=pol_min)
         return {
-            "sluzba_od": s_od,
-            "sluzba_do": s_do,
-            "cesta_od": s_od - dt.timedelta(minutes=pol_min),
-            "cesta_do": s_do + dt.timedelta(minutes=pol_min),
+            "sluzba_od": s_od.time(),
+            "sluzba_do": s_do.time(),
+            "cesta_od": cesta_od.time(),
+            "cesta_do": cesta_do.time(),
             "hodiny_cesty": hod_c,
+            "minuty_jazdy": int(round(hod_c * 60.0)),
         }
 
     def je_krizovy_text(t: str | None) -> bool:
@@ -1667,8 +1689,8 @@ def render() -> None:
         location=blok["miesto_vykonu"],
         details=blok["popis"],
         organization=blok["organizacia"],
-        travel_hours=round(vypocet["cas_cesta_hod"] / 2.0, 2) if spatocna_cesta else vypocet["cas_cesta_hod"],
-        return_hours=round(vypocet["cas_cesta_hod"] / 2.0, 2) if spatocna_cesta else 0.0,
+        travel_hours=round(vypocet["cas_cesta_hod"] / 2.0, 2) if spatocna_vyj else vypocet["cas_cesta_hod"],
+        return_hours=round(vypocet["cas_cesta_hod"] / 2.0, 2) if spatocna_vyj else 0.0,
         blokovat_cely_blok=True,
     )
     b2.link_button("📅 Otvoriť v Google Kalendári", gcal_url, use_container_width=True)

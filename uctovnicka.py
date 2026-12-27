@@ -19,8 +19,20 @@ from pravidla import (
     sadzba_za_hodinu,
     stravne_za_cas,
     km_efektivne,
+    cas_efektivne,
     vypocitaj_spolocnu_ekonomiku,
 )
+
+
+def _hodiny_cesty_efektivne(obj: dict[str, Any], km_spolu: float) -> float:
+    """Rovnaký efektívny čas cesty ako formulár: zadaný čas, inak cas_efektivne, inak km."""
+    zadane = _prve_neprazdne(obj, "hodiny_cesty", "cas_cesta_h", "cas_cesta", "cestovny_cas")
+    if zadane is not None and _cislo(zadane, 0.0) > 0.0:
+        return round(_cislo(zadane, 0.0), 2)
+    jednosmerne = _prve_neprazdne(obj, "cas_jednosmerne_h", "hodiny_cesty_jednosmerne")
+    if jednosmerne is not None and _cislo(jednosmerne, 0.0) > 0.0:
+        return cas_efektivne(jednosmerne, obj.get("tam_a_spat") is True)
+    return round(minuty_jazdy(km_spolu) / 60.0, 2)
 
 
 def _cislo(hodnota: Any, default: float = 0.0) -> float:
@@ -138,7 +150,7 @@ def vypocitaj_vyuctovanie(obj: dict[str, Any] | None) -> dict[str, Any]:
         if sprava_km not in upozornenia_km:
             upozornenia_km.append(sprava_km)
     else:
-        hodiny_cesty = round(minuty_jazdy(km) / 60.0, 2)
+        hodiny_cesty = _hodiny_cesty_efektivne(obj, km)
     hodiny_pre_diety = max(0.0, _cislo(_prve_neprazdne(obj, "hodiny_mimo", "hodiny_diety"), 0.0))
     if hodiny_pre_diety <= 0.0:
         hodiny_pre_diety = round(hodiny + hodiny_cesty, 2)

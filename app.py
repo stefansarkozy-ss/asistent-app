@@ -40,7 +40,7 @@ if "databaze" not in sys.modules:
         sys.modules.pop("databaze", None)
         raise
 
-from databaze import get_connection, pocet_novych_dopytov, vloz_dopyt
+from databaze import get_connection, pocet_novych_dopytov, vloz_dopyt, zaisti_zakladne_tabulky
 from dirigent import (
     EtienNeurosytemConductor,
     na_eur,
@@ -739,6 +739,10 @@ def init_kniha_jazd_table() -> None:
 
 
 init_kniha_jazd_table()
+try:
+    zaisti_zakladne_tabulky()
+except Exception:
+    pass
 
 
 def _zapis_gcal_log(dopyt_id: int | None, stav: str, sprava: str) -> None:
@@ -781,6 +785,7 @@ def _uloz_koncept_faktury(
         },
         ensure_ascii=False,
     )
+    zaisti_zakladne_tabulky()
     with get_connection() as conn:
         cur = conn.execute(
             """
@@ -3767,10 +3772,21 @@ elif "Veliteľský mostík" in menu:
                 gap="small",
                 wrap=True,
             )
-            q_hladaj = ""
-            stav_filter = "VŠETKY"
+            if "q_search_text" not in st.session_state:
+                st.session_state["q_search_text"] = ""
+            if "stav_filter_dopytov" not in st.session_state:
+                st.session_state["stav_filter_dopytov"] = "VŠETKY"
+            q_hladaj = st.text_input(
+                "Hľadať dopyt",
+                key="q_search_text",
+                placeholder="partner, mesto, služba…",
+            )
+            stav_filter = st.selectbox(
+                "Filter stavu",
+                ["VŠETKY", "NOVÝ", "ROZPRACOVANÉ", "SCHVÁLENÉ", "VYJEDNÁVANIE", "FAKTUROVANÉ", "ZAMIETNUTÉ"],
+                key="stav_filter_dopytov",
+            )
             limit_rows = 20
-            st.session_state["q_search_text"] = ""
             col_nazov.markdown('<div class="compact-section-title">E-maily</div>', unsafe_allow_html=True)
             col_nazov.markdown('<div class="compact-section-title">Dopyty</div>', unsafe_allow_html=True)
             with col_btn:
@@ -3790,6 +3806,14 @@ elif "Veliteľský mostík" in menu:
                     st.session_state["gmail_dry_run_vysledok"] = _gmail_prazdny_vysledok(
                         "Kontrola e-mailov sa nespustila."
                     )
+                gmail_vysledok = st.session_state.get("gmail_dry_run_vysledok")
+                if isinstance(gmail_vysledok, dict) and gmail_vysledok.get("pripojeny") is not False:
+                    try:
+                        from moduly.gmail_filter_modul import zapis_dopyty_z_vysledku
+
+                        zapis_dopyty_z_vysledku(gmail_vysledok)
+                    except Exception:
+                        pass
                 st.rerun()
             gmail_vysledok_riadok = st.session_state.get("gmail_dry_run_vysledok")
             gmail_sprava = ""
@@ -4558,6 +4582,8 @@ elif "Veliteľský mostík" in menu:
                         "poznamka": str(st.session_state.get("form_poznamka") or "").strip() or poznamka_zapis,
                     }
                 )
+                if novy_id:
+                    st.session_state[AKTIVNY_DOPYT_ID_KEY] = int(novy_id)
 
                 kj_id = vloz_zaznam_knihy_jazd(
                     {
@@ -4752,6 +4778,10 @@ elif "Veliteľský mostík" in menu:
                     str(sluzba_kombi or "").strip(), predvolena="Individuálna supervízia (SI)"
                 )
                 aktivny_id = st.session_state.get(AKTIVNY_DOPYT_ID_KEY)
+                try:
+                    aktivny_id = int(aktivny_id) if aktivny_id not in (None, "", 0, "0") else 0
+                except (TypeError, ValueError):
+                    aktivny_id = 0
                 if not aktivny_id:
                     aktivny_id = vloz_dopyt(
                         {
@@ -4806,8 +4836,11 @@ elif "Veliteľský mostík" in menu:
                         "poznamka": str(st.session_state.get("form_poznamka") or "").strip(),
                         "krajina": kraj_kod,
                         "odchod": cesta_od_val.strftime("%H:%M"),
+                        "navrat": cesta_do_val.strftime("%H:%M"),
+                        "cesta_do": cesta_do_val.strftime("%H:%M"),
                         "vyzaduje_vynimku": bool(vyzaduje_odsuhlasenie),
                         "vynimka_potvrdena": bool(potvrdena_vynimka_val),
+                        "kolizia_potvrdena": bool(potvrdena_vynimka_val),
                     },
                     potvrdene_clovekom=True,
                 )

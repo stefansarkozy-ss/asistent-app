@@ -124,6 +124,41 @@ def _get_table_columns(cur: Any, table: str) -> set[str]:
         return set()
 
 
+def _cas_na_minuty(hodnota: str, fallback: str = "09:00") -> int:
+    txt = str(hodnota or fallback).strip()[:5]
+    try:
+        hod, minuta = txt.split(":")
+        return max(0, int(hod) * 60 + int(minuta))
+    except Exception:
+        hod, minuta = fallback.split(":")
+        return int(hod) * 60 + int(minuta)
+
+
+def _minuty_na_cas(minuty: int) -> str:
+    hodnota = max(0, min(23 * 60 + 59, int(minuty)))
+    return f"{hodnota // 60:02d}:{hodnota % 60:02d}"
+
+
+def _navrat_pre_koliziu(
+    datum_str: str,
+    odchod_str: str,
+    zaciatok_str: str,
+    koniec_str: str,
+    navrat_str: str = "",
+    buffer_minut: int = 15,
+) -> str:
+    """Kolízne okno končí návratom. Ak návrat chýba, dopočíta cestu späť a rezervu."""
+    zadany = str(navrat_str or "").strip()
+    if zadany:
+        return zadany[:5]
+    odchod_m = _cas_na_minuty(odchod_str or zaciatok_str)
+    zaciatok_m = _cas_na_minuty(zaciatok_str)
+    koniec_m = _cas_na_minuty(koniec_str, "15:00")
+    cesta_tam = max(0, zaciatok_m - odchod_m)
+    rezerva = max(0, int(buffer_minut or 0))
+    return _minuty_na_cas(koniec_m + cesta_tam + rezerva)
+
+
 def _normalizuj_datum_iso(datum_str: str | None) -> str:
     txt = str(datum_str or "").strip()
     if not txt:
@@ -475,6 +510,8 @@ def skontroluj_kolizie_v_kalendari(
     krajina_kod: str = "SR",
     buffer_minut: int = 30,
     dry_run: bool = False,
+    vynechaj_zdroj_id: int | None = None,
+    vynechaj_event_id: str = "",
 ) -> dict[str, Any]:
     """Skontroluje časový prekryv. Lokálna DB a Google Kalendár ostávajú oddelené."""
     init_gcal_db()
@@ -508,6 +545,8 @@ def skontroluj_kolizie_v_kalendari(
             for ev in items:
                 if not isinstance(ev, dict) or ev.get("status") == "cancelled":
                     continue
+                if vynechaj_event_id and str(ev.get("id") or "").strip() == str(vynechaj_event_id).strip():
+                    continue
                 s_raw = str((ev.get("start") or {}).get("dateTime") or "")
                 e_raw = str((ev.get("end") or {}).get("dateTime") or "")
                 if not s_raw or not e_raw:
@@ -534,14 +573,22 @@ def skontroluj_kolizie_v_kalendari(
             cur = conn.cursor()
             rows = cur.execute(
                 """
-                SELECT organizacia, sluzba, odchod_cas, zaciatok_cas, koniec_cas, gcal_event_id, sync_stav
+                SELECT organizacia, sluzba, odchod_cas, zaciatok_cas, koniec_cas, gcal_event_id, sync_stav, zdroj_id
                 FROM gcal_vazby
                 WHERE datum_akcie = ?
                   AND sync_stav IN ('SYNCHRONIZOVANE', 'CAKA_NA_PRIHLASENIE', 'PRIPRAVENE', 'UNVERIFIED_NO_GCAL', 'KOLIZIA_KALENDARA')
                 """,
                 (d_iso,),
             ).fetchall()
-            for org_v, sluz_v, odch_v, zac_v, kon_v, event_v, stav_v in rows:
+            for org_v, sluz_v, odch_v, zac_v, kon_v, event_v, stav_v, zdroj_v in rows:
+                if vynechaj_zdroj_id is not None:
+                    try:
+                        if int(zdroj_v) == int(vynechaj_zdroj_id):
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                if vynechaj_event_id and str(event_v or "").strip() == str(vynechaj_event_id).strip():
+                    continue
                 od_c = str(odch_v or zac_v or "09:00")[:5]
                 do_c = str(kon_v or "11:00")[:5]
                 try:
@@ -981,8 +1028,38 @@ def _odosli_udalost_do_google_kalendara(
             ).fetchone()
             if row and row[0]:
                 existujuce_id = str(row[0]).strip()
-    except Exception:
-        existujuce_id = ""
+    except Exception as lookup_exc:
+        _uloz_alebo_aktualizuj_vazbu(
+            dedup_key=dedup_key,
+            gcal_event_id="",
+            calendar_id=calendar_id,
+            zdroj_modul=zdroj_modul,
+            zdroj_id=zdroj_id,
+            organizacia=org_clean,
+            sluzba=sluzba_clean,
+            datum_akcie=datum_clean,
+            odchod_cas=odch_clean,
+            zaciatok_cas=zac_clean,
+            koniec_cas=kon_clean,
+            miesto=miesto_clean,
+            krajina=krajina_norm,
+            sync_stav="CHYBA_SYNCHRONIZACIE",
+        )
+        _zapis_notifikaciu_gcal(
+            zona="ORANŽOVÁ",
+            typ_udalosti="GCAL LOOKUP",
+            titulok="Lookup event_id zlyhal",
+            sprava=f"dedup={dedup_key} | {type(lookup_exc).__name__}",
+            zdroj_id=zdroj_id,
+        )
+        return {
+            "ok": False,
+            "blocked": False,
+            "status": "CHYBA_SYNCHRONIZACIE",
+            "dedup_key": dedup_key,
+            "url": gcal_url,
+            "message": "Lookup event_id zlyhal. Nový insert sa nespustil, väzba ostáva na bezpečný retry.",
+        }
 
     try:
         if existujuce_id:
@@ -1073,6 +1150,7 @@ def odosli_udalost_s_kontrolou(
     kolizia_potvrdena: bool = False,
     kontrola_kolizii: bool = True,
     buffer_minut: int = 30,
+    navrat_str: str = "",
     gcal_write_enabled: bool = False,
     dry_run: bool = True,
     schvalene_clovekom: bool = False,
@@ -1165,6 +1243,14 @@ def odosli_udalost_s_kontrolou(
     zac_clean = str(zaciatok_str or "09:00").strip()
     kon_clean = str(koniec_str or "15:00").strip()
     odch_clean = str(odchod_str or zac_clean).strip()
+    navrat_clean = _navrat_pre_koliziu(
+        datum_clean,
+        odch_clean,
+        zac_clean,
+        kon_clean,
+        navrat_str,
+        buffer_minut,
+    )
     krajina_clean = _normalizuj_krajinu(krajina_kod, f"{org_clean} {miesto_clean}")
 
     dedup_key = hashlib.sha256(
@@ -1235,16 +1321,28 @@ def odosli_udalost_s_kontrolou(
 
     potvrdenie_kolizie = bool(kolizia_potvrdena) or bool(vynimka_potvrdena)
     if bool(kontrola_kolizii):
+        vlastny_event_id = ""
+        try:
+            with get_connection() as conn:
+                row_vlastny = conn.execute(
+                    "SELECT gcal_event_id FROM gcal_vazby WHERE dedup_key = ? LIMIT 1",
+                    (dedup_key,),
+                ).fetchone()
+                if row_vlastny and row_vlastny[0]:
+                    vlastny_event_id = str(row_vlastny[0]).strip()
+        except Exception:
+            vlastny_event_id = ""
         kol_res = skontroluj_kolizie_v_kalendari(
             datum_str=datum_clean,
             zaciatok_str=odch_clean or zac_clean,
-            koniec_str=kon_clean,
+            koniec_str=navrat_clean or kon_clean,
             krajina_kod=krajina_clean,
-            buffer_minut=buffer_minut,
+            buffer_minut=0,
             dry_run=False,
+            vynechaj_zdroj_id=zdroj_id,
+            vynechaj_event_id=vlastny_event_id,
         )
-        # Prekrytie ostáva informácia. Zápis drží len trojitá brána.
-        prekrytie_blokuje_zapis = False
+        prekrytie_blokuje_zapis = True
         if prekrytie_blokuje_zapis and (kol_res.get("ma_koliziu_gcal") or kol_res.get("ma_koliziu_db")) and not potvrdenie_kolizie:
             kol_popis = ", ".join(
                 f"{k.get('zdroj')}: {k.get('nazov')} ({k.get('od')}–{k.get('do')})"
@@ -1404,6 +1502,7 @@ def uloz_udalost_z_dopytu(
         kolizia_potvrdena=bool(kwargs.get("kolizia_potvrdena", False)),
         kontrola_kolizii=bool(kwargs.get("kontrola_kolizii", True)),
         buffer_minut=int(kwargs.get("buffer_minut", 30) or 30),
+        navrat_str=str(kwargs.get("navrat") or kwargs.get("navrat_str") or kwargs.get("cesta_do") or ""),
         gcal_write_enabled=kwargs.get("gcal_write_enabled") is True,
         dry_run=kwargs.get("dry_run", True) is not False,
         schvalene_clovekom=kwargs.get("schvalene_clovekom") is True,
@@ -1490,6 +1589,7 @@ def zapis_formular_po_odsuhlaseni(
         vyzaduje_vynimku=bool(data.get("vyzaduje_vynimku", False)),
         vynimka_potvrdena=bool(data.get("vynimka_potvrdena", False)),
         kolizia_potvrdena=bool(data.get("kolizia_potvrdena", False)),
+        navrat=str(data.get("navrat") or data.get("cesta_do") or data.get("cas_navratu") or ""),
         gcal_write_enabled=True,
         dry_run=False,
         schvalene_clovekom=True,
