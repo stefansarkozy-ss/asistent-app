@@ -57,6 +57,7 @@ from pravidla import (
     ako_datum,
     bez_diakritiky,
     najdi_datum_v_texte,
+    cas_efektivne,
     km_efektivne,
     km_tam_jednosmerne,
     km_zo_stareho_zaznamu,
@@ -76,7 +77,7 @@ from uctovnicka import vypocitaj_vyuctovanie
 from moduly.trasy_cache_modul import (
     ZDROJ_RUCNE,
     aplikuj_zmenu_organizacie,
-    najdi_km_pre_obec,
+    najdi_trasu_pre_obec,
     popis_zdroja,
     uloz_do_cache,
     zmaz_z_cache,
@@ -1892,11 +1893,34 @@ def _on_sluzba_do_change() -> None:
     )
 
 
+def _nastav_cas_cesty_z_jednosmerneho(cas_jednosmerne_h: float, tam_a_spat: bool) -> None:
+    st.session_state["form_cas_jednosmerne_h"] = max(0.0, _cislo(cas_jednosmerne_h, 0.0))
+    st.session_state["form_cesta"] = cas_efektivne(st.session_state["form_cas_jednosmerne_h"], tam_a_spat)
+
+
 def _on_km_alebo_rezim_change() -> None:
     _oznac_manualne_pole("km")
     st.session_state["form_km_zdroj"] = ZDROJ_RUCNE
+    st.session_state["form_km_zdroj_povodny"] = ZDROJ_RUCNE
+    tam_a_spat = bool(st.session_state.get("form_km_tam_a_spat", False))
     km_spolu = _aktualne_km_spolu()
     if "cesta" not in _manualne_polia():
+        cas_jedno = max(0.0, _cislo(st.session_state.get("form_cas_jednosmerne_h"), 0.0))
+        if cas_jedno > 0.0:
+            _nastav_cas_cesty_z_jednosmerneho(cas_jedno, tam_a_spat)
+        else:
+            st.session_state["form_cesta"] = _odhadni_cas_cesty_z_km(km_spolu) if km_spolu > 0.0 else 0.0
+    if "casy" not in _manualne_polia():
+        _prepocitaj_casy_sluzby_a_cesty(_aktualny_sucet_hodin_z_riadkov())
+
+
+def _on_tam_a_spat_change() -> None:
+    tam_a_spat = bool(st.session_state.get("form_km_tam_a_spat", False))
+    cas_jedno = max(0.0, _cislo(st.session_state.get("form_cas_jednosmerne_h"), 0.0))
+    if "cesta" not in _manualne_polia() and cas_jedno > 0.0:
+        _nastav_cas_cesty_z_jednosmerneho(cas_jedno, tam_a_spat)
+    elif "cesta" not in _manualne_polia():
+        km_spolu = _aktualne_km_spolu()
         st.session_state["form_cesta"] = _odhadni_cas_cesty_z_km(km_spolu) if km_spolu > 0.0 else 0.0
     if "casy" not in _manualne_polia():
         _prepocitaj_casy_sluzby_a_cesty(_aktualny_sucet_hodin_z_riadkov())
@@ -1904,6 +1928,10 @@ def _on_km_alebo_rezim_change() -> None:
 
 def _on_cesta_hodiny_change() -> None:
     _oznac_manualne_pole("cesta")
+    tam_a_spat = bool(st.session_state.get("form_km_tam_a_spat", False))
+    cas_ui = max(0.0, _cislo(st.session_state.get("form_cesta"), 0.0))
+    st.session_state["form_cas_jednosmerne_h"] = round(cas_ui / 2.0, 2) if tam_a_spat else cas_ui
+    st.session_state["form_km_zdroj"] = ZDROJ_RUCNE
     if "casy" not in _manualne_polia():
         _prepocitaj_casy_sluzby_a_cesty(_aktualny_sucet_hodin_z_riadkov())
 
@@ -1941,7 +1969,7 @@ def _predvolene_palivo(kraj_kod: str) -> tuple[str, float]:
 
 
 def _km_tam_pre_miesto(miesto: str) -> float | None:
-    vysledok = najdi_km_pre_obec(
+    vysledok = najdi_trasu_pre_obec(
         miesto,
         _aktualna_krajina_kod(),
         vychodisko=str(st.session_state.get("form_vychodisko") or "Bratislava").strip() or "Bratislava",
@@ -1951,6 +1979,10 @@ def _km_tam_pre_miesto(miesto: str) -> float | None:
     km = max(0.0, _cislo(vysledok.get("km_jednosmerne"), 0.0))
     if km > 0.0:
         st.session_state["form_km_zdroj"] = str(vysledok.get("zdroj") or ZDROJ_RUCNE)
+        st.session_state["form_km_zdroj_povodny"] = str(
+            vysledok.get("zdroj_povodny") or vysledok.get("zdroj") or ZDROJ_RUCNE
+        )
+        st.session_state["form_cas_jednosmerne_h"] = max(0.0, _cislo(vysledok.get("cas_jednosmerne_h"), 0.0))
         return km
     return None
 
@@ -2072,12 +2104,20 @@ def _spusti_trasovanie_z_formulara(*, prepis_km: bool = True, prepis_cestu: bool
         elif prepis_km and miesto:
             st.session_state["form_km"] = 0.0
             st.session_state["form_km_zdroj"] = ZDROJ_RUCNE
+            st.session_state["form_km_zdroj_povodny"] = ZDROJ_RUCNE
+            st.session_state["form_cas_jednosmerne_h"] = 0.0
     km_spolu = _aktualne_km_spolu()
     if prepis_cestu:
         if km_spolu <= 0.0:
             st.session_state["form_cesta"] = 0.0
+            st.session_state["form_cas_jednosmerne_h"] = 0.0
         else:
-            st.session_state["form_cesta"] = _odhadni_cas_cesty_z_km(km_spolu)
+            cas_jedno = max(0.0, _cislo(st.session_state.get("form_cas_jednosmerne_h"), 0.0))
+            tam_a_spat = bool(st.session_state.get("form_km_tam_a_spat", False)) and not _medzizastavky_ciste()
+            if cas_jedno > 0.0:
+                _nastav_cas_cesty_z_jednosmerneho(cas_jedno, tam_a_spat)
+            else:
+                st.session_state["form_cesta"] = _odhadni_cas_cesty_z_km(km_spolu)
     if prepis_casy:
         _prepocitaj_casy_sluzby_a_cesty(_aktualny_sucet_hodin_z_riadkov())
 
@@ -3196,8 +3236,20 @@ def _uloz_aktualne_km_do_cache() -> None:
     km = max(0.0, _cislo(st.session_state.get("form_km"), 0.0))
     if not obec or km <= 0.0:
         return
-    uloz_do_cache(_aktualna_krajina_kod(), obec, km, zdroj=ZDROJ_RUCNE)
+    tam_a_spat = bool(st.session_state.get("form_km_tam_a_spat", False))
+    cas_ui = max(0.0, _cislo(st.session_state.get("form_cesta"), 0.0))
+    cas_jedno = max(0.0, _cislo(st.session_state.get("form_cas_jednosmerne_h"), 0.0))
+    if cas_jedno <= 0.0 and cas_ui > 0.0:
+        cas_jedno = round(cas_ui / 2.0, 2) if tam_a_spat else cas_ui
+    uloz_do_cache(
+        _aktualna_krajina_kod(),
+        obec,
+        km,
+        cas_jednosmerne_h=cas_jedno,
+        zdroj=ZDROJ_RUCNE,
+    )
     st.session_state["form_km_zdroj"] = ZDROJ_RUCNE
+    st.session_state["form_km_zdroj_povodny"] = ZDROJ_RUCNE
 
 
 def _zmaz_aktualnu_trasu_z_cache() -> None:
@@ -3206,6 +3258,7 @@ def _zmaz_aktualnu_trasu_z_cache() -> None:
         return
     zmaz_z_cache(_aktualna_krajina_kod(), obec)
     st.session_state["form_km_zdroj"] = ZDROJ_RUCNE
+    st.session_state["form_km_zdroj_povodny"] = ZDROJ_RUCNE
 
 
 def _on_mesto_change() -> None:
@@ -3250,6 +3303,8 @@ st.session_state.setdefault("form_cesta", 0.0)
 st.session_state.setdefault("form_km", 0.0)
 st.session_state.setdefault("form_km_tam_a_spat", False)
 st.session_state.setdefault("form_km_zdroj", ZDROJ_RUCNE)
+st.session_state.setdefault("form_km_zdroj_povodny", ZDROJ_RUCNE)
+st.session_state.setdefault("form_cas_jednosmerne_h", 0.0)
 st.session_state.setdefault(CEZ_KEY, [])
 st.session_state.setdefault(NAVRAT_KEY, True)
 st.session_state.setdefault("form_spotreba_100km", DEFAULT_SPOTREBA_L_100KM)
@@ -4007,7 +4062,7 @@ elif "Veliteľský mostík" in menu:
                 "Čas na ceste tam+späť (h)",
                 min_value=0.0,
                 max_value=24.0,
-                step=0.5,
+                step=0.1,
                 key="form_cesta",
                 on_change=_on_cesta_hodiny_change,
             )
@@ -4105,7 +4160,7 @@ elif "Veliteľský mostík" in menu:
             km_tam_a_spat = k2.checkbox(
                 "Tam a späť (×2)",
                 key="form_km_tam_a_spat",
-                on_change=_on_km_alebo_rezim_change,
+                on_change=_on_tam_a_spat_change,
             )
         form_ubyt = k6.number_input(
             f"Ubytovanie ({sym_kod})",
@@ -4119,7 +4174,11 @@ elif "Veliteľský mostík" in menu:
                 "CHYBA_TRASY: cieľ je mimo východiska a chýbajú kilometre alebo trasa. "
                 "Zhodné časy služby a cesty sa nepočítajú ako kompletný výjazd."
             )
-        st.caption(f"Zdroj km: {popis_zdroja(st.session_state.get('form_km_zdroj'))} · cache drží jednosmernú vzdialenosť.")
+        st.caption(
+            "Zdroj trasy: "
+            f"{popis_zdroja(st.session_state.get('form_km_zdroj'), st.session_state.get('form_km_zdroj_povodny'))}"
+            " · cache drží jednosmerné km aj čas jazdy."
+        )
         cache_a, cache_b = st.columns(2)
         cache_a.button(
             "Uložiť km do cache",

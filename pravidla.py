@@ -513,6 +513,14 @@ def km_efektivne(km_zadane: Any, tam_a_spat: bool = False) -> float:
     return round(km, 2)
 
 
+def cas_efektivne(cas_jednosmerne_h: Any, tam_a_spat: bool = False) -> float:
+    """Jediný bod násobenia ×2 pre čas jazdy. Vstup je jednosmerný čas v hodinách."""
+    cas = max(0.0, _cislo(cas_jednosmerne_h, 0.0))
+    if bool(tam_a_spat):
+        return round(cas * 2.0, 2)
+    return round(cas, 2)
+
+
 def km_tam_jednosmerne(miesto: str | None) -> float:
     """Jednosmerné km z východiska. KM_TAM je historicky spiatočná vzdialenosť."""
     trasa = najdi_trasu(miesto)
@@ -920,7 +928,8 @@ def vypocitaj_sucet_formulara(
     *,
     km_zadane: float,
     tam_a_spat: bool,
-    hodiny_cesty: float,
+    hodiny_cesty: float = 0.0,
+    cas_jednosmerne_h: float | None = None,
     ubytovanie: float = 0.0,
     korekcia: float = 0.0,
     spotreba_l_100km: float = PREDVOLENA_SPOTREBA,
@@ -929,6 +938,10 @@ def vypocitaj_sucet_formulara(
 ) -> dict[str, Any]:
     """Súčet formulára: služby + čas cesty + palivo z km_efektivne + ubytovanie + korekcia."""
     km_spolu = km_efektivne(km_zadane, tam_a_spat)
+    if cas_jednosmerne_h is not None:
+        hodiny_cesty_ef = cas_efektivne(cas_jednosmerne_h, tam_a_spat)
+    else:
+        hodiny_cesty_ef = max(0.0, _cislo(hodiny_cesty, 0.0))
     suma_sluzby = round(
         sum(max(0.0, _cislo(h, 0.0)) * max(0.0, _cislo(s, 0.0)) for _n, h, s in polozky_sluzieb),
         2,
@@ -938,7 +951,7 @@ def vypocitaj_sucet_formulara(
         krajina=krajina,
         suma_sluzby=suma_sluzby,
         hodiny_sluzby=hodiny_sluzby,
-        hodiny_cesty=hodiny_cesty,
+        hodiny_cesty=hodiny_cesty_ef,
         kilometre_spolu=km_spolu,
         ubytovanie=ubytovanie,
         korekcia=korekcia,
@@ -957,6 +970,7 @@ def vypocitaj_sucet_formulara(
     return {
         "km_spolu": km_spolu,
         "hodiny_sluzby": hodiny_sluzby,
+        "hodiny_cesty": hodiny_cesty_ef,
         "suma_sluzby": float(ekonomika["suma_sluzby"]),
         "suma_cesta": float(ekonomika["suma_cesta"]),
         "suma_km": float(ekonomika["suma_km"]),
