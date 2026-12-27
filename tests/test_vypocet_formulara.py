@@ -8,6 +8,8 @@ from pravidla import (
     km_efektivne,
     km_tam_jednosmerne,
     km_zo_stareho_zaznamu,
+    sadzba_cesty_za_hodinu,
+    uprava_ceny_casu_cesty_z_hodnoty,
     vypocitaj_sucet_formulara,
 )
 from uctovnicka import vypocitaj_vyuctovanie
@@ -124,16 +126,17 @@ class TestSpoluMenaAStaryZaznam(unittest.TestCase):
             tam_a_spat=True,
             hodiny_cesty=2.5,
             ubytovanie=20.0,
-            korekcia=-5.5,
+            uprava_ceny_casu_cesty=-5.5,
             spotreba_l_100km=8.3,
             cena_paliva=1.80,
             krajina="SR",
         )
         self.assertEqual(vys["mena"], "EUR")
         self.assertEqual(vys["rozdiel"], 0.0)
+        self.assertEqual(vys["korekcia"], 0.0)
         self.assertEqual(
             vys["spolu"],
-            round(vys["suma_sluzby"] + vys["suma_cesta"] + vys["suma_km"] + vys["ubytovanie"] + vys["korekcia"], 2),
+            round(vys["suma_sluzby"] + vys["suma_cesta"] + vys["suma_km"] + vys["ubytovanie"], 2),
         )
 
     def test_cz_krok_50_kc_a_sucet_sedi(self) -> None:
@@ -145,7 +148,7 @@ class TestSpoluMenaAStaryZaznam(unittest.TestCase):
             tam_a_spat=True,
             hodiny_cesty=4.0,
             ubytovanie=0.0,
-            korekcia=50.0,
+            uprava_ceny_casu_cesty=50.0,
             spotreba_l_100km=8.3,
             cena_paliva=45.0,
             krajina="ČR",
@@ -194,6 +197,85 @@ class TestSpoluMenaAStaryZaznam(unittest.TestCase):
         nacitane = km_zo_stareho_zaznamu({"km": 90.0, "cez": None, "tam_a_spat": False})
         self.assertEqual(nacitane["cez"], [])
         self.assertEqual(nacitane["km_spolu"], 90.0)
+        self.assertEqual(nacitane["uprava_ceny_casu_cesty"], 0.0)
+        self.assertEqual(nacitane["korekcia"], 0.0)
+
+
+class TestUpravaCenyCasuCesty(unittest.TestCase):
+    def _sucet(self, krajina: str, uprava: float, sadzba: float) -> dict:
+        return vypocitaj_sucet_formulara(
+            [("Individuálna supervízia (SI)", 6.0, sadzba)],
+            km_zadane=80.0,
+            tam_a_spat=True,
+            hodiny_cesty=2.5,
+            uprava_ceny_casu_cesty=uprava,
+            spotreba_l_100km=8.3,
+            cena_paliva=1.80 if krajina == "SR" else 45.0,
+            krajina=krajina,
+        )
+
+    def test_sr_kladna_zaporna_nulova(self) -> None:
+        zaklad = round(2.5 * sadzba_cesty_za_hodinu("SR"), 2)
+        for uprava in (12.5, -7.0, 0.0):
+            vys = self._sucet("SR", uprava, 55.0)
+            self.assertEqual(vys["hodiny_sluzby"], 6.0)
+            self.assertEqual(vys["km_spolu"], 160.0)
+            self.assertEqual(vys["suma_cesta"], round(zaklad + uprava, 2))
+            self.assertEqual(vys["uprava_ceny_casu_cesty"], uprava)
+            self.assertEqual(vys["rozdiel"], 0.0)
+            self.assertEqual(vys["spolu"], vys["sucet_riadkov"])
+            self.assertEqual(vys["mena"], "EUR")
+
+    def test_cz_kladna_zaporna_nulova_krok_50(self) -> None:
+        zaklad = round(2.5 * sadzba_cesty_za_hodinu("ČR"), 2)
+        for uprava in (50.0, -100.0, 0.0):
+            vys = self._sucet("ČR", uprava, 1400.0)
+            self.assertEqual(vys["hodiny_sluzby"], 6.0)
+            self.assertEqual(vys["km_spolu"], 160.0)
+            self.assertEqual(uprava % 50.0, 0.0)
+            self.assertEqual(vys["suma_cesta"], round(zaklad + uprava, 2))
+            self.assertEqual(vys["uprava_ceny_casu_cesty"], uprava)
+            self.assertEqual(vys["rozdiel"], 0.0)
+            self.assertEqual(vys["spolu"], vys["sucet_riadkov"])
+            self.assertEqual(vys["mena"], "CZK")
+        self.assertEqual(uprava_ceny_casu_cesty_z_hodnoty(50.0, "ČR") % 50.0, 0.0)
+
+    def test_uprava_nemeni_sluzby_km_ani_palivo(self) -> None:
+        bez = self._sucet("SR", 0.0, 55.0)
+        s_upravou = self._sucet("SR", 15.0, 55.0)
+        self.assertEqual(bez["suma_sluzby"], s_upravou["suma_sluzby"])
+        self.assertEqual(bez["hodiny_sluzby"], s_upravou["hodiny_sluzby"])
+        self.assertEqual(bez["km_spolu"], s_upravou["km_spolu"])
+        self.assertEqual(bez["suma_km"], s_upravou["suma_km"])
+        self.assertEqual(s_upravou["suma_cesta"], round(bez["suma_cesta"] + 15.0, 2))
+        self.assertEqual(s_upravou["spolu"], round(bez["spolu"] + 15.0, 2))
+
+    def test_starsi_zaznam_bez_upravy_nespadne(self) -> None:
+        stary = {"km": 160.0, "hodiny": 6.0, "krajina": "SR", "korekcia": 25.0}
+        nacitane = km_zo_stareho_zaznamu(stary)
+        self.assertEqual(nacitane["uprava_ceny_casu_cesty"], 0.0)
+        self.assertEqual(nacitane["korekcia"], 0.0)
+        vys = vypocitaj_sucet_formulara(
+            [("Individuálna supervízia (SI)", 6.0, 55.0)],
+            km_zadane=nacitane["km_zadane"],
+            tam_a_spat=nacitane["tam_a_spat"],
+            hodiny_cesty=2.5,
+            krajina="SR",
+            cena_paliva=1.80,
+        )
+        self.assertEqual(vys["uprava_ceny_casu_cesty"], 0.0)
+        self.assertEqual(vys["korekcia"], 0.0)
+        self.assertEqual(vys["rozdiel"], 0.0)
+        vyuct = vypocitaj_vyuctovanie(
+            {
+                "krajina": "SR",
+                "hodiny": 6.0,
+                "hodinova_sadzba": 55.0,
+                "vzdialenost_km": 80.0,
+                "tam_a_spat": True,
+            }
+        )
+        self.assertEqual(vyuct["vyuctovanie"]["mena"], "EUR")
 
 
 if __name__ == "__main__":

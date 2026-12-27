@@ -1502,6 +1502,7 @@ def _vypocitaj_kompletny_balík_sum(
     ubytovanie: float,
     krajina_kod: str,
     korekcia: float = 0.0,
+    uprava_ceny_casu_cesty: float = 0.0,
 ) -> dict[str, Any]:
     kraj = kod_krajiny(krajina_kod or "SR")
     mena = LEGISLATIVA.get(kraj, LEGISLATIVA["SR"])["mena"]
@@ -1528,7 +1529,8 @@ def _vypocitaj_kompletny_balík_sum(
         hodiny_cesty=cesta_c,
         kilometre_spolu=km_c,
         ubytovanie=ubyt_c,
-        korekcia=korekcia,
+        korekcia=0.0,
+        uprava_ceny_casu_cesty=uprava_ceny_casu_cesty,
         spotreba_l_100km=spotreba_l_100km,
         cena_paliva=cena_paliva,
         palivovy_rezim=True,
@@ -1545,7 +1547,8 @@ def _vypocitaj_kompletny_balík_sum(
         "suma_cesta": suma_cesta,
         "suma_km": suma_km,
         "suma_ubytovanie": round(ubyt_c, 2),
-        "korekcia": round(_cislo(korekcia, 0.0), 2),
+        "korekcia": 0.0,
+        "uprava_ceny_casu_cesty": float(ekonomika.get("uprava_ceny_casu_cesty") or 0.0),
         "celkova_suma": celkova_suma,
         "ekonomika": ekonomika,
     }
@@ -1948,8 +1951,8 @@ def _on_ubyt_change() -> None:
     _oznac_manualne_pole("ubyt")
 
 
-def _on_korekcia_change() -> None:
-    _oznac_manualne_pole("korekcia")
+def _on_uprava_ceny_cesty_change() -> None:
+    _oznac_manualne_pole("uprava_cesta")
 
 
 def _on_spotreba_change() -> None:
@@ -2313,7 +2316,7 @@ def _aplikuj_rychlu_predvolbu_formulara(nazov: str) -> None:
             ("hodiny", "hodiny"),
             ("sluzba", "služba"),
             ("ubyt", "ubytovanie"),
-            ("korekcia", "korekcia"),
+            ("uprava_cesta", "úprava ceny cesty"),
             ("palivo", "palivo"),
             ("vychodisko", "východisko"),
             ("casy", "časy"),
@@ -2356,6 +2359,7 @@ def _vycisti_kartu_dopytu() -> None:
     st.session_state["form_cena_paliva"] = predvolena_cena
     st.session_state["form_mena"] = "EUR"
     st.session_state["form_korekcia"] = 0.0
+    st.session_state["form_uprava_ceny_cesty"] = 0.0
     st.session_state["form_ubyt"] = 0.0
     st.session_state["chk_potvrd_vynimku"] = False
     st.session_state[VYNIMKA_KONTEXT_KEY] = ""
@@ -3312,6 +3316,7 @@ st.session_state.setdefault("form_palivo_typ", DEFAULT_PALIVO_TYP["SR"])
 st.session_state.setdefault("form_cena_paliva", 1.80)
 st.session_state.setdefault("form_mena", "EUR")
 st.session_state.setdefault("form_korekcia", 0.0)
+st.session_state.setdefault("form_uprava_ceny_cesty", 0.0)
 st.session_state.setdefault("form_ubyt", 0.0)
 st.session_state.setdefault("chk_potvrd_vynimku", False)
 st.session_state.setdefault(MISSING_TARGET_ATTEMPT_KEY, False)
@@ -4049,12 +4054,12 @@ elif "Veliteľský mostík" in menu:
                 on_change=_on_sluzba_do_change,
             )
             cesta_od_val = t3.time_input(
-                "Začiatok cesty (odchod)",
+                "Odchod",
                 key="form_cesta_od",
                 on_change=_on_casy_cesty_change,
             )
             cesta_do_val = t4.time_input(
-                "Koniec cesty (návrat)",
+                "Návrat",
                 key="form_cesta_do",
                 on_change=_on_casy_cesty_change,
             )
@@ -4197,10 +4202,10 @@ elif "Veliteľský mostík" in menu:
         with st.expander("Úprava výpočtu, palivo, cena a spotreba", expanded=True):
             u1, u2, u3, u4 = st.columns(4)
             u1.number_input(
-                "Úprava / korekcia sumy",
-                step=1.0,
-                key="form_korekcia",
-                on_change=_on_korekcia_change,
+                f"Úprava ceny za čas na ceste ({sym_kod})",
+                step=50.0 if kraj_kod == "ČR" else 1.0,
+                key="form_uprava_ceny_cesty",
+                on_change=_on_uprava_ceny_cesty_change,
             )
             u2.number_input(
                 "Spotreba (l/100 km)",
@@ -4232,7 +4237,8 @@ elif "Veliteľský mostík" in menu:
         form_spotreba = max(0.0, _cislo(st.session_state.get("form_spotreba_100km"), DEFAULT_SPOTREBA_L_100KM))
         palivo_typ_sel = str(st.session_state.get("form_palivo_typ") or DEFAULT_PALIVO_TYP.get(kraj_kod, DEFAULT_PALIVO_TYP["SR"]))
         form_cena_paliva = max(0.0, _cislo(st.session_state.get("form_cena_paliva"), _predvolene_palivo(kraj_kod)[1]))
-        form_korekcia = _cislo(st.session_state.get("form_korekcia"), 0.0)
+        st.session_state["form_korekcia"] = 0.0
+        form_uprava_cesty = _cislo(st.session_state.get("form_uprava_ceny_cesty"), 0.0)
 
         km_spolu_efektivne = _aktualne_km_spolu()
         form_cesta_pre_vypocet = 0.0 if km_spolu_efektivne <= 0.0 else form_cesta
@@ -4251,14 +4257,14 @@ elif "Veliteľský mostík" in menu:
             cena_paliva=form_cena_paliva,
             ubytovanie=form_ubyt,
             krajina_kod=kraj_kod,
-            korekcia=form_korekcia,
+            korekcia=0.0,
+            uprava_ceny_casu_cesty=form_uprava_cesty,
         )
         sucet_poloziek = round(
             float(balík["suma_sluzba"])
             + float(balík["suma_cesta"])
             + float(balík["suma_km"])
-            + float(balík["suma_ubytovanie"])
-            + float(form_korekcia),
+            + float(balík["suma_ubytovanie"]),
             2,
         )
         celkova_suma_balika = round(float(balík["celkova_suma"]), 2)
@@ -4288,8 +4294,7 @@ elif "Veliteľský mostík" in menu:
                     <span>Cesta (čas): {peniaze(balík["suma_cesta"], mena_kod)}</span>
                     <span>Cesta (palivo/km, {_sk_cislo(km_spolu_efektivne)} km · {_sk_cislo(form_spotreba)} l/100 km · {peniaze(form_cena_paliva, mena_kod)}/l): {peniaze(balík["suma_km"], mena_kod)}</span>
                     <span>Ubytovanie: {peniaze(balík["suma_ubytovanie"], mena_kod)}</span>
-                    <span>Korekcia: {peniaze(form_korekcia, mena_kod)}</span>
-                    <span>Súčet položiek: {peniaze(balík["suma_sluzba"], mena_kod)} + {peniaze(balík["suma_cesta"], mena_kod)} + {peniaze(balík["suma_km"], mena_kod)} + {peniaze(balík["suma_ubytovanie"], mena_kod)} + {peniaze(form_korekcia, mena_kod)} = {peniaze(sucet_poloziek, mena_kod)}</span>
+                    <span>Súčet položiek: {peniaze(balík["suma_sluzba"], mena_kod)} + {peniaze(balík["suma_cesta"], mena_kod)} + {peniaze(balík["suma_km"], mena_kod)} + {peniaze(balík["suma_ubytovanie"], mena_kod)} = {peniaze(sucet_poloziek, mena_kod)}</span>
                 </div>
                 <div class="etien-summary-result">
                     <span class="etien-summary-total">Spolu {peniaze(celkova_suma_balika, mena_kod)}</span>
@@ -4322,7 +4327,7 @@ elif "Veliteľský mostík" in menu:
             {},
             datum_str=cmd_datum.strftime("%Y-%m-%d"),
             sluzba_typ=_zakladna_sluzba_pre_cennik(sluzba_kombi),
-            suma_eur=round(float(balík["suma_sluzba"]) + float(form_korekcia), 2),
+            suma_eur=round(float(balík["suma_sluzba"]), 2),
             hodiny_sluzba=spolu_hodiny,
             hodiny_cesta=form_cesta_pre_vypocet,
             km=km_spolu_efektivne,

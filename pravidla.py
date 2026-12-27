@@ -521,6 +521,14 @@ def cas_efektivne(cas_jednosmerne_h: Any, tam_a_spat: bool = False) -> float:
     return round(cas, 2)
 
 
+def uprava_ceny_casu_cesty_z_hodnoty(hodnota: Any, krajina: Any = "SR") -> float:
+    """Úprava položky Cesta (čas). Chýbajúca hodnota = 0. CZ drží krok 50 Kč."""
+    uprava = _cislo(hodnota, 0.0)
+    if kod_krajiny(krajina) == "ČR":
+        return float(int(round(uprava / 50.0) * 50.0))
+    return round(uprava, 2)
+
+
 def km_tam_jednosmerne(miesto: str | None) -> float:
     """Jednosmerné km z východiska. KM_TAM je historicky spiatočná vzdialenosť."""
     trasa = najdi_trasu(miesto)
@@ -549,6 +557,11 @@ def km_zo_stareho_zaznamu(zaznam: dict[str, Any] | None) -> dict[str, Any]:
         "tam_a_spat": tam_a_spat,
         "km_spolu": km_spolu,
         "cez": [str(x).strip() for x in cez if str(x or "").strip()],
+        "korekcia": 0.0,
+        "uprava_ceny_casu_cesty": uprava_ceny_casu_cesty_z_hodnoty(
+            d.get("uprava_ceny_casu_cesty", d.get("uprava_cesta")),
+            d.get("krajina") or "SR",
+        ),
     }
 
 
@@ -932,11 +945,13 @@ def vypocitaj_sucet_formulara(
     cas_jednosmerne_h: float | None = None,
     ubytovanie: float = 0.0,
     korekcia: float = 0.0,
+    uprava_ceny_casu_cesty: float = 0.0,
     spotreba_l_100km: float = PREDVOLENA_SPOTREBA,
     cena_paliva: float | None = None,
     krajina: str = "SR",
 ) -> dict[str, Any]:
-    """Súčet formulára: služby + čas cesty + palivo z km_efektivne + ubytovanie + korekcia."""
+    """Súčet formulára: služby + čas cesty + palivo z km_efektivne + ubytovanie."""
+    _ = korekcia
     km_spolu = km_efektivne(km_zadane, tam_a_spat)
     if cas_jednosmerne_h is not None:
         hodiny_cesty_ef = cas_efektivne(cas_jednosmerne_h, tam_a_spat)
@@ -954,7 +969,8 @@ def vypocitaj_sucet_formulara(
         hodiny_cesty=hodiny_cesty_ef,
         kilometre_spolu=km_spolu,
         ubytovanie=ubytovanie,
-        korekcia=korekcia,
+        korekcia=0.0,
+        uprava_ceny_casu_cesty=uprava_ceny_casu_cesty,
         spotreba_l_100km=spotreba_l_100km,
         cena_paliva=cena_paliva,
         palivovy_rezim=True,
@@ -963,8 +979,7 @@ def vypocitaj_sucet_formulara(
         float(ekonomika["suma_sluzby"])
         + float(ekonomika["suma_cesta"])
         + float(ekonomika["suma_km"])
-        + float(ekonomika["ubytovanie"])
-        + float(ekonomika["korekcia"]),
+        + float(ekonomika["ubytovanie"]),
         2,
     )
     return {
@@ -973,9 +988,11 @@ def vypocitaj_sucet_formulara(
         "hodiny_cesty": hodiny_cesty_ef,
         "suma_sluzby": float(ekonomika["suma_sluzby"]),
         "suma_cesta": float(ekonomika["suma_cesta"]),
+        "suma_cesta_zaklad": float(ekonomika.get("suma_cesta_zaklad") or 0.0),
+        "uprava_ceny_casu_cesty": float(ekonomika.get("uprava_ceny_casu_cesty") or 0.0),
         "suma_km": float(ekonomika["suma_km"]),
         "ubytovanie": float(ekonomika["ubytovanie"]),
-        "korekcia": float(ekonomika["korekcia"]),
+        "korekcia": 0.0,
         "sucet_riadkov": sucet_riadkov,
         "spolu": float(ekonomika["spolu"]),
         "rozdiel": round(sucet_riadkov - float(ekonomika["spolu"]), 2),
@@ -992,6 +1009,7 @@ def vypocitaj_spolocnu_ekonomiku(
     kilometre_spolu: Any,
     ubytovanie: Any = 0.0,
     korekcia: Any = 0.0,
+    uprava_ceny_casu_cesty: Any = 0.0,
     spotreba_l_100km: Any = None,
     cena_paliva: Any = None,
     palivovy_rezim: bool = True,
@@ -1012,7 +1030,9 @@ def vypocitaj_spolocnu_ekonomiku(
     km_chyba = km <= 0.0
     hod_cs = 0.0 if km_chyba else max(0.0, _cislo(hodiny_cesty, 0.0))
     ubyt = max(0.0, _cislo(ubytovanie, 0.0))
-    kor = _cislo(korekcia, 0.0)
+    _ = korekcia
+    kor = 0.0
+    uprava_cesty = uprava_ceny_casu_cesty_z_hodnoty(uprava_ceny_casu_cesty, kod)
     sluzba = max(0.0, _cislo(suma_sluzby, 0.0))
     spotreba = max(
         0.0,
@@ -1035,7 +1055,8 @@ def vypocitaj_spolocnu_ekonomiku(
             naklad_km = round((km / 100.0) * spotreba * cena_l, 2)
         else:
             naklad_km = round(km * _cislo(info.get("nahrada_za_km"), 0.0), 2)
-    suma_cesta = round(hod_cs * sadzba_cesta, 2)
+    suma_cesta_zaklad = round(hod_cs * sadzba_cesta, 2)
+    suma_cesta = round(suma_cesta_zaklad + uprava_cesty, 2)
     spolu = round(sluzba + suma_cesta + naklad_km + ubyt + kor, 2)
     priame = round(naklad_km + ubyt, 2)
     cisty = round(spolu - priame, 2)
@@ -1057,10 +1078,12 @@ def vypocitaj_spolocnu_ekonomiku(
         "sadzba_cesta_hod": sadzba_cesta,
         "suma_sluzby": round(sluzba, 2),
         "suma_cesta": suma_cesta,
+        "suma_cesta_zaklad": suma_cesta_zaklad,
+        "uprava_ceny_casu_cesty": uprava_cesty,
         "naklad_km": naklad_km,
         "suma_km": naklad_km,
         "ubytovanie": round(ubyt, 2),
-        "korekcia": round(kor, 2),
+        "korekcia": 0.0,
         "spolu": spolu,
         "celkova_suma": spolu,
         "priame_naklady": priame,

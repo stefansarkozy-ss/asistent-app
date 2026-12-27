@@ -151,7 +151,11 @@ def vypocitaj_vyuctovanie(obj: dict[str, Any] | None) -> dict[str, Any]:
         hodiny_cesty=hodiny_cesty,
         kilometre_spolu=0.0 if km_chyba else km,
         ubytovanie=_cislo(_prve_neprazdne(obj, "ubytovanie"), 0.0),
-        korekcia=_cislo(_prve_neprazdne(obj, "korekcia"), 0.0),
+        korekcia=0.0,
+        uprava_ceny_casu_cesty=_cislo(
+            _prve_neprazdne(obj, "uprava_ceny_casu_cesty", "uprava_cesta"),
+            0.0,
+        ),
         spotreba_l_100km=_prve_neprazdne(obj, "spotreba_l_100km", "spotreba"),
         cena_paliva=_prve_neprazdne(obj, "cena_paliva"),
         palivovy_rezim=True,
