@@ -12,3 +12,5 @@ gmail_token.json
 token_gmail.json
 zalohy_db/
 logs/
+data/trasy_cache.json
+data/trasy_cache.json.tmp

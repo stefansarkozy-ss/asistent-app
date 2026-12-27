@@ -73,6 +73,14 @@ from pravidla import (
 from sekretarka import RYCHLE_SABLONY, extrahuj_objednavku, simuluj_objednavku, simuluj_zo_sablony
 from validator import EtienAsistentValidator, skontroluj_objednavku
 from uctovnicka import vypocitaj_vyuctovanie
+from moduly.trasy_cache_modul import (
+    ZDROJ_RUCNE,
+    aplikuj_zmenu_organizacie,
+    najdi_km_pre_obec,
+    popis_zdroja,
+    uloz_do_cache,
+    zmaz_z_cache,
+)
 from dispecer import naplanuj_a_zapis
 from evolve import (
     EvolvePamet,
@@ -1886,6 +1894,7 @@ def _on_sluzba_do_change() -> None:
 
 def _on_km_alebo_rezim_change() -> None:
     _oznac_manualne_pole("km")
+    st.session_state["form_km_zdroj"] = ZDROJ_RUCNE
     km_spolu = _aktualne_km_spolu()
     if "cesta" not in _manualne_polia():
         st.session_state["form_cesta"] = _odhadni_cas_cesty_z_km(km_spolu) if km_spolu > 0.0 else 0.0
@@ -1932,8 +1941,18 @@ def _predvolene_palivo(kraj_kod: str) -> tuple[str, float]:
 
 
 def _km_tam_pre_miesto(miesto: str) -> float | None:
-    km = max(0.0, _cislo(km_tam_jednosmerne(miesto), 0.0))
-    return km if km > 0.0 else None
+    vysledok = najdi_km_pre_obec(
+        miesto,
+        _aktualna_krajina_kod(),
+        vychodisko=str(st.session_state.get("form_vychodisko") or "Bratislava").strip() or "Bratislava",
+    )
+    if not vysledok.get("najdene"):
+        return None
+    km = max(0.0, _cislo(vysledok.get("km_jednosmerne"), 0.0))
+    if km > 0.0:
+        st.session_state["form_km_zdroj"] = str(vysledok.get("zdroj") or ZDROJ_RUCNE)
+        return km
+    return None
 
 
 def _uzol_trasy(text: str) -> str:
@@ -2050,6 +2069,9 @@ def _spusti_trasovanie_z_formulara(*, prepis_km: bool = True, prepis_cestu: bool
         if prepis_km and km_najdene is not None:
             st.session_state["form_km"] = float(km_najdene)
             st.session_state["form_km_tam_a_spat"] = True
+        elif prepis_km and miesto:
+            st.session_state["form_km"] = 0.0
+            st.session_state["form_km_zdroj"] = ZDROJ_RUCNE
     km_spolu = _aktualne_km_spolu()
     if prepis_cestu:
         if km_spolu <= 0.0:
@@ -3163,35 +3185,47 @@ def _on_cmd_partner_change() -> None:
         _spusti_trasovanie_z_formulara(prepis_km=_cislo(st.session_state.get("form_km"), 0.0) <= 0.0)
 
 
+def _ciel_cache_obce() -> str:
+    mesto = str(st.session_state.get("form_miesto_akcie") or "").strip()
+    org = str(st.session_state.get("form_miesto") or "").strip()
+    return mesto or org
+
+
+def _uloz_aktualne_km_do_cache() -> None:
+    obec = _ciel_cache_obce()
+    km = max(0.0, _cislo(st.session_state.get("form_km"), 0.0))
+    if not obec or km <= 0.0:
+        return
+    uloz_do_cache(_aktualna_krajina_kod(), obec, km, zdroj=ZDROJ_RUCNE)
+    st.session_state["form_km_zdroj"] = ZDROJ_RUCNE
+
+
+def _zmaz_aktualnu_trasu_z_cache() -> None:
+    obec = _ciel_cache_obce()
+    if not obec:
+        return
+    zmaz_z_cache(_aktualna_krajina_kod(), obec)
+    st.session_state["form_km_zdroj"] = ZDROJ_RUCNE
+
+
 def _on_mesto_change() -> None:
     cisty = str(st.session_state.get("form_miesto_akcie") or "").strip()
     if cisty:
         st.session_state[MISSING_TARGET_ATTEMPT_KEY] = False
-        st.session_state["form_krajina_sel"] = kod_krajiny(cisty)
+        if najdi_trasu(cisty):
+            st.session_state["form_krajina_sel"] = kod_krajiny(cisty)
         _aktualizuj_menu_a_legislativu()
     _spusti_trasovanie_z_formulara(prepis_km=True)
 
 
 def _on_form_miesto_change() -> None:
-    moznosti = _ziskaj_sluzby_moznosti()
     cisty = str(st.session_state.get("form_miesto") or "").strip()
-    if cisty:
-        st.session_state[MISSING_TARGET_ATTEMPT_KEY] = False
-        _spusti_trasovanie_z_formulara(prepis_km=True)
+    aplikuj_zmenu_organizacie(st.session_state, cisty)
     if not cisty:
         return
-    sig = f"miesto:{cisty.lower()}"
-    if st.session_state.get(LAST_AUTO_PARTNER_SIG_KEY) == sig:
-        return
-    st.session_state[LAST_AUTO_PARTNER_SIG_KEY] = sig
-    navrh = _zostav_prediktivny_navrh(neuro, cisty, moznosti[0], moznosti, preferovana_krajina=None)
-    if navrh:
-        _aplikuj_navrh_do_policok_karty(navrh, moznosti, aktualizuj_miesto=False)
-        _aktualizuj_menu_a_legislativu()
-        if _cislo(st.session_state.get("form_km"), 0.0) <= 0.0:
-            _spusti_trasovanie_z_formulara(prepis_km=True)
-        elif _aktualne_km_spolu() <= 0.0:
-            st.session_state["form_cesta"] = 0.0
+    st.session_state[MISSING_TARGET_ATTEMPT_KEY] = False
+    if not str(st.session_state.get("form_miesto_akcie") or "").strip():
+        _spusti_trasovanie_z_formulara(prepis_km=True)
 
 
 sluzby_moznosti = _ziskaj_sluzby_moznosti()
@@ -3215,6 +3249,7 @@ st.session_state.setdefault("form_cesta_do", time(16, 0))
 st.session_state.setdefault("form_cesta", 0.0)
 st.session_state.setdefault("form_km", 0.0)
 st.session_state.setdefault("form_km_tam_a_spat", False)
+st.session_state.setdefault("form_km_zdroj", ZDROJ_RUCNE)
 st.session_state.setdefault(CEZ_KEY, [])
 st.session_state.setdefault(NAVRAT_KEY, True)
 st.session_state.setdefault("form_spotreba_100km", DEFAULT_SPOTREBA_L_100KM)
@@ -4084,6 +4119,20 @@ elif "Veliteľský mostík" in menu:
                 "CHYBA_TRASY: cieľ je mimo východiska a chýbajú kilometre alebo trasa. "
                 "Zhodné časy služby a cesty sa nepočítajú ako kompletný výjazd."
             )
+        st.caption(f"Zdroj km: {popis_zdroja(st.session_state.get('form_km_zdroj'))} · cache drží jednosmernú vzdialenosť.")
+        cache_a, cache_b = st.columns(2)
+        cache_a.button(
+            "Uložiť km do cache",
+            key="btn_uloz_km_cache",
+            use_container_width=True,
+            on_click=_uloz_aktualne_km_do_cache,
+        )
+        cache_b.button(
+            "Zmazať z cache",
+            key="btn_zmaz_km_cache",
+            use_container_width=True,
+            on_click=_zmaz_aktualnu_trasu_z_cache,
+        )
         st.markdown("</div>", unsafe_allow_html=True)
 
         with st.expander("Úprava výpočtu, palivo, cena a spotreba", expanded=True):
