@@ -66,6 +66,28 @@ POVOLENE_POLIA = {
     *NOVE_STLPCE_DOPYTOV.keys(),
 }
 
+OCAKAVANE_STLPCE_DOPYTOV = {
+    "datum_vytvorenia": "TEXT",
+    "sluzby": "TEXT",
+    "hodiny": "REAL DEFAULT 0.0",
+    "miesto": "TEXT",
+    "krajina": "TEXT",
+    "datum_akcie": "TEXT",
+    "cas": "TEXT",
+    "cestovny_cas": "REAL",
+    "odchod": "TEXT",
+    "cena_sluzby": "REAL",
+    "cena_cestovne": "REAL",
+    "ubytovanie": "REAL",
+    "strava": "REAL",
+    "km": "REAL DEFAULT 0.0",
+    "stav": "TEXT DEFAULT 'ROZPRACOVANÉ'",
+    "poznamka": "TEXT",
+    "mena": "TEXT DEFAULT 'EUR'",
+    "celkova_suma": "REAL DEFAULT 0.0",
+    **NOVE_STLPCE_DOPYTOV,
+}
+
 POVOLENE_POLIA_FAKTURY = {
     "dopyt_id",
     "datum_generovania",
@@ -120,6 +142,63 @@ def _dopln_stlpce(conn: sqlite3.Connection, tabulka: str, stlpce: dict[str, str]
     for nazov, typ in stlpce.items():
         if nazov not in existujuce:
             conn.execute(f"ALTER TABLE {tabulka} ADD COLUMN {nazov} {typ}")
+
+
+def _zaisti_stlpce_dopytov(conn: sqlite3.Connection) -> set[str]:
+    """Doplní chýbajúce stĺpce dopyty bez mazania a bez prepisu existujúcich riadkov."""
+    existujuce = _existujuce_stlpce(conn, "dopyty")
+    if not existujuce:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS dopyty (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id TEXT UNIQUE,
+                thread_subject TEXT,
+                datum_vytvorenia TEXT,
+                odosielatel TEXT,
+                predmet TEXT,
+                text TEXT,
+                org TEXT,
+                sluzby TEXT,
+                hodiny REAL DEFAULT 0.0,
+                miesto TEXT,
+                krajina TEXT,
+                datum_akcie TEXT,
+                cas TEXT,
+                cestovny_cas REAL,
+                odchod TEXT,
+                cena_sluzby REAL,
+                cena_cestovne REAL,
+                ubytovanie REAL,
+                strava REAL,
+                km REAL DEFAULT 0.0,
+                stav TEXT DEFAULT 'ROZPRACOVANÉ',
+                poznamka TEXT,
+                mena TEXT DEFAULT 'EUR',
+                celkova_suma REAL DEFAULT 0.0
+            )
+            """
+        )
+    _dopln_stlpce(conn, "dopyty", OCAKAVANE_STLPCE_DOPYTOV)
+    return _existujuce_stlpce(conn, "dopyty")
+
+
+def _filtruj_polia_podla_schemy(polia: dict[str, Any], existujuce: set[str]) -> dict[str, Any]:
+    return {k: v for k, v in polia.items() if k in existujuce and k != "id"}
+
+
+def _sprava_operational_error_dopyty(
+    exc: sqlite3.OperationalError,
+    stlpce: list[str] | tuple[str, ...],
+    existujuce: set[str],
+) -> str:
+    pouzite = [str(s) for s in stlpce]
+    chybaju = sorted(s for s in pouzite if s not in existujuce)
+    return (
+        f"Zápis do tabuľky dopyty zlyhal: {exc}. "
+        f"Stĺpce v príkaze: {', '.join(pouzite) or 'žiadne'}. "
+        f"Chýbajúce v schéme: {', '.join(chybaju) if chybaju else 'žiadne'}."
+    )
 
 
 def normalizuj_menu(mena: Any, krajina: Any = "") -> str:
@@ -658,14 +737,23 @@ def vloz_dopyt(*args, **kwargs) -> int:
     if "km" in ciste:
         ciste["km"] = _bezpecne_cislo(ciste.get("km"), 0.0)
 
-    stlpce = ", ".join(ciste.keys())
-    zastupky = ", ".join("?" for _ in ciste)
     conn = get_connection()
     try:
-        cursor = conn.execute(
-            f"INSERT OR IGNORE INTO dopyty ({stlpce}) VALUES ({zastupky})",
-            tuple(ciste.values()),
-        )
+        existujuce = _zaisti_stlpce_dopytov(conn)
+        ciste = _filtruj_polia_podla_schemy(ciste, existujuce)
+        if not ciste:
+            return 0
+        stlpce = list(ciste.keys())
+        zastupky = ", ".join("?" for _ in stlpce)
+        try:
+            cursor = conn.execute(
+                f"INSERT OR IGNORE INTO dopyty ({', '.join(stlpce)}) VALUES ({zastupky})",
+                tuple(ciste.values()),
+            )
+        except sqlite3.OperationalError as exc:
+            raise sqlite3.OperationalError(
+                _sprava_operational_error_dopyty(exc, stlpce, existujuce)
+            ) from exc
         dopyt_id = int(cursor.lastrowid or 0)
         if dopyt_id == 0 and ciste.get("message_id"):
             riadok = conn.execute(
@@ -708,13 +796,23 @@ def aktualizuj_dopyt(dopyt_id: int, polia: dict) -> None:
         if ciselne_pole in ciste:
             ciste[ciselne_pole] = _bezpecne_cislo(ciste.get(ciselne_pole), 0.0)
 
-    priradenie = ", ".join(f"{k} = ?" for k in ciste)
     conn = get_connection()
     try:
-        conn.execute(
-            f"UPDATE dopyty SET {priradenie} WHERE id = ?",
-            (*ciste.values(), zaznam_id),
-        )
+        existujuce = _zaisti_stlpce_dopytov(conn)
+        ciste = _filtruj_polia_podla_schemy(ciste, existujuce)
+        if not ciste:
+            return
+        stlpce = list(ciste.keys())
+        priradenie = ", ".join(f"{k} = ?" for k in stlpce)
+        try:
+            conn.execute(
+                f"UPDATE dopyty SET {priradenie} WHERE id = ?",
+                (*ciste.values(), zaznam_id),
+            )
+        except sqlite3.OperationalError as exc:
+            raise sqlite3.OperationalError(
+                _sprava_operational_error_dopyty(exc, stlpce, existujuce)
+            ) from exc
         synchronizuj_knihu_jazd(conn)
         conn.commit()
     finally:
