@@ -1257,6 +1257,7 @@ _GMAIL_SECRETS_KLUCE = (
     "GMAIL_TOKEN_JSON",
     "ETIEN_GMAIL_TOKEN_JSON",
     "gmail",
+    "google_oauth",
 )
 
 
@@ -1292,8 +1293,11 @@ def _gmail_ma_secrets() -> bool:
 
 def _gmail_ma_token() -> bool:
     try:
-        from moduly.gmail_filter_modul import gmail_je_pripojeny
+        from moduly.gmail_filter_modul import gmail_je_pripojeny, gmail_stav_pripojenia
 
+        stav = gmail_stav_pripojenia()
+        if stav.get("stav") == "expirovany":
+            return False
         return bool(gmail_je_pripojeny())
     except Exception:
         return False
@@ -1323,14 +1327,46 @@ def _gmail_kontrola_s_timeoutom(timeout_s: float) -> dict[str, Any]:
 
 
 def _gmail_auto_kontrola() -> dict[str, Any]:
-    """Jednorazové ostré čítanie pri štarte. Bez tokenu nespúšťa sieť a nerobí rerun."""
-    ma_token = _gmail_ma_token()
-    ma_secrets = _gmail_ma_secrets()
-    if not ma_token:
-        return _gmail_prazdny_vysledok("Gmail nie je pripojený.")
-    if ma_token or ma_secrets:
+    """Jednorazové ostré čítanie po prvom vykreslení. Bez tokenu nespúšťa sieť."""
+    try:
+        from moduly.gmail_filter_modul import gmail_stav_pripojenia
+
+        stav = gmail_stav_pripojenia()
+    except Exception:
+        stav = {"pripojeny": False, "sprava": "Gmail nie je pripojený."}
+    if not stav.get("pripojeny"):
+        return _gmail_prazdny_vysledok(str(stav.get("sprava") or "Gmail nie je pripojený."))
+    if _gmail_ma_token() or _gmail_ma_secrets():
         return _gmail_kontrola_s_timeoutom(GMAIL_AUTO_TIMEOUT_S)
     return _gmail_prazdny_vysledok("Gmail nie je pripojený.")
+
+
+def _gmail_dokonci_uvodnu_kontrolu() -> None:
+    """Až po prvom vykreslení UI. Pri chybe alebo chýbajúcom tokene ticho preskočí."""
+    if not st.session_state.get("gmail_ui_pripravene"):
+        st.session_state["gmail_ui_pripravene"] = True
+        st.rerun()
+        return
+    if st.session_state.get("gmail_dry_run_nacitane"):
+        return
+    st.session_state["gmail_dry_run_nacitane"] = True
+    try:
+        with st.spinner("Prebieha kontrola e-mailov…"):
+            st.session_state["gmail_dry_run_vysledok"] = _gmail_auto_kontrola()
+    except Exception:
+        st.session_state["gmail_dry_run_vysledok"] = _gmail_prazdny_vysledok(
+            "Kontrola e-mailov sa nespustila."
+        )
+    gmail_vysledok = st.session_state.get("gmail_dry_run_vysledok")
+    if isinstance(gmail_vysledok, dict):
+        try:
+            from moduly.gmail_filter_modul import zapis_dopyty_z_vysledku
+
+            if gmail_vysledok.get("pripojeny") is not False:
+                zapis_dopyty_z_vysledku(gmail_vysledok)
+        except Exception:
+            pass
+    st.rerun()
 
 
 def _zobraz_blok_vynimky(dovody: list[str], kontext: str, uz_potvrdene: bool) -> bool:
@@ -3394,11 +3430,26 @@ elif "Systém & Diagnostika" in menu:
     st.header("🛠️ Systém & Diagnostika")
     st.caption("Radar, Sondár, Kalendár, samooprava a detailný Outbox ostávajú mimo bežného dispečingu.")
     try:
-        from moduly.gmail_filter_modul import GMAIL_QUERY
+        from moduly.gmail_filter_modul import GMAIL_QUERY, gmail_stav_pripojenia
 
         st.caption(f"Gmail filter: {GMAIL_QUERY}")
+        gmail_stav = gmail_stav_pripojenia()
+        st.caption(str(gmail_stav.get("sprava") or "Gmail nie je pripojený."))
+        with st.expander("Gmail pripojenie", expanded=not bool(gmail_stav.get("pripojeny"))):
+            st.caption(
+                "Streamlit Cloud / mobil: v Secrets nastavte kľúč `gmail_token` alebo `google_oauth` "
+                "(authorized-user JSON). Tajomstvá nepatria do git repozitára."
+            )
+            st.caption(
+                "Lokálne: použite `gmail_token.json` v koreni projektu. "
+                "Po doplnení tokenu stlačte na mostíku `Skontrolovať e-maily`."
+            )
+            if gmail_stav.get("zdroj") == "secrets":
+                st.caption("Zdroj tokenu: Streamlit secrets.")
+            elif gmail_stav.get("zdroj") == "subor":
+                st.caption("Zdroj tokenu: lokálny súbor.")
     except Exception:
-        pass
+        st.caption("Gmail nie je pripojený.")
     git_vetva = _nazov_git_vetvy()
     if git_vetva:
         st.caption(f"Git vetva: {git_vetva}")
@@ -3475,25 +3526,6 @@ elif "Veliteľský mostík" in menu:
         """,
         unsafe_allow_html=True,
     )
-
-    if not st.session_state.get("gmail_dry_run_nacitane"):
-        st.session_state["gmail_dry_run_nacitane"] = True
-        try:
-            with st.spinner("Prebieha kontrola e-mailov…"):
-                st.session_state["gmail_dry_run_vysledok"] = _gmail_auto_kontrola()
-        except Exception:
-            st.session_state["gmail_dry_run_vysledok"] = _gmail_prazdny_vysledok(
-                "Kontrola e-mailov sa nespustila."
-            )
-    gmail_vysledok = st.session_state.get("gmail_dry_run_vysledok")
-    if isinstance(gmail_vysledok, dict):
-        from moduly.gmail_filter_modul import zapis_dopyty_z_vysledku
-
-        try:
-            if gmail_vysledok.get("pripojeny") is not False:
-                zapis_dopyty_z_vysledku(gmail_vysledok)
-        except Exception:
-            pass
 
     @st.fragment(run_every="30s")
     def _sekcia_databazovy_dopyt() -> None:
@@ -4589,6 +4621,8 @@ elif "Veliteľský mostík" in menu:
                 odkaz = str(gcal_odsuhlasenie.get("htmlLink") or gcal_odsuhlasenie.get("url") or "").strip()
                 if odkaz:
                     st.markdown(f"[Otvoriť udalosť v kalendári]({odkaz})")
+
+    _gmail_dokonci_uvodnu_kontrolu()
 
 elif "Kniha jázd" in menu:
     st.header("🚗 Automatická Kniha jázd (SR & ČR)")

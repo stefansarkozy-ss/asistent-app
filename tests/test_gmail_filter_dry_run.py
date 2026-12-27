@@ -260,19 +260,28 @@ class GmailFilterDryRunTests(unittest.TestCase):
         self.assertIn("_gmail_auto_kontrola", zdroj)
         self.assertIn("vlakno.join", zdroj)
         self.assertIn('st.session_state["gmail_dry_run_nacitane"] = True', zdroj)
-        auto_idx = zdroj.find('if not st.session_state.get("gmail_dry_run_nacitane"):')
+        self.assertIn("gmail_ui_pripravene", zdroj)
+        self.assertIn("_gmail_dokonci_uvodnu_kontrolu", zdroj)
+        mostik_idx_gmail = zdroj.find('elif "Veliteľský mostík" in menu:')
+        formular_idx = zdroj.find('date_input("Dátum akcie"')
+        auto_volanie_idx = zdroj.find("_gmail_dokonci_uvodnu_kontrolu()", mostik_idx_gmail)
         tlacidlo_idx = zdroj.find("skontrolovat_emaily = st.button(")
-        self.assertGreater(auto_idx, 0)
-        self.assertGreater(tlacidlo_idx, auto_idx)
-        auto_blok = zdroj[auto_idx:tlacidlo_idx]
+        self.assertGreater(mostik_idx_gmail, 0)
+        self.assertGreater(tlacidlo_idx, mostik_idx_gmail)
+        self.assertGreater(formular_idx, tlacidlo_idx)
+        self.assertGreater(auto_volanie_idx, formular_idx)
+        auto_def_idx = zdroj.find("def _gmail_dokonci_uvodnu_kontrolu()")
+        auto_blok = zdroj[auto_def_idx:zdroj.find("def _zobraz_blok_vynimky")]
         self.assertIn("try:", auto_blok)
         self.assertIn("except Exception:", auto_blok)
         self.assertIn("st.spinner", auto_blok)
-        self.assertNotIn("st.rerun()", auto_blok)
         self.assertLess(
             auto_blok.find('st.session_state["gmail_dry_run_nacitane"] = True'),
             auto_blok.find("_gmail_auto_kontrola()"),
         )
+        self.assertIn("Gmail pripojenie", zdroj)
+        self.assertIn("gmail_token", zdroj)
+        self.assertIn("google_oauth", zdroj)
         with open(os.path.join(koren, "moduly", "gmail_filter_modul.py"), encoding="utf-8") as gmail_subor:
             gmail_zdroj = gmail_subor.read()
         self.assertIn("-label:Etien/Fakturacia", gmail_zdroj)

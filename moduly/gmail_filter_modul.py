@@ -31,6 +31,22 @@ CITLIVE_UPOZORNENIE = (
 )
 PRAZDNA_SCHRANKA = "V schránke nie je nový relevantný e-mail."
 GMAIL_NEPRIPOJENY = "Gmail nie je pripojený."
+GMAIL_TOKEN_EXPIROVANY = "Gmail token vypršal. Postup je v Systém & Diagnostika."
+_SECRETS_TOKEN_KLUCE = (
+    "gmail_token",
+    "GMAIL_TOKEN_JSON",
+    "ETIEN_GMAIL_TOKEN_JSON",
+    "gmail",
+    "google_oauth",
+)
+_SECRETS_CREDENTIALS_KLUCE = (
+    "google_oauth",
+    "gmail_credentials",
+    "GMAIL_CREDENTIALS_JSON",
+    "ETIEN_GMAIL_CREDENTIALS_JSON",
+    "credentials",
+    "gmail",
+)
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENV_PATH = os.path.join(BASE_DIR, ".env")
 
@@ -257,9 +273,81 @@ def _ma_gmail_scope(scopes: list[str]) -> bool:
     return False
 
 
-def je_platny_gmail_oauth_token(cesta: str, *, vyzaduj_gmail_scope: bool = True) -> bool:
-    """Overí authorized-user JSON. Calendar token.json bez Gmail scope neprejde."""
-    data = _nacitaj_json_subor(cesta)
+def _secrets_ako_dict(hodnota: Any) -> dict[str, Any] | None:
+    if isinstance(hodnota, dict):
+        return dict(hodnota)
+    if isinstance(hodnota, str):
+        text = hodnota.strip()
+        if not text:
+            return None
+        try:
+            data = json.loads(text)
+        except (TypeError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+    try:
+        data = dict(hodnota)
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _nacitaj_streamlit_secrets() -> Any:
+    try:
+        import streamlit as st
+
+        return st.secrets
+    except Exception:
+        return None
+
+
+def _secrets_polozka(kluce: tuple[str, ...]) -> Any:
+    tajomstva = _nacitaj_streamlit_secrets()
+    if tajomstva is None:
+        return None
+    for kluc in kluce:
+        try:
+            if kluc in tajomstva:
+                return tajomstva[kluc]
+        except Exception:
+            continue
+    return None
+
+
+def _token_z_hodnoty(hodnota: Any) -> dict[str, Any] | None:
+    data = _secrets_ako_dict(hodnota)
+    if not data:
+        return None
+    if data.get("refresh_token") or data.get("token"):
+        return data
+    for vnoreny in ("gmail_token", "token", "authorized_user", "google_oauth"):
+        vnorene = _secrets_ako_dict(data.get(vnoreny))
+        if vnorene and (vnorene.get("refresh_token") or vnorene.get("token")):
+            return vnorene
+    return None
+
+
+def _credentials_z_hodnoty(hodnota: Any) -> dict[str, Any] | None:
+    data = _secrets_ako_dict(hodnota)
+    if not data:
+        return None
+    if isinstance(data.get("installed"), dict) or isinstance(data.get("web"), dict):
+        return data
+    if data.get("client_id") and data.get("client_secret") and not (data.get("refresh_token") or data.get("token")):
+        return {"installed": {"client_id": data.get("client_id"), "client_secret": data.get("client_secret")}}
+    for vnoreny in ("credentials", "google_oauth", "installed", "web"):
+        vnorene = _secrets_ako_dict(data.get(vnoreny))
+        if not vnorene:
+            continue
+        if isinstance(vnorene.get("installed"), dict) or isinstance(vnorene.get("web"), dict):
+            return vnorene
+        if vnorene.get("client_id") and vnorene.get("client_secret"):
+            return {"installed": vnorene}
+    return None
+
+
+def je_platny_gmail_oauth_token_data(data: dict[str, Any] | None, *, vyzaduj_gmail_scope: bool = True) -> bool:
+    """Overí authorized-user JSON. Calendar token bez Gmail scope neprejde."""
     if not data:
         return False
     if not (data.get("refresh_token") or data.get("token")):
@@ -270,6 +358,44 @@ def je_platny_gmail_oauth_token(cesta: str, *, vyzaduj_gmail_scope: bool = True)
     if scopes:
         return False
     return not vyzaduj_gmail_scope
+
+
+def je_platny_gmail_oauth_token(cesta: str, *, vyzaduj_gmail_scope: bool = True) -> bool:
+    """Overí authorized-user JSON. Calendar token.json bez Gmail scope neprejde."""
+    return je_platny_gmail_oauth_token_data(
+        _nacitaj_json_subor(cesta),
+        vyzaduj_gmail_scope=vyzaduj_gmail_scope,
+    )
+
+
+def _secrets_hodnoty(kluce: tuple[str, ...]) -> list[Any]:
+    tajomstva = _nacitaj_streamlit_secrets()
+    if tajomstva is None:
+        return []
+    hodnoty: list[Any] = []
+    for kluc in kluce:
+        try:
+            if kluc in tajomstva:
+                hodnoty.append(tajomstva[kluc])
+        except Exception:
+            continue
+    return hodnoty
+
+
+def gmail_token_zo_secrets() -> dict[str, Any] | None:
+    for hodnota in _secrets_hodnoty(_SECRETS_TOKEN_KLUCE):
+        data = _token_z_hodnoty(hodnota)
+        if je_platny_gmail_oauth_token_data(data, vyzaduj_gmail_scope=False):
+            return data
+    return None
+
+
+def gmail_credentials_zo_secrets() -> dict[str, Any] | None:
+    for hodnota in _secrets_hodnoty(_SECRETS_CREDENTIALS_KLUCE):
+        data = _credentials_z_hodnoty(hodnota)
+        if data:
+            return data
+    return None
 
 
 def je_platny_oauth_klient(cesta: str) -> bool:
@@ -345,8 +471,76 @@ def najdi_gmail_credentials() -> str:
     return ""
 
 
+def nacitaj_gmail_token_data() -> dict[str, Any] | None:
+    """Najprv st.secrets, potom lokálne súbory. Tajomstvá sa nezapisujú na disk."""
+    secrets_data = gmail_token_zo_secrets()
+    if secrets_data:
+        return secrets_data
+    cesta = najdi_gmail_token()
+    return _nacitaj_json_subor(cesta) if cesta else None
+
+
+def nacitaj_gmail_credentials_data() -> dict[str, Any] | None:
+    secrets_data = gmail_credentials_zo_secrets()
+    if secrets_data:
+        return secrets_data
+    cesta = najdi_gmail_credentials()
+    return _nacitaj_json_subor(cesta) if cesta else None
+
+
 def gmail_je_pripojeny() -> bool:
-    return bool(najdi_gmail_token())
+    return bool(nacitaj_gmail_token_data())
+
+
+def gmail_stav_pripojenia() -> dict[str, Any]:
+    """Stručný stav bez tajomstiev. Vhodné pre UI a diagnostiku."""
+    data = nacitaj_gmail_token_data()
+    if not data:
+        return {
+            "pripojeny": False,
+            "zdroj": "",
+            "stav": "chyba",
+            "sprava": GMAIL_NEPRIPOJENY,
+        }
+    zdroj = "secrets" if gmail_token_zo_secrets() else "subor"
+    expiry = str(data.get("expiry") or "").strip()
+    if expiry and not data.get("refresh_token"):
+        try:
+            from datetime import datetime, timezone
+
+            koniec = datetime.fromisoformat(expiry.replace("Z", "+00:00"))
+            if koniec.tzinfo is None:
+                koniec = koniec.replace(tzinfo=timezone.utc)
+            if koniec <= datetime.now(timezone.utc):
+                return {
+                    "pripojeny": False,
+                    "zdroj": zdroj,
+                    "stav": "expirovany",
+                    "sprava": GMAIL_TOKEN_EXPIROVANY,
+                }
+        except Exception:
+            pass
+    return {
+        "pripojeny": True,
+        "zdroj": zdroj,
+        "stav": "ok",
+        "sprava": "Gmail je pripojený.",
+    }
+
+
+def _je_gmail_auth_chyba(chyba: BaseException) -> bool:
+    text = str(chyba or "").lower()
+    return any(
+        vzor in text
+        for vzor in (
+            "invalid_grant",
+            "expired",
+            "unauthorized",
+            "invalid credentials",
+            "token has been expired",
+            "refresh",
+        )
+    )
 
 
 def _hash_id(hodnota: Any) -> str:
@@ -708,13 +902,19 @@ def skontroluj_schranku(
     """Načíta inbox podľa jednej záložky. Štítok sa neprideľuje a e-mail sa neodosiela."""
     dry = dry_run is True
     if klient is None:
-        if not gmail_je_pripojeny():
-            return _prazdny_vysledok(GMAIL_NEPRIPOJENY, pripojeny=False, dry_run=dry)
+        stav = gmail_stav_pripojenia()
+        if not stav.get("pripojeny"):
+            return _prazdny_vysledok(str(stav.get("sprava") or GMAIL_NEPRIPOJENY), pripojeny=False, dry_run=dry)
         try:
             klient = LiveGmailKlient()
-        except Exception:
-            return _prazdny_vysledok(GMAIL_NEPRIPOJENY, pripojeny=False, dry_run=dry)
-    najdene = klient.vyhladaj(GMAIL_QUERY)
+        except Exception as chyba:
+            sprava = GMAIL_TOKEN_EXPIROVANY if _je_gmail_auth_chyba(chyba) else GMAIL_NEPRIPOJENY
+            return _prazdny_vysledok(sprava, pripojeny=False, dry_run=dry)
+    try:
+        najdene = klient.vyhladaj(GMAIL_QUERY)
+    except Exception as chyba:
+        sprava = GMAIL_TOKEN_EXPIROVANY if _je_gmail_auth_chyba(chyba) else "Kontrola e-mailov sa nespustila."
+        return _prazdny_vysledok(sprava, pripojeny=False, dry_run=dry)
     vlakna: list[dict[str, Any]] = []
     citlive: list[dict[str, Any]] = []
     mimo_dopytov: list[dict[str, Any]] = []
@@ -914,13 +1114,12 @@ def _zostav_gmail_service() -> Any:
     from google.oauth2.credentials import Credentials
     from googleapiclient.discovery import build
 
-    token_path = najdi_gmail_token()
-    if not token_path:
+    token_data = nacitaj_gmail_token_data()
+    if not token_data:
         raise RuntimeError(GMAIL_NEPRIPOJENY)
-    token_data = _nacitaj_json_subor(token_path) or {}
+    token_data = dict(token_data)
     if not token_data.get("client_id") or not token_data.get("client_secret"):
-        klient_cesta = najdi_gmail_credentials()
-        klient = _nacitaj_json_subor(klient_cesta) if klient_cesta else None
+        klient = nacitaj_gmail_credentials_data()
         blok = None
         if isinstance(klient, dict):
             if isinstance(klient.get("installed"), dict):
@@ -928,18 +1127,22 @@ def _zostav_gmail_service() -> Any:
             elif isinstance(klient.get("web"), dict):
                 blok = klient.get("web")
         if isinstance(blok, dict):
-            token_data = dict(token_data)
             token_data.setdefault("client_id", blok.get("client_id"))
             token_data.setdefault("client_secret", blok.get("client_secret"))
             token_data.setdefault("token_uri", blok.get("token_uri") or "https://oauth2.googleapis.com/token")
-            creds = Credentials.from_authorized_user_info(token_data)
-        else:
-            creds = Credentials.from_authorized_user_file(token_path)
-    else:
-        creds = Credentials.from_authorized_user_file(token_path)
+    creds = Credentials.from_authorized_user_info(token_data)
     scopes = [str(s) for s in (getattr(creds, "scopes", None) or [])]
     if scopes and not _ma_gmail_scope(scopes):
         raise RuntimeError(GMAIL_NEPRIPOJENY)
+    if getattr(creds, "expired", False):
+        if not getattr(creds, "refresh_token", None):
+            raise RuntimeError(GMAIL_TOKEN_EXPIROVANY)
+        try:
+            from google.auth.transport.requests import Request
+
+            creds.refresh(Request())
+        except Exception as chyba:
+            raise RuntimeError(GMAIL_TOKEN_EXPIROVANY) from chyba
     return build("gmail", "v1", credentials=creds, cache_discovery=False)
 
 

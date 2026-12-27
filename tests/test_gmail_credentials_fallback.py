@@ -11,9 +11,12 @@ from moduly.gmail_filter_modul import (
     GMAIL_NEPRIPOJENY,
     gmail_credentials_cesty,
     gmail_je_pripojeny,
+    gmail_stav_pripojenia,
     gmail_token_cesty,
+    gmail_token_zo_secrets,
     najdi_gmail_credentials,
     najdi_gmail_token,
+    nacitaj_gmail_token_data,
     skontroluj_schranku,
 )
 
@@ -70,8 +73,14 @@ class GmailCredentialsFallbackTests(unittest.TestCase):
         )
         self._base_patch.start()
         self._env_path_patch.start()
+        self._secrets_patch = patch(
+            "moduly.gmail_filter_modul._nacitaj_streamlit_secrets",
+            return_value={},
+        )
+        self._secrets_patch.start()
 
     def tearDown(self) -> None:
+        self._secrets_patch.stop()
         self._env_path_patch.stop()
         self._base_patch.stop()
         self._env_patch.stop()
@@ -148,6 +157,35 @@ class GmailCredentialsFallbackTests(unittest.TestCase):
             os.path.join(self.base, "gmail_token.json"),
             [c for c in gmail_token_cesty() if c.endswith("custom_gmail_token.json")],
         )
+
+    def test_secrets_maju_prednost_pred_suborom(self) -> None:
+        _zapis_json(os.path.join(self.base, "gmail_token.json"), _gmail_token())
+        secrets_token = _gmail_token()
+        secrets_token["token"] = "secrets-token"
+        with patch(
+            "moduly.gmail_filter_modul._nacitaj_streamlit_secrets",
+            return_value={"gmail_token": secrets_token},
+        ):
+            data = nacitaj_gmail_token_data()
+            self.assertIsInstance(data, dict)
+            self.assertEqual((data or {}).get("token"), "secrets-token")
+            self.assertEqual((gmail_token_zo_secrets() or {}).get("token"), "secrets-token")
+            self.assertTrue(gmail_je_pripojeny())
+            stav = gmail_stav_pripojenia()
+            self.assertTrue(stav.get("pripojeny"))
+            self.assertEqual(stav.get("zdroj"), "secrets")
+            self.assertNotIn("secrets-token", str(stav))
+
+    def test_google_oauth_secrets_stacia_bez_suboru(self) -> None:
+        with patch(
+            "moduly.gmail_filter_modul._nacitaj_streamlit_secrets",
+            return_value={"google_oauth": _gmail_token()},
+        ):
+            self.assertTrue(gmail_je_pripojeny())
+            self.assertEqual(najdi_gmail_token(), "")
+            stav = gmail_stav_pripojenia()
+            self.assertEqual(stav.get("zdroj"), "secrets")
+            self.assertNotIn("refresh_token", str(stav.get("sprava") or ""))
 
 
 if __name__ == "__main__":
