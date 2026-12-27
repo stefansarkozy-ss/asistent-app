@@ -5,12 +5,14 @@ import json
 import os
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from moduly.gmail_filter_modul import (
     GMAIL_NEPRIPOJENY,
+    GMAIL_TOKEN_EXPIROVANY,
     gmail_credentials_cesty,
     gmail_je_pripojeny,
+    gmail_secrets_hladane_kluce,
     gmail_stav_pripojenia,
     gmail_token_cesty,
     gmail_token_zo_secrets,
@@ -18,6 +20,9 @@ from moduly.gmail_filter_modul import (
     najdi_gmail_token,
     nacitaj_gmail_token_data,
     skontroluj_schranku,
+    _GMAIL_CREDS_PAMAT,
+    _obnov_gmail_credentials_v_pamati,
+    _zostav_gmail_service,
 )
 
 
@@ -78,8 +83,10 @@ class GmailCredentialsFallbackTests(unittest.TestCase):
             return_value={},
         )
         self._secrets_patch.start()
+        _GMAIL_CREDS_PAMAT.clear()
 
     def tearDown(self) -> None:
+        _GMAIL_CREDS_PAMAT.clear()
         self._secrets_patch.stop()
         self._env_path_patch.stop()
         self._base_patch.stop()
@@ -186,6 +193,126 @@ class GmailCredentialsFallbackTests(unittest.TestCase):
             stav = gmail_stav_pripojenia()
             self.assertEqual(stav.get("zdroj"), "secrets")
             self.assertNotIn("refresh_token", str(stav.get("sprava") or ""))
+
+    def test_secrets_kluce_su_presne(self) -> None:
+        kluce = gmail_secrets_hladane_kluce()
+        self.assertEqual(
+            kluce.get("token"),
+            (
+                "gmail_token",
+                "GMAIL_TOKEN_JSON",
+                "ETIEN_GMAIL_TOKEN_JSON",
+                "gmail",
+                "google_oauth",
+            ),
+        )
+        self.assertEqual(
+            kluce.get("credentials"),
+            (
+                "google_oauth",
+                "gmail_credentials",
+                "GMAIL_CREDENTIALS_JSON",
+                "ETIEN_GMAIL_CREDENTIALS_JSON",
+                "credentials",
+                "gmail",
+            ),
+        )
+
+    def test_kazdy_token_kluc_zo_secrets_staci(self) -> None:
+        for kluc in gmail_secrets_hladane_kluce()["token"]:
+            with patch(
+                "moduly.gmail_filter_modul._nacitaj_streamlit_secrets",
+                return_value={kluc: _gmail_token()},
+            ):
+                self.assertTrue(gmail_je_pripojeny(), kluc)
+                self.assertEqual(gmail_stav_pripojenia().get("zdroj"), "secrets")
+
+    def test_expirovany_token_s_refresh_ostava_pripojeny(self) -> None:
+        token = _gmail_token()
+        token["expiry"] = "2020-01-01T00:00:00Z"
+        with patch(
+            "moduly.gmail_filter_modul._nacitaj_streamlit_secrets",
+            return_value={"gmail_token": token},
+        ):
+            stav = gmail_stav_pripojenia()
+            self.assertTrue(stav.get("pripojeny"))
+            self.assertEqual(stav.get("stav"), "ok")
+            self.assertNotIn("refresh_token", str(stav))
+
+    def test_expirovany_token_bez_refresh_hlasi_stav(self) -> None:
+        token = _gmail_token()
+        token["expiry"] = "2020-01-01T00:00:00Z"
+        token.pop("refresh_token", None)
+        with patch(
+            "moduly.gmail_filter_modul._nacitaj_streamlit_secrets",
+            return_value={"gmail_token": token},
+        ):
+            stav = gmail_stav_pripojenia()
+            self.assertFalse(stav.get("pripojeny"))
+            self.assertEqual(stav.get("stav"), "expirovany")
+            self.assertEqual(stav.get("sprava"), GMAIL_TOKEN_EXPIROVANY)
+            vysledok = skontroluj_schranku(dry_run=True)
+            self.assertFalse(vysledok.get("pripojeny"))
+            self.assertEqual(vysledok.get("sprava"), GMAIL_TOKEN_EXPIROVANY)
+            self.assertFalse(vysledok.get("odoslane"))
+
+    def test_tichy_refresh_nezapisuje_token_subory(self) -> None:
+        token = _gmail_token()
+        token["expiry"] = "2020-01-01T00:00:00Z"
+        koren = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        chranene = [
+            os.path.join(koren, "token.json"),
+            os.path.join(koren, "gmail_token.json"),
+            os.path.join(koren, ".env"),
+            os.path.join(koren, "asistent.db"),
+        ]
+        pred = {
+            cesta: (os.path.getmtime(cesta), os.path.getsize(cesta))
+            for cesta in chranene
+            if os.path.isfile(cesta)
+        }
+        creds = MagicMock()
+        creds.valid = False
+        creds.expired = True
+        creds.refresh_token = "y"
+        creds.token = None
+        creds.scopes = ["https://www.googleapis.com/auth/gmail.readonly"]
+
+        def _refresh(_request) -> None:
+            creds.valid = True
+            creds.expired = False
+            creds.token = "nove"
+
+        creds.refresh.side_effect = _refresh
+        with patch(
+            "moduly.gmail_filter_modul._nacitaj_streamlit_secrets",
+            return_value={"gmail_token": token},
+        ), patch(
+            "google.oauth2.credentials.Credentials.from_authorized_user_info",
+            return_value=creds,
+        ), patch(
+            "googleapiclient.discovery.build",
+            return_value=MagicMock(),
+        ):
+            sluzba = _zostav_gmail_service()
+            self.assertIsNotNone(sluzba)
+            creds.refresh.assert_called()
+        po = {
+            cesta: (os.path.getmtime(cesta), os.path.getsize(cesta))
+            for cesta in chranene
+            if os.path.isfile(cesta)
+        }
+        self.assertEqual(pred, po)
+
+    def test_refresh_bez_refresh_token_nepadne_von(self) -> None:
+        creds = MagicMock()
+        creds.valid = False
+        creds.expired = True
+        creds.refresh_token = None
+        with self.assertRaises(RuntimeError) as ctx:
+            _obnov_gmail_credentials_v_pamati(creds)
+        self.assertEqual(str(ctx.exception), GMAIL_TOKEN_EXPIROVANY)
+        creds.refresh.assert_not_called()
 
 
 if __name__ == "__main__":

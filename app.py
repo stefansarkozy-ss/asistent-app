@@ -1252,13 +1252,6 @@ def _over_prekrytie_terminu(datum: Any, miesto: str, krajina: str, zaciatok: str
 
 GMAIL_AUTO_TIMEOUT_S = 6.0
 GMAIL_RUCNE_TIMEOUT_S = 8.0
-_GMAIL_SECRETS_KLUCE = (
-    "gmail_token",
-    "GMAIL_TOKEN_JSON",
-    "ETIEN_GMAIL_TOKEN_JSON",
-    "gmail",
-    "google_oauth",
-)
 
 
 def _gmail_prazdny_vysledok(sprava: str) -> dict[str, Any]:
@@ -1280,9 +1273,12 @@ def _gmail_prazdny_vysledok(sprava: str) -> dict[str, Any]:
 def _gmail_ma_secrets() -> bool:
     try:
         tajomstva = st.secrets
+        from moduly.gmail_filter_modul import gmail_secrets_hladane_kluce
+
+        kluce = gmail_secrets_hladane_kluce().get("token") or ()
     except Exception:
         return False
-    for kluc in _GMAIL_SECRETS_KLUCE:
+    for kluc in kluce:
         try:
             if kluc in tajomstva:
                 return True
@@ -3430,15 +3426,28 @@ elif "Systém & Diagnostika" in menu:
     st.header("🛠️ Systém & Diagnostika")
     st.caption("Radar, Sondár, Kalendár, samooprava a detailný Outbox ostávajú mimo bežného dispečingu.")
     try:
-        from moduly.gmail_filter_modul import GMAIL_QUERY, gmail_stav_pripojenia
+        from moduly.gmail_filter_modul import (
+            GMAIL_QUERY,
+            gmail_secrets_hladane_kluce,
+            gmail_stav_pripojenia,
+        )
 
         st.caption(f"Gmail filter: {GMAIL_QUERY}")
         gmail_stav = gmail_stav_pripojenia()
         st.caption(str(gmail_stav.get("sprava") or "Gmail nie je pripojený."))
         with st.expander("Gmail pripojenie", expanded=not bool(gmail_stav.get("pripojeny"))):
+            secrets_kluce = gmail_secrets_hladane_kluce()
+            token_kluce = ", ".join(f"`{kluc}`" for kluc in secrets_kluce.get("token") or ())
+            creds_kluce = ", ".join(f"`{kluc}`" for kluc in secrets_kluce.get("credentials") or ())
             st.caption(
-                "Streamlit Cloud / mobil: v Secrets nastavte kľúč `gmail_token` alebo `google_oauth` "
-                "(authorized-user JSON). Tajomstvá nepatria do git repozitára."
+                "Streamlit Cloud / mobil: token v Secrets hľadá kľúče "
+                f"{token_kluce} (authorized-user JSON alebo vnorený token). "
+                f"OAuth klienta hľadá kľúče {creds_kluce}. "
+                "Tajomstvá nepatria do git repozitára."
+            )
+            st.caption(
+                "Ak access token vyprší, aplikácia ho ticho obnoví cez `refresh_token` v pamäti. "
+                "Súbory `token.json` a `gmail_token.json` sa pri tom nemenia."
             )
             st.caption(
                 "Lokálne: použite `gmail_token.json` v koreni projektu. "

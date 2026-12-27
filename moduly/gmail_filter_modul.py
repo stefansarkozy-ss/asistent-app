@@ -32,6 +32,7 @@ CITLIVE_UPOZORNENIE = (
 PRAZDNA_SCHRANKA = "V schránke nie je nový relevantný e-mail."
 GMAIL_NEPRIPOJENY = "Gmail nie je pripojený."
 GMAIL_TOKEN_EXPIROVANY = "Gmail token vypršal. Postup je v Systém & Diagnostika."
+GMAIL_TOKEN_URI = "https://oauth2.googleapis.com/token"
 _SECRETS_TOKEN_KLUCE = (
     "gmail_token",
     "GMAIL_TOKEN_JSON",
@@ -47,6 +48,7 @@ _SECRETS_CREDENTIALS_KLUCE = (
     "credentials",
     "gmail",
 )
+_GMAIL_CREDS_PAMAT: dict[str, Any] = {}
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENV_PATH = os.path.join(BASE_DIR, ".env")
 
@@ -273,9 +275,19 @@ def _ma_gmail_scope(scopes: list[str]) -> bool:
     return False
 
 
+def gmail_secrets_hladane_kluce() -> dict[str, tuple[str, ...]]:
+    """Presné kľúče, ktoré Gmail hľadá v st.secrets. Bez hodnôt tajomstiev."""
+    return {
+        "token": _SECRETS_TOKEN_KLUCE,
+        "credentials": _SECRETS_CREDENTIALS_KLUCE,
+    }
+
+
 def _secrets_ako_dict(hodnota: Any) -> dict[str, Any] | None:
+    if hodnota is None:
+        return None
     if isinstance(hodnota, dict):
-        return dict(hodnota)
+        return {str(kluc): hodnota[kluc] for kluc in hodnota}
     if isinstance(hodnota, str):
         text = hodnota.strip()
         if not text:
@@ -289,7 +301,9 @@ def _secrets_ako_dict(hodnota: Any) -> dict[str, Any] | None:
         data = dict(hodnota)
     except Exception:
         return None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return None
+    return {str(kluc): data[kluc] for kluc in data}
 
 
 def _nacitaj_streamlit_secrets() -> Any:
@@ -492,6 +506,26 @@ def gmail_je_pripojeny() -> bool:
     return bool(nacitaj_gmail_token_data())
 
 
+def _expiry_uz_preslo(data: dict[str, Any] | None) -> bool:
+    expiry = (data or {}).get("expiry")
+    if expiry is None or expiry == "":
+        return False
+    try:
+        from datetime import datetime, timezone
+
+        if hasattr(expiry, "isoformat") and not isinstance(expiry, str):
+            koniec = expiry
+            if getattr(koniec, "tzinfo", None) is None:
+                koniec = koniec.replace(tzinfo=timezone.utc)
+        else:
+            koniec = datetime.fromisoformat(str(expiry).strip().replace("Z", "+00:00"))
+            if koniec.tzinfo is None:
+                koniec = koniec.replace(tzinfo=timezone.utc)
+        return koniec <= datetime.now(timezone.utc)
+    except Exception:
+        return False
+
+
 def gmail_stav_pripojenia() -> dict[str, Any]:
     """Stručný stav bez tajomstiev. Vhodné pre UI a diagnostiku."""
     data = nacitaj_gmail_token_data()
@@ -503,23 +537,13 @@ def gmail_stav_pripojenia() -> dict[str, Any]:
             "sprava": GMAIL_NEPRIPOJENY,
         }
     zdroj = "secrets" if gmail_token_zo_secrets() else "subor"
-    expiry = str(data.get("expiry") or "").strip()
-    if expiry and not data.get("refresh_token"):
-        try:
-            from datetime import datetime, timezone
-
-            koniec = datetime.fromisoformat(expiry.replace("Z", "+00:00"))
-            if koniec.tzinfo is None:
-                koniec = koniec.replace(tzinfo=timezone.utc)
-            if koniec <= datetime.now(timezone.utc):
-                return {
-                    "pripojeny": False,
-                    "zdroj": zdroj,
-                    "stav": "expirovany",
-                    "sprava": GMAIL_TOKEN_EXPIROVANY,
-                }
-        except Exception:
-            pass
+    if _expiry_uz_preslo(data) and not data.get("refresh_token"):
+        return {
+            "pripojeny": False,
+            "zdroj": zdroj,
+            "stav": "expirovany",
+            "sprava": GMAIL_TOKEN_EXPIROVANY,
+        }
     return {
         "pripojeny": True,
         "zdroj": zdroj,
@@ -1061,64 +1085,87 @@ class LiveGmailKlient:
     def __init__(self) -> None:
         self._service = _zostav_gmail_service()
 
+    def _s_tichym_refreshom(self, akcia):
+        try:
+            return akcia(self._service)
+        except Exception as chyba:
+            if not _je_gmail_auth_chyba(chyba):
+                raise
+            self._service = _zostav_gmail_service(vynutit_obnovu=True)
+            return akcia(self._service)
+
     def vyhladaj(self, query: str) -> list[dict[str, Any]]:
         if query != GMAIL_QUERY:
             raise ValueError("Gmail filter musí ostať in:inbox -label:Etien/Spracované s vylúčením šumu.")
-        odpoved = (
-            self._service.users()
-            .messages()
-            .list(userId="me", q=GMAIL_QUERY, maxResults=20)
-            .execute()
-        )
-        vysledok: list[dict[str, Any]] = []
-        for polozka in odpoved.get("messages") or []:
-            msg_id = _bezpecny_text((polozka or {}).get("id"))
-            if not msg_id:
-                continue
-            raw = (
-                self._service.users()
+
+        def _beh(service: Any) -> list[dict[str, Any]]:
+            odpoved = (
+                service.users()
                 .messages()
-                .get(userId="me", id=msg_id, format="full")
+                .list(userId="me", q=GMAIL_QUERY, maxResults=20)
                 .execute()
             )
-            vysledok.append(_rozbal_gmail_spravu(raw))
-        return vysledok
+            vysledok: list[dict[str, Any]] = []
+            for polozka in odpoved.get("messages") or []:
+                msg_id = _bezpecny_text((polozka or {}).get("id"))
+                if not msg_id:
+                    continue
+                raw = (
+                    service.users()
+                    .messages()
+                    .get(userId="me", id=msg_id, format="full")
+                    .execute()
+                )
+                vysledok.append(_rozbal_gmail_spravu(raw))
+            return vysledok
+
+        return self._s_tichym_refreshom(_beh)
 
     def zoznam_stitkov(self) -> list[str]:
-        odpoved = self._service.users().labels().list(userId="me").execute()
-        return [_bezpecny_text(s.get("name")) for s in (odpoved.get("labels") or []) if isinstance(s, dict)]
+        def _beh(service: Any) -> list[str]:
+            odpoved = service.users().labels().list(userId="me").execute()
+            return [
+                _bezpecny_text(s.get("name"))
+                for s in (odpoved.get("labels") or [])
+                if isinstance(s, dict)
+            ]
+
+        return self._s_tichym_refreshom(_beh)
 
     def vytvor_stitok(self, nazov: str) -> None:
-        self._service.users().labels().create(
-            userId="me",
-            body={"name": nazov, "labelListVisibility": "labelShow", "messageListVisibility": "show"},
-        ).execute()
+        def _beh(service: Any) -> None:
+            service.users().labels().create(
+                userId="me",
+                body={"name": nazov, "labelListVisibility": "labelShow", "messageListVisibility": "show"},
+            ).execute()
+
+        self._s_tichym_refreshom(_beh)
 
     def pridaj_stitok(self, message_id: str, nazov: str) -> None:
-        labels = self._service.users().labels().list(userId="me").execute()
-        label_id = ""
-        for stitok in labels.get("labels") or []:
-            if isinstance(stitok, dict) and _bezpecny_text(stitok.get("name")) == nazov:
-                label_id = _bezpecny_text(stitok.get("id"))
-                break
-        if not label_id:
-            raise RuntimeError("Štítok Etien/Spracované sa nepodarilo nájsť.")
-        self._service.users().messages().modify(
-            userId="me",
-            id=message_id,
-            body={"addLabelIds": [label_id]},
-        ).execute()
+        def _beh(service: Any) -> None:
+            labels = service.users().labels().list(userId="me").execute()
+            label_id = ""
+            for stitok in labels.get("labels") or []:
+                if isinstance(stitok, dict) and _bezpecny_text(stitok.get("name")) == nazov:
+                    label_id = _bezpecny_text(stitok.get("id"))
+                    break
+            if not label_id:
+                raise RuntimeError("Štítok Etien/Spracované sa nepodarilo nájsť.")
+            service.users().messages().modify(
+                userId="me",
+                id=message_id,
+                body={"addLabelIds": [label_id]},
+            ).execute()
+
+        self._s_tichym_refreshom(_beh)
 
 
-def _zostav_gmail_service() -> Any:
-    from google.oauth2.credentials import Credentials
-    from googleapiclient.discovery import build
-
-    token_data = nacitaj_gmail_token_data()
-    if not token_data:
-        raise RuntimeError(GMAIL_NEPRIPOJENY)
-    token_data = dict(token_data)
-    if not token_data.get("client_id") or not token_data.get("client_secret"):
+def _dopln_klienta_do_tokenu(token_data: dict[str, Any]) -> dict[str, Any]:
+    data = dict(token_data)
+    expiry = data.get("expiry")
+    if hasattr(expiry, "isoformat") and not isinstance(expiry, str):
+        data["expiry"] = expiry.isoformat()
+    if not data.get("client_id") or not data.get("client_secret"):
         klient = nacitaj_gmail_credentials_data()
         blok = None
         if isinstance(klient, dict):
@@ -1127,22 +1174,59 @@ def _zostav_gmail_service() -> Any:
             elif isinstance(klient.get("web"), dict):
                 blok = klient.get("web")
         if isinstance(blok, dict):
-            token_data.setdefault("client_id", blok.get("client_id"))
-            token_data.setdefault("client_secret", blok.get("client_secret"))
-            token_data.setdefault("token_uri", blok.get("token_uri") or "https://oauth2.googleapis.com/token")
-    creds = Credentials.from_authorized_user_info(token_data)
-    scopes = [str(s) for s in (getattr(creds, "scopes", None) or [])]
+            data.setdefault("client_id", blok.get("client_id"))
+            data.setdefault("client_secret", blok.get("client_secret"))
+            data.setdefault("token_uri", blok.get("token_uri") or GMAIL_TOKEN_URI)
+    data.setdefault("token_uri", GMAIL_TOKEN_URI)
+    return data
+
+
+def _gmail_creds_odtlacok(token_data: dict[str, Any]) -> str:
+    zaklad = "|".join(
+        [
+            str(token_data.get("refresh_token") or ""),
+            str(token_data.get("client_id") or ""),
+            str(token_data.get("token_uri") or ""),
+        ]
+    )
+    return hashlib.sha256(zaklad.encode("utf-8")).hexdigest()
+
+
+def _obnov_gmail_credentials_v_pamati(creds: Any, *, vynutit: bool = False) -> Any:
+    """Obnoví access token cez refresh_token. Nič nezapisuje na disk."""
+    platne = bool(getattr(creds, "valid", False)) and not bool(getattr(creds, "expired", False))
+    if platne and not vynutit:
+        return creds
+    if not getattr(creds, "refresh_token", None):
+        raise RuntimeError(GMAIL_TOKEN_EXPIROVANY)
+    try:
+        from google.auth.transport.requests import Request
+
+        creds.refresh(Request())
+    except Exception as chyba:
+        raise RuntimeError(GMAIL_TOKEN_EXPIROVANY) from chyba
+    if not getattr(creds, "token", None):
+        raise RuntimeError(GMAIL_TOKEN_EXPIROVANY)
+    return creds
+
+
+def _zostav_gmail_service(*, vynutit_obnovu: bool = False) -> Any:
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.discovery import build
+
+    token_data = nacitaj_gmail_token_data()
+    if not token_data:
+        raise RuntimeError(GMAIL_NEPRIPOJENY)
+    token_data = _dopln_klienta_do_tokenu(token_data)
+    odtlacok = _gmail_creds_odtlacok(token_data)
+    creds = None if vynutit_obnovu else _GMAIL_CREDS_PAMAT.get(odtlacok)
+    if creds is None:
+        creds = Credentials.from_authorized_user_info(token_data)
+    scopes = [str(s) for s in (getattr(creds, "scopes", None) or [])] or _token_scopes(token_data)
     if scopes and not _ma_gmail_scope(scopes):
         raise RuntimeError(GMAIL_NEPRIPOJENY)
-    if getattr(creds, "expired", False):
-        if not getattr(creds, "refresh_token", None):
-            raise RuntimeError(GMAIL_TOKEN_EXPIROVANY)
-        try:
-            from google.auth.transport.requests import Request
-
-            creds.refresh(Request())
-        except Exception as chyba:
-            raise RuntimeError(GMAIL_TOKEN_EXPIROVANY) from chyba
+    creds = _obnov_gmail_credentials_v_pamati(creds, vynutit=vynutit_obnovu)
+    _GMAIL_CREDS_PAMAT[odtlacok] = creds
     return build("gmail", "v1", credentials=creds, cache_discovery=False)
 
 

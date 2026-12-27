@@ -280,13 +280,20 @@ class GmailFilterDryRunTests(unittest.TestCase):
             auto_blok.find("_gmail_auto_kontrola()"),
         )
         self.assertIn("Gmail pripojenie", zdroj)
-        self.assertIn("gmail_token", zdroj)
-        self.assertIn("google_oauth", zdroj)
+        self.assertIn("gmail_secrets_hladane_kluce", zdroj)
+        self.assertIn("refresh_token", zdroj)
         with open(os.path.join(koren, "moduly", "gmail_filter_modul.py"), encoding="utf-8") as gmail_subor:
             gmail_zdroj = gmail_subor.read()
         self.assertIn("-label:Etien/Fakturacia", gmail_zdroj)
         self.assertIn("Etien/Spracované", gmail_zdroj)
         self.assertIn("Etien/Citlive", gmail_zdroj)
+        self.assertIn('"gmail_token"', gmail_zdroj)
+        self.assertIn('"google_oauth"', gmail_zdroj)
+        self.assertIn('"GMAIL_TOKEN_JSON"', gmail_zdroj)
+        self.assertIn('"ETIEN_GMAIL_TOKEN_JSON"', gmail_zdroj)
+        self.assertIn('"gmail_credentials"', gmail_zdroj)
+        self.assertIn("_obnov_gmail_credentials_v_pamati", gmail_zdroj)
+        self.assertNotIn("creds.to_json()", gmail_zdroj)
 
 
 if __name__ == "__main__":
