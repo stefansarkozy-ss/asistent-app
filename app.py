@@ -57,6 +57,9 @@ from pravidla import (
     ako_datum,
     bez_diakritiky,
     najdi_datum_v_texte,
+    km_efektivne,
+    km_tam_jednosmerne,
+    km_zo_stareho_zaznamu,
     najdi_trasu,
     kod_krajiny,
     peniaze,
@@ -165,7 +168,9 @@ st.markdown(
     .block-container {
         padding-top: 1.4rem !important;
         padding-bottom: 2.2rem !important;
-        max-width: 1280px;
+        padding-left: 1.35rem !important;
+        padding-right: 1.35rem !important;
+        max-width: 100% !important;
     }
     .stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"] {
         background-color: #f8fafc !important;
@@ -281,11 +286,43 @@ st.markdown(
         background: #fff7ed;
         border: 1px solid #fdba74;
         border-radius: 8px;
-        padding: 0.45rem 0.7rem 0.2rem 0.7rem;
-        margin: 0.2rem 0 0.55rem 0;
+        padding: 0.75rem 0.95rem;
+        margin: 0.35rem 0 0.65rem 0;
         color: #9a3412;
-        font-size: 0.86rem;
-        line-height: 1.4;
+        font-size: 0.95rem;
+        line-height: 1.5;
+        width: 100%;
+        max-width: 100%;
+        box-sizing: border-box;
+        overflow: visible;
+        white-space: normal;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+    }
+    .etien-zona-stav {
+        display: block;
+        width: 100%;
+        margin: 0.45rem 0 0.35rem 0;
+        color: #0f172a;
+        font-size: 1.02rem;
+        font-weight: 700;
+        line-height: 1.5;
+        white-space: normal;
+        overflow: visible;
+        overflow-wrap: anywhere;
+    }
+    [data-testid="stAlert"],
+    [data-testid="stAlert"] [data-testid="stMarkdownContainer"],
+    [data-testid="stAlert"] p {
+        width: 100% !important;
+        max-width: 100% !important;
+        height: auto !important;
+        min-height: 0 !important;
+        overflow: visible !important;
+        white-space: normal !important;
+        overflow-wrap: anywhere !important;
+        word-break: break-word !important;
+        line-height: 1.5 !important;
     }
     .etien-section-box {
         background: #f8fafc;
@@ -312,23 +349,6 @@ st.markdown(
         font-size: 0.78rem;
         line-height: 1.3;
         margin: 0.05rem 0 0.35rem 0;
-    }
-    [data-testid="stAppViewContainer"] .st-key-cez_panel .stButton > button,
-    [data-testid="stAppViewContainer"] .st-key-cez_panel .stButton > button * {
-        background: #f8fafc !important;
-        color: #475569 !important;
-        border-color: #e2e8f0 !important;
-        box-shadow: none !important;
-        font-weight: 500 !important;
-    }
-    [data-testid="stAppViewContainer"] .st-key-cez_panel .stButton > button {
-        border: 1px solid #e2e8f0 !important;
-        min-height: 1.7rem !important;
-        padding: 0.12rem 0.65rem !important;
-    }
-    [data-testid="stAppViewContainer"] .st-key-cez_panel .stButton > button * {
-        background: transparent !important;
-        border: none !important;
     }
     .st-key-btn_pridaj_sluzbu_riadok {
         margin: 0.05rem 0 0.2rem 0;
@@ -381,16 +401,32 @@ st.markdown(
     .etien-summary-detail {
         display: flex;
         flex-direction: column;
-        gap: 0.22rem;
-        font-size: 0.8rem;
-        line-height: 1.35;
-        color: #64748b;
+        gap: 0.38rem;
+        font-size: 0.95rem;
+        line-height: 1.5;
+        color: #334155;
+    }
+    .etien-summary-detail span {
+        display: block;
+        white-space: normal;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+    }
+    [data-testid="stExpander"] summary,
+    [data-testid="stExpander"] summary p,
+    [data-testid="stExpander"] [data-testid="stMarkdownContainer"] p {
+        font-size: 0.98rem !important;
+        line-height: 1.45 !important;
+        color: #0f172a !important;
+        white-space: normal !important;
+        overflow-wrap: anywhere !important;
     }
     .etien-summary-result {
         display: flex;
         justify-content: space-between;
         align-items: baseline;
-        gap: 1rem;
+        flex-wrap: wrap;
+        gap: 0.45rem 1rem;
         margin-top: 0.6rem;
         padding-top: 0.55rem;
         border-top: 1px solid #cbd5e1;
@@ -399,12 +435,14 @@ st.markdown(
         font-size: 1.16rem;
         font-weight: 800;
         color: #0f172a;
+        white-space: nowrap;
     }
     .etien-summary-yield {
         font-size: 1.02rem;
         font-weight: 700;
         color: #0369a1;
         text-align: right;
+        white-space: nowrap;
     }
     .neuro-banner {
         background: linear-gradient(135deg, #090d16 0%, #1e1b4b 55%, #0369a1 100%);
@@ -568,25 +606,68 @@ st.markdown(
         .st-key-service_rows_block [data-testid="column"] {
             min-width: min(100%, 8.5rem) !important;
             flex: 1 1 8.5rem !important;
+            max-width: 100% !important;
+            width: auto !important;
+        }
+        .st-key-service_rows_block [data-testid="stColumn"]:nth-child(1),
+        .st-key-service_rows_block [data-testid="column"]:nth-child(1) {
+            flex: 1 1 100% !important;
+            min-width: 100% !important;
+        }
+        .block-container {
+            padding-left: 0.85rem !important;
+            padding-right: 0.85rem !important;
         }
     }
     .st-key-service_rows_block [data-testid="stVerticalBlock"] {
         gap: 0.35rem !important;
     }
     .st-key-service_rows_block [data-testid="stHorizontalBlock"] {
-        align-items: center !important;
+        align-items: flex-end !important;
+        gap: 0.45rem !important;
     }
     .st-key-service_rows_block [data-testid="stMarkdownContainer"] {
         margin-bottom: 0 !important;
     }
-    .st-key-service_rows_block [data-testid="stColumn"]:nth-child(4),
-    .st-key-service_rows_block [data-testid="column"]:nth-child(4),
-    .st-key-service_rows_block [data-testid="stColumn"]:nth-child(5),
-    .st-key-service_rows_block [data-testid="column"]:nth-child(5) {
-        align-self: flex-end !important;
-        display: flex !important;
-        flex-direction: column !important;
-        justify-content: flex-end !important;
+    @media (min-width: 769px) {
+        .st-key-service_rows_block [data-testid="stHorizontalBlock"] {
+            flex-wrap: nowrap !important;
+        }
+        .st-key-service_rows_block [data-testid="stColumn"]:nth-child(1),
+        .st-key-service_rows_block [data-testid="column"]:nth-child(1) {
+            flex: 2.3 1 0 !important;
+            min-width: 0 !important;
+        }
+        .st-key-service_rows_block [data-testid="stColumn"]:nth-child(2),
+        .st-key-service_rows_block [data-testid="column"]:nth-child(2) {
+            flex: 0.85 1 0 !important;
+            min-width: 6.2rem !important;
+        }
+        .st-key-service_rows_block [data-testid="stColumn"]:nth-child(3),
+        .st-key-service_rows_block [data-testid="column"]:nth-child(3) {
+            flex: 1.1 1 0 !important;
+            min-width: 7.4rem !important;
+        }
+        .st-key-service_rows_block [data-testid="stColumn"]:nth-child(4),
+        .st-key-service_rows_block [data-testid="column"]:nth-child(4) {
+            flex: 1 1 0 !important;
+            min-width: 6.4rem !important;
+            align-self: flex-end !important;
+            display: flex !important;
+            flex-direction: column !important;
+            justify-content: flex-end !important;
+        }
+        .st-key-service_rows_block [data-testid="stColumn"]:nth-child(5),
+        .st-key-service_rows_block [data-testid="column"]:nth-child(5) {
+            flex: 0 0 2.6rem !important;
+            width: 2.6rem !important;
+            min-width: 2.6rem !important;
+            max-width: 2.6rem !important;
+            align-self: flex-end !important;
+            display: flex !important;
+            flex-direction: column !important;
+            justify-content: flex-end !important;
+        }
     }
     .st-key-service_rows_block [data-testid="stSelectbox"] [role="group"],
     .st-key-service_rows_block [data-testid="stNumberInputContainer"] {
@@ -597,6 +678,13 @@ st.markdown(
     .st-key-service_rows_block .stButton > button {
         min-height: 2.5rem !important;
         height: 2.5rem !important;
+    }
+    .st-key-service_rows_block [class*="st-key-btn_del_row_"] .stButton > button,
+    .st-key-service_rows_block [class*="st-key-btn_del_row_"] button {
+        width: 2.5rem !important;
+        min-width: 2.5rem !important;
+        padding-left: 0 !important;
+        padding-right: 0 !important;
     }
     </style>
     """,
@@ -951,20 +1039,33 @@ def _rozdiel_casov_v_hodinach(cas_od: time, cas_do: time) -> float:
     return round((dt_do - dt_od).total_seconds() / 3600.0, 2)
 
 
-def _prepocitaj_casy_sluzby_a_cesty(spolu_hodiny_sluzieb: float) -> None:
+def _prepocitaj_casy_sluzby_a_cesty(
+    spolu_hodiny_sluzieb: float,
+    *,
+    prepis_koniec_sluzby: bool = True,
+) -> None:
     sl_start = st.session_state.get("form_sluzba_od") or time(9, 0)
     if not isinstance(sl_start, time):
         sl_start = time(9, 0)
     hod_sl = max(0.0, _cislo(spolu_hodiny_sluzieb, 6.0))
-    sl_end = _pridaj_hodiny_k_casu(sl_start, hod_sl)
-    st.session_state["form_sluzba_do"] = sl_end
+    if prepis_koniec_sluzby:
+        sl_end = _pridaj_hodiny_k_casu(sl_start, hod_sl)
+        st.session_state["form_sluzba_do"] = sl_end
+    else:
+        sl_end = st.session_state.get("form_sluzba_do") or _pridaj_hodiny_k_casu(sl_start, hod_sl)
+        if not isinstance(sl_end, time):
+            sl_end = _pridaj_hodiny_k_casu(sl_start, hod_sl)
 
     cas_cesta_spolu = max(0.0, _cislo(st.session_state.get("form_cesta"), 0.0))
-    jedna_cesta_h = cas_cesta_spolu / 2.0
+    tam_a_spat = bool(st.session_state.get("form_km_tam_a_spat", False))
     rezerva_h = 0.25 if cas_cesta_spolu > 0 else 0.0
-
-    cesta_od = _odcitaj_hodiny_od_casu(sl_start, jedna_cesta_h + rezerva_h)
-    cesta_do = _pridaj_hodiny_k_casu(sl_end, jedna_cesta_h + rezerva_h)
+    if tam_a_spat:
+        jedna_cesta_h = cas_cesta_spolu / 2.0
+        cesta_od = _odcitaj_hodiny_od_casu(sl_start, jedna_cesta_h + rezerva_h)
+        cesta_do = _pridaj_hodiny_k_casu(sl_end, jedna_cesta_h + rezerva_h)
+    else:
+        cesta_od = _odcitaj_hodiny_od_casu(sl_start, cas_cesta_spolu + rezerva_h)
+        cesta_do = _pridaj_hodiny_k_casu(sl_end, rezerva_h)
     st.session_state["form_cesta_od"] = cesta_od
     st.session_state["form_cesta_do"] = cesta_do
 
@@ -1000,9 +1101,9 @@ def _medzizastavky_ciste() -> list[str]:
 def _aktualne_km_spolu() -> float:
     km_zadane = max(0.0, _cislo(st.session_state.get("form_km"), 0.0))
     if _medzizastavky_ciste():
-        return round(km_zadane, 2)
+        return km_efektivne(km_zadane, False)
     tam_a_spat = bool(st.session_state.get("form_km_tam_a_spat", False))
-    return round(km_zadane * 2.0 if tam_a_spat else km_zadane, 2)
+    return km_efektivne(km_zadane, tam_a_spat)
 
 
 def _sluzba_z_riadkov_formulara() -> str:
@@ -1391,6 +1492,7 @@ def _vypocitaj_kompletny_balík_sum(
     cena_paliva: float,
     ubytovanie: float,
     krajina_kod: str,
+    korekcia: float = 0.0,
 ) -> dict[str, Any]:
     kraj = kod_krajiny(krajina_kod or "SR")
     mena = LEGISLATIVA.get(kraj, LEGISLATIVA["SR"])["mena"]
@@ -1417,6 +1519,7 @@ def _vypocitaj_kompletny_balík_sum(
         hodiny_cesty=cesta_c,
         kilometre_spolu=km_c,
         ubytovanie=ubyt_c,
+        korekcia=korekcia,
         spotreba_l_100km=spotreba_l_100km,
         cena_paliva=cena_paliva,
         palivovy_rezim=True,
@@ -1433,6 +1536,7 @@ def _vypocitaj_kompletny_balík_sum(
         "suma_cesta": suma_cesta,
         "suma_km": suma_km,
         "suma_ubytovanie": round(ubyt_c, 2),
+        "korekcia": round(_cislo(korekcia, 0.0), 2),
         "celkova_suma": celkova_suma,
         "ekonomika": ekonomika,
     }
@@ -1563,11 +1667,12 @@ def _zostav_prediktivny_navrh(
         if preferovana_krajina in {"SR", "ČR"}
         else kod_krajiny(kontext_cmd.get("krajina") or partner_cisty or cisty)
     )
-    km_cmd = float(kontext_cmd.get("km_tam") or 0.0)
+    km_cmd = float(km_tam_jednosmerne(partner_cisty or cisty) or 0.0)
     hod_cmd = 6.0
-    nakl_cmd = vypocitaj_naklady(kraj_cmd, _zakladna_sluzba_pre_cennik(rozpoznana_sluzba), hod_cmd, km_cmd, spatocna=False)
+    km_cmd_spolu = km_efektivne(km_cmd, True) if km_cmd > 0.0 else 0.0
+    nakl_cmd = vypocitaj_naklady(kraj_cmd, _zakladna_sluzba_pre_cennik(rozpoznana_sluzba), hod_cmd, km_cmd, spatocna=True)
     cesta_cmd = round(
-        _cislo(nakl_cmd.get("hodiny_cesty"), _odhadni_cas_cesty_z_km(km_cmd)),
+        _cislo(nakl_cmd.get("hodiny_cesty"), _odhadni_cas_cesty_z_km(km_cmd_spolu)),
         1,
     )
     return {
@@ -1576,7 +1681,7 @@ def _zostav_prediktivny_navrh(
         "sluzby_zoznam": rozpoznane_sluzby,
         "datum_akcie": rozpoznany_datum,
         "hodiny": hod_cmd,
-        "km": km_cmd,
+        "km": km_cmd_spolu,
         "cas_cesta_h": cesta_cmd,
         "ubytovanie_eur": 0.0,
         "krajina": kraj_cmd,
@@ -1705,7 +1810,7 @@ def _vykresli_riadok_sluzby(
 ) -> tuple[str, float, float]:
     c_sl, c_hd, c_sz, c_sub, c_del = st.columns(
         [2.3, 0.85, 1.1, 1.0, 0.42],
-        vertical_alignment="center",
+        vertical_alignment="bottom",
         gap="small",
         wrap=True,
     )
@@ -1773,7 +1878,10 @@ def _on_sluzba_do_change() -> None:
     if len(rows) == 1:
         rid = str(rows[0].get("id"))
         st.session_state[f"row_hodiny_{rid}"] = round(max(0.0, min(24.0, trvanie)), 1)
-    _prepocitaj_casy_sluzby_a_cesty(_aktualny_sucet_hodin_z_riadkov())
+    _prepocitaj_casy_sluzby_a_cesty(
+        _aktualny_sucet_hodin_z_riadkov(),
+        prepis_koniec_sluzby=False,
+    )
 
 
 def _on_km_alebo_rezim_change() -> None:
@@ -1824,10 +1932,7 @@ def _predvolene_palivo(kraj_kod: str) -> tuple[str, float]:
 
 
 def _km_tam_pre_miesto(miesto: str) -> float | None:
-    trasa = najdi_trasu(miesto)
-    if not trasa:
-        return None
-    km = max(0.0, _cislo(trasa[1], 0.0))
+    km = max(0.0, _cislo(km_tam_jednosmerne(miesto), 0.0))
     return km if km > 0.0 else None
 
 
@@ -1849,8 +1954,8 @@ def _km_useku(odkial: str, kam: str) -> float | None:
         return float(MEDZI_UZLY_KM[(u1, u2)])
     if (u2, u1) in MEDZI_UZLY_KM:
         return float(MEDZI_UZLY_KM[(u2, u1)])
-    km1 = float(KM_TAM.get(u1, 0))
-    km2 = float(KM_TAM.get(u2, 0))
+    km1 = float(KM_TAM.get(u1, 0)) / 2.0
+    km2 = float(KM_TAM.get(u2, 0)) / 2.0
     if "bratislav" in u1 and km2 > 0:
         return km2
     if "bratislav" in u2 and km1 > 0:
@@ -2080,6 +2185,12 @@ def _aplikuj_rychlu_predvolbu_formulara(nazov: str) -> None:
     sluzba = str(data.get("sluzba") or moznosti[0]).strip()
     hodiny = max(0.0, min(24.0, _cislo(data.get("hodiny"), 6.0)))
     km = max(0.0, _cislo(data.get("vzdialenost_km"), 0.0))
+    km_hist = 0.0
+    trasa_sablony = najdi_trasu(miesto)
+    if trasa_sablony:
+        km_hist = max(0.0, _cislo(trasa_sablony[1], 0.0))
+    if bool(data.get("tam_a_spat", True)) and km_hist > 0.0 and abs(km - km_hist) < 0.01:
+        km = round(km_hist / 2.0, 1)
     km_je_spolu = False
     cesta_db: float | None = None
     if zaznam:
@@ -2087,7 +2198,8 @@ def _aplikuj_rychlu_predvolbu_formulara(nazov: str) -> None:
         hod_db = _cislo(zaznam.get("hodiny"), 0.0)
         if hod_db > 0.0:
             hodiny = max(0.0, min(24.0, hod_db))
-        km_db = _cislo(zaznam.get("km"), 0.0)
+        km_info = km_zo_stareho_zaznamu({**zaznam, "km_je_spolu": True})
+        km_db = _cislo(km_info.get("km_spolu"), 0.0)
         if km_db > 0.0:
             km = km_db
             km_je_spolu = True
@@ -2302,7 +2414,8 @@ def _aplikuj_predvyplnenie_etien_command(sluzby_moznosti: list[str]) -> None:
     parsed_dt = ako_datum(prefill.get("datum_akcie")) or datetime.now().date()
     hod_val = max(0.0, min(24.0, _cislo(prefill.get("hodiny"), 6.0)))
     cesta_val = max(0.0, min(24.0, _cislo(prefill.get("cas_cesta_h"), 1.5)))
-    km_val = max(0.0, _cislo(prefill.get("km"), 0.0))
+    km_info = km_zo_stareho_zaznamu({**prefill, "km_je_spolu": True})
+    km_val = max(0.0, _cislo(km_info.get("km_spolu"), 0.0))
     ubyt_val = max(0.0, _cislo(prefill.get("ubytovanie_eur"), 0.0))
     vynimka_val = bool(prefill.get("vynimka_potvrdena", False))
 
@@ -3935,50 +4048,10 @@ elif "Veliteľský mostík" in menu:
         k1.text_input("Kontakt e-mail", key="form_kontakt_email")
         k2.text_input("Kontakt telefón", key="form_kontakt_telefon")
         st.text_input("Poznámka", key="form_poznamka")
-
-        with st.container(key="cez_panel"):
-            cez_zaznamy = _medzizastavky_zaznamy()
-            ma_cez = bool(_medzizastavky_ciste())
-            c_cez, c_nav, c_info = st.columns([0.62, 1.45, 2.9], vertical_alignment="center")
-            c_cez.button(
-                "+ Cez",
-                key="btn_pridaj_cez",
-                type="tertiary",
-                on_click=_pridaj_medzizastavku,
-                disabled=len(cez_zaznamy) >= 4,
-            )
-            if ma_cez:
-                c_nav.checkbox(
-                    "Návrat do východiska",
-                    key=NAVRAT_KEY,
-                    on_change=_on_navrat_change,
-                )
-                body = _body_retaze()
-                odhad = _odhad_km_retaze()
-                trasa_txt = " → ".join(body)
-                if odhad and odhad > 0:
-                    c_info.markdown(
-                        f'<p class="etien-trasa-stav">{html.escape(trasa_txt)} · {odhad:g} km z tabuľky</p>',
-                        unsafe_allow_html=True,
-                    )
-                else:
-                    c_info.markdown(
-                        '<p class="etien-trasa-stav">Úsek nie je v tabuľke. Kilometre doplňte ručne, bez násobenia ×2.</p>',
-                        unsafe_allow_html=True,
-                    )
-            for z in cez_zaznamy:
-                zid = z["id"]
-                st.session_state.setdefault(f"form_cez_{zid}", z["nazov"])
-                c_in, c_del = st.columns([5.2, 0.45], vertical_alignment="bottom")
-                c_in.text_input(
-                    "Cez",
-                    key=f"form_cez_{zid}",
-                    label_visibility="collapsed",
-                    placeholder="Cez (medzizastávka)",
-                    on_change=_on_cez_change,
-                    args=(zid,),
-                )
-                c_del.button("✕", key=f"btn_zmaz_cez_{zid}", on_click=_zmaz_medzizastavku, args=(zid,))
+        st.session_state.setdefault(CEZ_KEY, [])
+        st.session_state.setdefault(NAVRAT_KEY, True)
+        if _medzizastavky_zaznamy():
+            _vycisti_medzizastavky()
 
         st.markdown('<div class="etien-section-box">', unsafe_allow_html=True)
         k1, k2, k6 = st.columns([1.2, 1.0, 1.0])
@@ -4070,6 +4143,7 @@ elif "Veliteľský mostík" in menu:
             cena_paliva=form_cena_paliva,
             ubytovanie=form_ubyt,
             krajina_kod=kraj_kod,
+            korekcia=form_korekcia,
         )
         sucet_poloziek = round(
             float(balík["suma_sluzba"])
@@ -4079,7 +4153,9 @@ elif "Veliteľský mostík" in menu:
             + float(form_korekcia),
             2,
         )
-        celkova_suma_balika = sucet_poloziek
+        celkova_suma_balika = round(float(balík["celkova_suma"]), 2)
+        if abs(celkova_suma_balika - sucet_poloziek) > 0.001:
+            celkova_suma_balika = sucet_poloziek
 
         sluzba_cas_str = f"{sluzba_od_val.strftime('%H:%M')}–{sluzba_do_val.strftime('%H:%M')}"
         cesta_cas_str = f"{cesta_od_val.strftime('%H:%M')}–{cesta_do_val.strftime('%H:%M')}"
@@ -4149,7 +4225,11 @@ elif "Veliteľský mostík" in menu:
             mena_vstupu=mena_kod,
         )
         if ma_vyplneny_ciel or rozhodnutie["requires_override"]:
-            st.markdown(f"{rozhodnutie['odznak']} **Zóna: {rozhodnutie['zona']}**")
+            st.markdown(
+                f'<div class="etien-zona-stav">{html.escape(str(rozhodnutie["odznak"]))} '
+                f'Zóna: {html.escape(str(rozhodnutie["zona"]))}</div>',
+                unsafe_allow_html=True,
+            )
         if bool(st.session_state.get(MISSING_TARGET_ATTEMPT_KEY, False)) and not ma_vyplneny_ciel:
             st.warning("🟠 Doplňte cieľ, partnera alebo región.")
         if rozhodnutie["requires_override"]:

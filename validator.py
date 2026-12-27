@@ -40,6 +40,7 @@ from pravidla import (
     rozpoznej_kontext_lokality,
     vyhodnot_harmonogram,
     vyhodnot_zonu_semafora,
+    km_efektivne,
     vypocitaj_naklady,
     vypocitaj_spolocnu_ekonomiku,
     ziskaj_pravidlo,
@@ -1007,7 +1008,7 @@ class EtienAsistentValidator:
         hod = max(0.0, hod_z_poloziek if ciste_polozky else _num(hodiny, 0.0))
         hod_cesta = max(0.0, _num(hodiny_cesta, 0.0))
         km_raw = max(0.0, _num(km, 0.0))
-        km_val = round(km_raw * 2.0 if tam_a_spat else km_raw, 2)
+        km_val = km_efektivne(km_raw, tam_a_spat)
         ubyt_val = max(0.0, _num(ubytovanie_eur, 0.0))
         odmena_val = max(0.0, suma_z_poloziek if ciste_polozky else _num(odmena_eur, 0.0))
         spotreba_val = max(0.0, _num(spotreba_l_100km, 0.0))

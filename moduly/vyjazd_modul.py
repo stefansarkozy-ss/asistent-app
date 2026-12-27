@@ -264,7 +264,11 @@ except Exception:
         kraj = kod_krajiny(krajina)
         h = max(0.0, _cislo(hodiny_sluzby, 0.0))
         km_one = max(0.0, _cislo(km_tam, 0.0))
-        km_total = km_one * (2.0 if spatocna else 1.0)
+        try:
+            from pravidla import km_efektivne as _km_efektivne
+            km_total = float(_km_efektivne(km_one, spatocna))
+        except Exception:
+            km_total = km_one * (2.0 if spatocna else 1.0)
         sadzba = HODINOVE_SADZBY[kraj].get(kategoria_sluzby(sluzba), 55.0)
         cena_sluzby = round(h * sadzba, 2)
         cestovne = round(km_total * (0.313 if kraj == "SR" else 5.90), 2)
@@ -548,13 +552,21 @@ class DispecerEngine:
 
     def najdi_km_tam(self, lokalita_alebo_partner: str | None) -> float:
         kontext = rozpoznej_kontext_lokality(lokalita_alebo_partner)
+        try:
+            from pravidla import km_tam_jednosmerne
+        except Exception:
+            km_tam_jednosmerne = None  # type: ignore[assignment]
+        if callable(km_tam_jednosmerne):
+            km_one = float(km_tam_jednosmerne(lokalita_alebo_partner) or 0.0)
+            if km_one > 0:
+                return km_one
         km_val = _cislo(kontext.get("km_tam"), 0.0)
         if km_val > 0:
-            return km_val
+            return round(km_val / 2.0, 1)
         low = bez_diakritiky(lokalita_alebo_partner)
         for key, val in KM_DB.items():
             if bez_diakritiky(key) in low:
-                return float(val)
+                return round(float(val) / 2.0, 1)
         return 0.0
 
     def vzdialenost_medzi_miestami(self, bod_a: str, bod_b: str) -> float:
@@ -658,7 +670,14 @@ class DispecerEngine:
             if km_tam_override is not None and _cislo(km_tam_override, -1.0) >= 0.0
             else self.najdi_km_tam(text_kontext)
         )
-        km_spolu = round(km_tam * (2.0 if spatocna_cesta else 1.0), 1)
+        try:
+            from pravidla import km_efektivne
+        except Exception:
+            km_efektivne = None  # type: ignore[assignment]
+        if callable(km_efektivne):
+            km_spolu = float(km_efektivne(km_tam, spatocna_cesta))
+        else:
+            km_spolu = round(km_tam * (2.0 if spatocna_cesta else 1.0), 1)
 
         spot_val = round(max(0.0, _cislo(spotreba_l_100km, float(PREDVOLENA_SPOTREBA))), 2)
         predv_phm = float(leg.get("phm_nafta" if PREDVOLENE_PALIVO == "nafta" else "phm_benzin", 1.65))
@@ -736,7 +755,7 @@ class DispecerEngine:
                         service_type=typ_sluzby,
                         krajina=kraj,
                         hodiny_cesta=cas_cesta_hod,
-                        km=km_spolu,
+                        km=km_tam,
                         ubytovanie_eur=ubyt_suma,
                         odmena_eur=celkova_suma,
                         ulozit_log=False,

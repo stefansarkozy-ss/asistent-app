@@ -18,6 +18,7 @@ from pravidla import (
     minuty_jazdy,
     sadzba_za_hodinu,
     stravne_za_cas,
+    km_efektivne,
     vypocitaj_spolocnu_ekonomiku,
 )
 
@@ -116,7 +117,7 @@ def vypocitaj_vyuctovanie(obj: dict[str, Any] | None) -> dict[str, Any]:
     km_chyba = km_vstup is None or km_tam <= 0.0
     km = km_tam
     if obj.get("tam_a_spat") is True and not km_chyba:
-        km = round(km_tam * 2.0, 1)
+        km = km_efektivne(km_tam, True)
 
     sadzba = _cislo(_prve_neprazdne(obj, "hodinova_sadzba", "sadzba"), 0.0)
     if sadzba <= 0.0:

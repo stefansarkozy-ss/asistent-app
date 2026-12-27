@@ -505,6 +505,45 @@ def nacitaj_csv_partnerov(chyby: list[str] | None = None) -> list[dict[str, str]
     return partneri
 
 
+def km_efektivne(km_zadane: Any, tam_a_spat: bool = False) -> float:
+    """Jediný bod násobenia ×2. Vstup je jednosmerná vzdialenosť, ak je tam_a_spat zapnuté."""
+    km = max(0.0, _cislo(km_zadane, 0.0))
+    if bool(tam_a_spat):
+        return round(km * 2.0, 2)
+    return round(km, 2)
+
+
+def km_tam_jednosmerne(miesto: str | None) -> float:
+    """Jednosmerné km z východiska. KM_TAM je historicky spiatočná vzdialenosť."""
+    trasa = najdi_trasu(miesto)
+    if not trasa:
+        return 0.0
+    return round(max(0.0, float(trasa[1])) / 2.0, 1)
+
+
+def km_zo_stareho_zaznamu(zaznam: dict[str, Any] | None) -> dict[str, Any]:
+    """Načíta km zo staršieho záznamu. Chýbajúce pole cez nesmie zhodiť výpočet."""
+    d = zaznam if isinstance(zaznam, dict) else {}
+    km_raw = max(0.0, _cislo(d.get("km_spolu", d.get("km")), 0.0))
+    cez = d.get("cez", d.get("medzizastavky", []))
+    if not isinstance(cez, list):
+        cez = []
+    tam_a_spat = bool(d.get("tam_a_spat")) and not bool(d.get("km_je_spolu"))
+    if d.get("km_spolu") not in (None, "") or d.get("km_je_spolu"):
+        tam_a_spat = False
+        km_spolu = round(km_raw, 2)
+        km_zadane = km_spolu
+    else:
+        km_zadane = km_raw
+        km_spolu = km_efektivne(km_zadane, tam_a_spat)
+    return {
+        "km_zadane": km_zadane,
+        "tam_a_spat": tam_a_spat,
+        "km_spolu": km_spolu,
+        "cez": [str(x).strip() for x in cez if str(x or "").strip()],
+    }
+
+
 def najdi_trasu(text: str | None) -> tuple[str, int] | None:
     normalizovany = bez_diakritiky(text)
     if not normalizovany:
@@ -588,8 +627,8 @@ def vypocitaj_zretazenu_trasu(miesta: list[str], navrat_do_vychodiska: bool = Tr
         if (u2, u1) in MEDZI_UZLY_KM:
             return float(MEDZI_UZLY_KM[(u2, u1)])
         presne_vsetky = False
-        km1 = float(KM_TAM.get(u1, 0))
-        km2 = float(KM_TAM.get(u2, 0))
+        km1 = float(KM_TAM.get(u1, 0)) / 2.0
+        km2 = float(KM_TAM.get(u2, 0)) / 2.0
         if km1 > 0 and km2 > 0:
             return max(15.0, abs(km2 - km1))
         return max(km1, km2, 20.0)
@@ -874,6 +913,61 @@ def sadzba_cesty_za_hodinu(krajina: Any) -> float:
 def cena_nafty_pre_krajinu(krajina: Any) -> float:
     kod = kod_krajiny(krajina)
     return float(LEGISLATIVA.get(kod, LEGISLATIVA["SR"]).get("phm_nafta") or PREDVOLENA_CENA_NAFTY_EUR)
+
+
+def vypocitaj_sucet_formulara(
+    polozky_sluzieb: list[tuple[str, float, float]],
+    *,
+    km_zadane: float,
+    tam_a_spat: bool,
+    hodiny_cesty: float,
+    ubytovanie: float = 0.0,
+    korekcia: float = 0.0,
+    spotreba_l_100km: float = PREDVOLENA_SPOTREBA,
+    cena_paliva: float | None = None,
+    krajina: str = "SR",
+) -> dict[str, Any]:
+    """Súčet formulára: služby + čas cesty + palivo z km_efektivne + ubytovanie + korekcia."""
+    km_spolu = km_efektivne(km_zadane, tam_a_spat)
+    suma_sluzby = round(
+        sum(max(0.0, _cislo(h, 0.0)) * max(0.0, _cislo(s, 0.0)) for _n, h, s in polozky_sluzieb),
+        2,
+    )
+    hodiny_sluzby = round(sum(max(0.0, _cislo(h, 0.0)) for _n, h, _s in polozky_sluzieb), 2)
+    ekonomika = vypocitaj_spolocnu_ekonomiku(
+        krajina=krajina,
+        suma_sluzby=suma_sluzby,
+        hodiny_sluzby=hodiny_sluzby,
+        hodiny_cesty=hodiny_cesty,
+        kilometre_spolu=km_spolu,
+        ubytovanie=ubytovanie,
+        korekcia=korekcia,
+        spotreba_l_100km=spotreba_l_100km,
+        cena_paliva=cena_paliva,
+        palivovy_rezim=True,
+    )
+    sucet_riadkov = round(
+        float(ekonomika["suma_sluzby"])
+        + float(ekonomika["suma_cesta"])
+        + float(ekonomika["suma_km"])
+        + float(ekonomika["ubytovanie"])
+        + float(ekonomika["korekcia"]),
+        2,
+    )
+    return {
+        "km_spolu": km_spolu,
+        "hodiny_sluzby": hodiny_sluzby,
+        "suma_sluzby": float(ekonomika["suma_sluzby"]),
+        "suma_cesta": float(ekonomika["suma_cesta"]),
+        "suma_km": float(ekonomika["suma_km"]),
+        "ubytovanie": float(ekonomika["ubytovanie"]),
+        "korekcia": float(ekonomika["korekcia"]),
+        "sucet_riadkov": sucet_riadkov,
+        "spolu": float(ekonomika["spolu"]),
+        "rozdiel": round(sucet_riadkov - float(ekonomika["spolu"]), 2),
+        "mena": ekonomika["mena"],
+        "ekonomika": ekonomika,
+    }
 
 
 def vypocitaj_spolocnu_ekonomiku(
