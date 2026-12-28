@@ -431,10 +431,6 @@ def _zapis_notifikaciu_vyjazdu(titulok: str, sprava: str, uroven: str = "INFO") 
 
 def _init_vyjazdy_tabulku() -> None:
     try:
-        init_all_tables()
-    except Exception:
-        pass
-    try:
         with get_connection() as conn:
             cur = conn.cursor()
             cur.execute(
@@ -1298,6 +1294,41 @@ def _nacitaj_vyjazdy_df() -> pd.DataFrame:
         return pd.DataFrame()
 
 
+def _text_dispatch_bez_hashu(text: str) -> str:
+    return str(text or "").split("payload_hash")[0].strip(" .")
+
+
+def datetime_poznamka() -> str:
+    return dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+def _zmaz_kolizne_zaznamy(kolizie: list[Any]) -> int:
+    zmazane = 0
+    for polozka in kolizie or []:
+        if not isinstance(polozka, dict):
+            continue
+        try:
+            zaznam_id = int(polozka.get("id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if zaznam_id <= 0:
+            continue
+        zdroj = str(polozka.get("zdroj") or "")
+        if zdroj == "vyjazd":
+            if zmaz_vyjazd(zaznam_id):
+                zmazane += 1
+            continue
+        try:
+            from databaze import zmaz_dopyt
+
+            if zmaz_dopyt(zaznam_id):
+                zmazane += 1
+        except Exception:
+            if zmaz_vyjazd(zaznam_id):
+                zmazane += 1
+    return zmazane
+
+
 def render() -> None:
     """Vykreslí modul Dispečer výjazdov, trás a cestovných náhrad pre app.py."""
     _init_vyjazdy_tabulku()
@@ -1341,6 +1372,15 @@ def render() -> None:
     hod_vyj = c6.number_input("Hodiny", min_value=0.0, max_value=24.0, step=0.5, value=6.0, key="vyj_hodiny")
     auto_km = engine.najdi_km_tam(f"{lokalita_txt} {partner_txt}")
     km_vyj = c7.number_input("Km TAM", min_value=0.0, max_value=2000.0, step=5.0, value=max(0.0, auto_km), key="vyj_km")
+    buffer_vyj = st.number_input(
+        "Travel buffer (min)",
+        min_value=0,
+        max_value=600,
+        step=15,
+        value=0,
+        key="vyj_travel_buffer_min",
+        help="0 = automaticky z km. Kolízia ostáva len upozornenie.",
+    )
     ubyt_vyj = c8.number_input(
         "Ubytovanie (CZK)" if je_cr else "Ubytovanie (EUR)",
         min_value=0.0,
@@ -1422,6 +1462,67 @@ def render() -> None:
     for var in vypocet["varovania"]:
         st.warning(f"⚠️ {var}")
 
+    try:
+        from moduly.dispatch_policy_modul import vyhodnot_pre_nahlad, vysvetlenie_dispatch
+
+        blok = vypocet.get("kalendar_blok") or {}
+        dispatch_vysledok = vyhodnot_pre_nahlad(
+            {
+                "datum": datum_vyj.strftime("%Y-%m-%d"),
+                "cas": str(blok.get("zaciatok_sluzby") or cas_vyj.strftime("%H:%M")),
+                "koniec": str(blok.get("koniec_sluzby") or "15:00"),
+                "miesto": str(lokalita_txt or partner_txt or "").strip(),
+                "km_tam": float(km_vyj or 0.0),
+                "km": float(km_vyj or 0.0),
+                "buffer_minut": int(buffer_vyj or 0),
+            },
+            dry_run=True,
+            buffer_minut=int(buffer_vyj or 0) or None,
+        )
+        st.session_state["dispatch_policy_vysledok"] = dispatch_vysledok
+        precheck = dispatch_vysledok.get("precheck") if isinstance(dispatch_vysledok.get("precheck"), dict) else {}
+        vyj_sig = (
+            f"{datum_vyj.strftime('%Y-%m-%d')}|{cas_vyj.strftime('%H:%M')}|"
+            f"{float(km_vyj or 0.0)}|{int(buffer_vyj or 0)}"
+        )
+        if st.session_state.get("dispatch_termin_sig") != vyj_sig:
+            st.session_state["dispatch_termin_sig"] = vyj_sig
+            st.session_state.pop("dispatch_kolizia_ignorovana", None)
+        if precheck.get("ma_koliziu"):
+            if st.session_state.get("dispatch_kolizia_ignorovana"):
+                st.info("Kolízia je vedome ignorovaná. Tlačidlo Uložiť výjazd ostáva dostupné.")
+            else:
+                st.warning(_text_dispatch_bez_hashu(vysvetlenie_dispatch(dispatch_vysledok)))
+            a1, a2, a3 = st.columns(3)
+            if a1.button("Ignorovať", key="vyj_kolizia_ignorovat"):
+                st.session_state["dispatch_kolizia_ignorovana"] = True
+                st.session_state["dispatch_kolizia_poznamka"] = (
+                    f"Vedomá výnimka kolízie {datum_vyj.strftime('%Y-%m-%d')} "
+                    f"{datetime_poznamka()}"
+                )
+                st.rerun()
+            if a2.button("Upraviť", key="vyj_kolizia_upravit"):
+                st.session_state["dispatch_upravit_termin"] = True
+                st.session_state.pop("dispatch_kolizia_ignorovana", None)
+                st.info("Upravte dátum, čas alebo travel buffer a prepočítajte náhľad.")
+            if a3.button("Zmazať", key="vyj_kolizia_zmazat"):
+                st.session_state["dispatch_kolizia_zmazat_potvrd"] = True
+            if st.session_state.get("dispatch_kolizia_zmazat_potvrd"):
+                st.checkbox("Potvrdiť zmazanie kolíznych záznamov", key="vyj_kolizia_zmazat_chk")
+                if st.session_state.get("vyj_kolizia_zmazat_chk") and st.button(
+                    "Zmazať kolízne záznamy natrvalo",
+                    key="vyj_kolizia_zmazat_ok",
+                ):
+                    _zmaz_kolizne_zaznamy(precheck.get("kolizie") or [])
+                    st.session_state.pop("dispatch_kolizia_zmazat_potvrd", None)
+                    st.session_state.pop("dispatch_policy_vysledok", None)
+                    st.session_state.pop("dispatch_kolizia_ignorovana", None)
+                    st.rerun()
+        if st.session_state.get("dispatch_upravit_termin"):
+            st.caption("Upravte dátum, čas alebo travel buffer. Kolízia sa prepočíta z aktuálnych dát.")
+    except Exception:
+        pass
+
     df_vyj = _nacitaj_vyjazdy_df()
     den_miesta = [str(lokalita_txt or partner_txt).strip()] if str(lokalita_txt or partner_txt).strip() else []
     if not df_vyj.empty and "datum_vyjazdu" in df_vyj.columns and "lokalita" in df_vyj.columns:
@@ -1488,10 +1589,26 @@ def render() -> None:
 
     valid_ids = [int(x) for x in df_vyj["id"].dropna().tolist() if _cislo(x, 0) > 0] if "id" in df_vyj.columns else []
     if valid_ids:
-        del_id = st.selectbox("Vyberte ID výjazdu na zmazanie", valid_ids, key="vyj_del_id")
-        if st.button("🗑️ Zmazať vybraný výjazd", key="vyj_btn_del"):
-            if zmaz_vyjazd(del_id):
-                st.success(f"Výjazd #{del_id} (aj nadväzný záznam v knihe jázd) bol zmazaný.")
-                st.rerun()
-            else:
-                st.warning("Výjazd sa nepodarilo zmazať.")
+        del_id = st.selectbox("Vyberte ID výjazdu", valid_ids, key="vyj_del_id")
+        b1, b2, b3 = st.columns(3)
+        if b1.button("Ignorovať", key="vyj_zaznam_ignorovat"):
+            st.session_state["dispatch_kolizia_ignorovana"] = True
+            st.session_state["dispatch_kolizia_poznamka"] = (
+                f"Vedomá výnimka pri výjazde #{del_id} {datetime_poznamka()}"
+            )
+            st.info("Výnimka je zapísaná v tejto relácii. Výjazd ostáva uložený.")
+        if b2.button("Upraviť", key="vyj_zaznam_upravit"):
+            st.session_state["dispatch_upravit_termin"] = True
+            st.caption("Upravte dátum, čas alebo km vo formulári vyššie a uložte až po kontrole.")
+        if b3.button("Zmazať", key="vyj_btn_del"):
+            st.session_state["vyj_zmazat_potvrd"] = True
+        if st.session_state.get("vyj_zmazat_potvrd"):
+            potvrd = st.checkbox("Potvrdiť zmazanie výjazdu aj z úložiska", key="vyj_zmazat_chk")
+            if potvrd and st.button("Zmazať natrvalo", key="vyj_btn_del_ok"):
+                if zmaz_vyjazd(del_id):
+                    st.session_state.pop("vyj_zmazat_potvrd", None)
+                    st.session_state.pop("dispatch_policy_vysledok", None)
+                    st.success(f"Výjazd #{del_id} (aj nadväzný záznam v knihe jázd) bol zmazaný.")
+                    st.rerun()
+                else:
+                    st.warning("Výjazd sa nepodarilo zmazať.")

@@ -620,7 +620,6 @@ def init_db() -> None:
             {"pocet_interakcii": "INTEGER DEFAULT 1", "posledna_interakcia": "TEXT"},
         )
         oprav_prazdne_id_dopytov(conn)
-        synchronizuj_knihu_jazd(conn)
         conn.commit()
     finally:
         conn.close()
@@ -863,7 +862,6 @@ def vloz_dopyt(*args, **kwargs) -> int:
             ).fetchone()
             if riadok and riadok["id"] is not None:
                 dopyt_id = int(riadok["id"])
-        synchronizuj_knihu_jazd(conn)
         conn.commit()
         return dopyt_id
     finally:
@@ -914,7 +912,6 @@ def aktualizuj_dopyt(dopyt_id: int, polia: dict) -> None:
             raise sqlite3.OperationalError(
                 _sprava_operational_error_dopyty(exc, stlpce, existujuce)
             ) from exc
-        synchronizuj_knihu_jazd(conn)
         conn.commit()
     finally:
         conn.close()
@@ -1118,6 +1115,51 @@ def zapamataj_partnera(organizacia: str, sluzba: str, hodiny: float, krajina: st
                 (kluc, organizacia, sluzba, hod, krajina, teraz),
             )
         conn.commit()
+    finally:
+        conn.close()
+
+
+def zmaz_dopyt(dopyt_id: int) -> bool:
+    """Zmaže dopyt a nadväzné záznamy v knihe jázd. Náhľad termínu sem nič nezapisuje."""
+    try:
+        zaznam_id = int(dopyt_id)
+    except (TypeError, ValueError):
+        return False
+    if zaznam_id <= 0:
+        return False
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("DELETE FROM dopyty WHERE id = ?", (zaznam_id,))
+        zmazane = cur.rowcount > 0
+        try:
+            cur.execute("DELETE FROM kniha_jazd WHERE dopyt_id = ?", (zaznam_id,))
+        except sqlite3.Error:
+            pass
+        conn.commit()
+        return zmazane
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
+def zmaz_zaznam_knihy_jazd(zaznam_id: int) -> bool:
+    """Zmaže jeden záznam knihy jázd z perzistentného úložiska, aby sa po rerune nevrátil."""
+    try:
+        kj_id = int(zaznam_id)
+    except (TypeError, ValueError):
+        return False
+    if kj_id <= 0:
+        return False
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("DELETE FROM kniha_jazd WHERE id = ?", (kj_id,))
+        conn.commit()
+        return cur.rowcount > 0
+    except sqlite3.Error:
+        return False
     finally:
         conn.close()
 

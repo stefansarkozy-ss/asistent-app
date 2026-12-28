@@ -2752,7 +2752,9 @@ def _spusti_retazec_objednavky(
             "pozor",
             str(dispecing.get("dovod") or "Termín sa nepodarilo kompletne naplánovať."),
         )
-    kolizia = bool(ulozisko and ulozisko.kolizia_terminu(str(obj.get("datum") or "")))
+    policy_retazec = dispecing.get("dispatch_policy") if isinstance(dispecing.get("dispatch_policy"), dict) else {}
+    precheck_retazec = policy_retazec.get("precheck") if isinstance(policy_retazec.get("precheck"), dict) else {}
+    kolizia = bool(precheck_retazec.get("ma_koliziu"))
     packet = zostav_action_packet(
         objednavka=obj,
         validacia=validacia,
@@ -3110,6 +3112,7 @@ def _vykresli_retazec_vysledok(vysledok: dict[str, Any] | None) -> None:
         st.caption(f"Buffer {policy.get('buffer_minut') or '—'} min")
         with st.expander("Technický detail dispečingu", expanded=False):
             st.caption(f"payload_hash {(str(policy.get('payload_hash') or '')[:12] or '—')}")
+        _vykresli_kolizia_akcie(policy, kontext="retazec")
 
 
 @st.cache_resource
@@ -3149,6 +3152,108 @@ def nacitaj_dirigent_snimku(_conductor: EtienNeurosytemConductor, cache_token: i
 def osviez_dirigent_cache() -> None:
     nacitaj_dirigent_snimku.clear()
     st.session_state["dirigent_cache_token"] = int(st.session_state.get("dirigent_cache_token", 0)) + 1
+
+
+def _vycisti_dispatch_session() -> None:
+    try:
+        from moduly.reset_dat_modul import vycisti_session_kolizie
+
+        vycisti_session_kolizie(st.session_state)
+    except Exception:
+        for kluc in (
+            "calendar_payload_hash",
+            "calendar_etag",
+            "dispatch_policy_vysledok",
+            "etien_evolve_pamet",
+            "dispatch_kolizia_ignorovana",
+            "dispatch_kolizia_poznamka",
+            "dispatch_kolizia_sig",
+            "dispatch_upravit_termin",
+        ):
+            st.session_state.pop(kluc, None)
+    try:
+        st.cache_data.clear()
+    except Exception:
+        pass
+    try:
+        st.cache_resource.clear()
+    except Exception:
+        pass
+    osviez_dirigent_cache()
+
+
+def _zmaz_kolizne_zaznamy_z_precheck(precheck: dict[str, Any] | None) -> int:
+    kolizie = (precheck or {}).get("kolizie") if isinstance(precheck, dict) else []
+    zmazane = 0
+    for polozka in kolizie or []:
+        if not isinstance(polozka, dict):
+            continue
+        try:
+            zaznam_id = int(polozka.get("id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if zaznam_id <= 0:
+            continue
+        zdroj = str(polozka.get("zdroj") or "")
+        try:
+            if zdroj == "vyjazd":
+                from moduly.vyjazd_modul import zmaz_vyjazd
+
+                if zmaz_vyjazd(zaznam_id):
+                    zmazane += 1
+                continue
+            from databaze import zmaz_dopyt
+
+            if zmaz_dopyt(zaznam_id):
+                zmazane += 1
+        except Exception:
+            continue
+    return zmazane
+
+
+def _vykresli_kolizia_akcie(policy: dict[str, Any] | None, kontext: str = "mostik") -> None:
+    data = policy if isinstance(policy, dict) else {}
+    precheck = data.get("precheck") if isinstance(data.get("precheck"), dict) else {}
+    if not precheck.get("ma_koliziu"):
+        if st.session_state.get("dispatch_upravit_termin"):
+            st.caption("Upravte dátum, čas alebo travel buffer. Kolízia sa prepočíta z aktuálnych dát.")
+        return
+    if st.session_state.get("dispatch_kolizia_ignorovana"):
+        poznamka = str(st.session_state.get("dispatch_kolizia_poznamka") or "Vedomá výnimka kolízie.")
+        st.info(poznamka)
+        st.caption("Tlačidlo Zapísať ostáva dostupné. Kolízia ostáva len upozornenie.")
+    else:
+        st.warning(
+            _text_bez_hashu(
+                str(data.get("vysvetlenie") or precheck.get("dovod") or "Možná kolízia termínu. Nie je to tvrdý blok.")
+            )
+        )
+    a1, a2, a3 = st.columns(3)
+    if a1.button("Ignorovať", key=f"kolizia_ignorovat_{kontext}"):
+        st.session_state["dispatch_kolizia_ignorovana"] = True
+        st.session_state["dispatch_kolizia_poznamka"] = (
+            f"Vedomá výnimka kolízie ({datetime.now().strftime('%Y-%m-%d %H:%M')}). Tok pokračuje bez blokovania."
+        )
+        st.rerun()
+    if a2.button("Upraviť", key=f"kolizia_upravit_{kontext}"):
+        st.session_state["dispatch_upravit_termin"] = True
+        st.session_state.pop("dispatch_kolizia_ignorovana", None)
+        st.session_state[NAV_MENU_KEY] = "⚡ Veliteľský mostík (Dashboard)"
+        st.rerun()
+    if a3.button("Zmazať", key=f"kolizia_zmazat_{kontext}"):
+        st.session_state[f"kolizia_zmazat_potvrd_{kontext}"] = True
+    if st.session_state.get(f"kolizia_zmazat_potvrd_{kontext}"):
+        potvrd = st.checkbox(
+            "Potvrdiť zmazanie kolíznych záznamov z úložiska",
+            key=f"kolizia_zmazat_chk_{kontext}",
+        )
+        if potvrd and st.button("Zmazať natrvalo", key=f"kolizia_zmazat_ok_{kontext}"):
+            _zmaz_kolizne_zaznamy_z_precheck(precheck)
+            st.session_state.pop(f"kolizia_zmazat_potvrd_{kontext}", None)
+            _vycisti_dispatch_session()
+            st.rerun()
+    if st.session_state.get("dispatch_upravit_termin"):
+        st.caption("Upravte dátum, čas alebo travel buffer. Kolízia sa prepočíta z aktuálnych dát.")
 
 
 def _bezpecne_volaj_dirigenta(conductor: EtienNeurosytemConductor, fn_name: str, default: Any, *args: Any, **kwargs: Any) -> Any:
@@ -3470,6 +3575,9 @@ if diag_view == "samooprava":
         st.success("Žiadne anomálie na diagnostiku.")
     st.caption("Samooprava je vypnutá. Live databáza sa bez ručnej kontroly nemení.")
     st.button("🛠️ Opraviť problémy na pozadí", key="btn_fix_anomalies_diag", disabled=True)
+    policy_samo = st.session_state.get("dispatch_policy_vysledok")
+    if isinstance(policy_samo, dict):
+        _vykresli_kolizia_akcie(policy_samo, kontext="samooprava")
 
 elif diag_view == "sondar":
     st.header("📥 Sondár – stav")
@@ -3707,9 +3815,34 @@ elif "Systém & Diagnostika" in menu:
         etag_kratky = str(st.session_state.get("calendar_etag") or "")[:12] or "—"
         st.caption(f"ETag {etag_kratky} · payload_hash {hash_kratky}")
         policy = st.session_state.get("dispatch_policy_vysledok")
+        try:
+            from moduly.dispatch_policy_modul import vyhodnot_pre_nahlad
+
+            datum_form = st.session_state.get("form_datum_akcie")
+            if datum_form:
+                policy = vyhodnot_pre_nahlad(
+                    {
+                        "datum": datum_form.strftime("%Y-%m-%d") if hasattr(datum_form, "strftime") else str(datum_form)[:10],
+                        "cas": str(st.session_state.get("form_sluzba_od") or "09:00")[:5],
+                        "koniec": str(st.session_state.get("form_sluzba_do") or "15:00")[:5],
+                        "miesto": str(st.session_state.get("form_miesto") or ""),
+                        "km_tam": float(st.session_state.get("form_km") or 0.0),
+                        "km": float(st.session_state.get("form_km") or 0.0),
+                        "buffer_minut": int(st.session_state.get("form_travel_buffer_min") or 0),
+                    },
+                    dry_run=True,
+                    buffer_minut=int(st.session_state.get("form_travel_buffer_min") or 0) or None,
+                )
+                st.session_state["dispatch_policy_vysledok"] = policy
+        except Exception:
+            pass
         if isinstance(policy, dict):
             st.caption(_text_bez_hashu(str(policy.get("vysvetlenie") or policy.get("dovod") or "Dispatch policy je pripravená.")))
             st.caption(f"Travel buffer {policy.get('buffer_minut') or '—'} min")
+            _vykresli_kolizia_akcie(policy, kontext="diag")
+        if st.button("Vyčistiť cache kolízií", key="btn_diag_vycisti_kolizie"):
+            _vycisti_dispatch_session()
+            st.rerun()
 
     df_kj_side = nacitaj_knihu_jazd_df(limit=500)
     km_jazdy_spolu = float(df_kj_side["km_spolu"].sum()) if (not df_kj_side.empty and "km_spolu" in df_kj_side.columns) else 0.0
@@ -3752,6 +3885,55 @@ elif "Systém & Diagnostika" in menu:
     if isinstance(df_diag, pd.DataFrame) and not df_diag.empty:
         with st.expander("Hromadný prehľad dopytov", expanded=False):
             st.dataframe(df_diag, use_container_width=True, hide_index=True)
+
+    with st.expander("Reset testovacích dát", expanded=False):
+        st.caption(
+            "Najprv sa vytvorí záloha asistent.db, search/runtime indexov, Archív JSON, "
+            "logs/outbox_audit.jsonl a existujúceho zalohy_db/. "
+            "Reset zmaže dopyty, výjazdy, knihu jázd, koncepty FA, Outbox a lokálne indexy. "
+            "Partneri, .env, tokeny a connectors_modul ostávajú bez zmeny."
+        )
+        try:
+            from moduly.reset_dat_modul import nahlad_resetu, vykonaj_reset, zalohuj_pred_resetom
+
+            nahlad = nahlad_resetu()
+            for tabulka, pocet in (nahlad.get("pocty") or {}).items():
+                st.caption(f"{tabulka}: {pocet}")
+            zaloha_plan = nahlad.get("zaloha") or {}
+            st.caption("Záloha: " + str(zaloha_plan.get("ciel_vzor") or "zalohy_db/reset_YYYYMMDD_HHMMSS/"))
+            for polozka in zaloha_plan.get("polozky") or []:
+                stav = "pripravené" if polozka.get("existuje") else "chýba"
+                st.caption(f"{polozka.get('kluc')}: {stav} → {polozka.get('ciel_nazov')}")
+        except Exception:
+            nahlad = {}
+            st.caption("Náhľad resetu sa nepodarilo načítať.")
+        if st.button("Len zálohovať, bez mazania", key="btn_reset_len_zaloha"):
+            try:
+                from moduly.reset_dat_modul import zalohuj_pred_resetom
+
+                zaloha = zalohuj_pred_resetom()
+                if zaloha.get("ok"):
+                    st.success("Záloha hotová: " + str(zaloha.get("priecinok") or "zalohy_db"))
+                else:
+                    st.error(str(zaloha.get("dovod") or "Záloha zlyhala."))
+            except Exception as exc:
+                st.error("Záloha zlyhala: " + str(exc))
+        potvrd_reset = st.checkbox("Rozumiem, že reset zmaže testovacie záznamy po zálohe", key="reset_dat_chk")
+        fraza = st.text_input("Pre potvrdenie napíšte RESET", key="reset_dat_fraza")
+        if st.button("Zálohovať a resetovať testovacie dáta", key="btn_reset_dat"):
+            if not potvrd_reset or str(fraza or "").strip() != "RESET":
+                st.warning("Reset sa nespustil. Zaškrtnite potvrdenie a napíšte RESET.")
+            else:
+                vysledok = vykonaj_reset(dry_run=False, potvrdene=True, zaloha=True)
+                if vysledok.get("ok"):
+                    _vycisti_dispatch_session()
+                    st.success(
+                        "Reset dokončený. Záloha: "
+                        + str((vysledok.get("zaloha") or {}).get("priecinok") or "zalohy_db")
+                    )
+                    st.rerun()
+                else:
+                    st.error(str(vysledok.get("dovod") or "Reset zlyhal."))
 
 elif "Veliteľský mostík" in menu:
     st.markdown(
@@ -4232,6 +4414,14 @@ elif "Veliteľský mostík" in menu:
             use_container_width=True,
             on_click=_zmaz_aktualnu_trasu_z_cache,
         )
+        st.number_input(
+            "Travel buffer (min)",
+            min_value=0,
+            max_value=600,
+            step=15,
+            key="form_travel_buffer_min",
+            help="0 = automaticky z km. Kolízia ostáva len upozornenie.",
+        )
         st.markdown("</div>", unsafe_allow_html=True)
 
         with st.expander("Úprava výpočtu, palivo, cena a spotreba", expanded=True):
@@ -4387,6 +4577,15 @@ elif "Veliteľský mostík" in menu:
                 }
             )
             aktualny_hash = str(st.session_state.get(PREVIEW_HASH_KEY) or payload_hash(nahlad_payload))
+            buffer_override = int(st.session_state.get("form_travel_buffer_min") or 0)
+            termin_sig = (
+                f"{cmd_datum.strftime('%Y-%m-%d')}|{sluzba_od_val.strftime('%H:%M')}|"
+                f"{sluzba_do_val.strftime('%H:%M')}|{float(form_km or 0.0)}|{buffer_override}"
+            )
+            if st.session_state.get("dispatch_termin_sig") != termin_sig:
+                st.session_state["dispatch_termin_sig"] = termin_sig
+                st.session_state.pop("dispatch_kolizia_ignorovana", None)
+                st.session_state.pop("dispatch_kolizia_sig", None)
             dispatch_navrh = {
                 "datum": cmd_datum.strftime("%Y-%m-%d"),
                 "cas": sluzba_od_val.strftime("%H:%M"),
@@ -4396,7 +4595,9 @@ elif "Veliteľský mostík" in menu:
                 "miesto": str(form_miesto_akcie or form_miesto or "").strip(),
                 "partner": str(form_miesto or form_miesto_akcie or "").strip(),
                 "klient": str(form_miesto or form_miesto_akcie or "").strip(),
-                "km": float(km_spolu_efektivne),
+                "km_tam": float(form_km or 0.0),
+                "km": float(form_km or 0.0),
+                "buffer_minut": buffer_override,
                 "payload_hash": aktualny_hash,
                 "verzia": aktualny_hash or "1",
             }
@@ -4405,11 +4606,13 @@ elif "Veliteľský mostík" in menu:
                 payload_hash=aktualny_hash,
                 ocakavany_hash=aktualny_hash,
                 dry_run=True,
+                buffer_minut=buffer_override or None,
             )
             aktualny_etag = vypocitaj_etag(dispatch_navrh)
             st.session_state["calendar_payload_hash"] = aktualny_hash
             st.session_state["calendar_etag"] = aktualny_etag
             st.session_state["dispatch_policy_vysledok"] = dispatch_vysledok
+            _vykresli_kolizia_akcie(dispatch_vysledok, kontext="mostik")
         except Exception:
             pass
 
@@ -4465,6 +4668,11 @@ elif "Veliteľský mostík" in menu:
                     poznamka_zapis += (
                         " | Schválenie Pi–Ne: čas + práca "
                         f"({datetime.now().strftime('%Y-%m-%d %H:%M')})"
+                    )
+                if st.session_state.get("dispatch_kolizia_ignorovana"):
+                    poznamka_zapis += " | " + str(
+                        st.session_state.get("dispatch_kolizia_poznamka")
+                        or "Vedomá výnimka kolízie termínu."
                     )
 
                 novy_id = vloz_dopyt(
@@ -4547,14 +4755,14 @@ elif "Veliteľský mostík" in menu:
 
 elif "Kniha jázd" in menu:
     st.header("🚗 Automatická Kniha jázd (SR & ČR)")
-    st.caption("Automaticky generovaná evidencia jázd nadväzná na uložené dopyty a výjazdy z Veliteľského mostíka.")
+    st.caption("Evidencia jázd vzniká až po výslovnom uložení dopytu alebo výjazdu. Náhľad termínu sem nič nezapisuje.")
 
     f_col1, f_col2 = st.columns([1.4, 2.6])
     kj_kraj_filter = f_col1.selectbox("Filter krajiny", ["VŠETKY", "SR", "ČR"], key="kj_kraj_filter")
     df_kj = nacitaj_knihu_jazd_df(krajina_filter=kj_kraj_filter, limit=500)
 
     if df_kj.empty:
-        st.info("Zatiaľ nie sú v knihe jázd žiadne záznamy. Vytvoria sa automaticky pri uložení terénneho výjazdu na Veliteľskom mostíku.")
+        st.info("Zatiaľ nie sú v knihe jázd žiadne záznamy. Vytvoria sa až po uložení terénneho výjazdu na Veliteľskom mostíku.")
     else:
         km_tot = float(df_kj["km_spolu"].sum()) if "km_spolu" in df_kj.columns else 0.0
         eur_palivo = float(df_kj[df_kj["mena"] == "EUR"]["naklad_palivo"].sum()) if {"mena", "naklad_palivo"}.issubset(df_kj.columns) else 0.0
@@ -4567,6 +4775,36 @@ elif "Kniha jázd" in menu:
         m4.metric("Palivo ČR", peniaze(czk_palivo, "CZK"))
 
         st.dataframe(df_kj, use_container_width=True, hide_index=True)
+
+        kj_ids = [int(x) for x in df_kj["id"].dropna().tolist()] if "id" in df_kj.columns else []
+        if kj_ids:
+            kj_id = st.selectbox("Vyberte ID záznamu", kj_ids, key="kj_akcia_id")
+            k1, k2, k3 = st.columns(3)
+            if k1.button("Ignorovať", key="kj_btn_ignorovat"):
+                st.session_state["dispatch_kolizia_ignorovana"] = True
+                st.session_state["dispatch_kolizia_poznamka"] = (
+                    f"Vedomá výnimka pri zázname knihy jázd #{kj_id} "
+                    f"({datetime.now().strftime('%Y-%m-%d %H:%M')})."
+                )
+                st.info(st.session_state["dispatch_kolizia_poznamka"])
+            if k2.button("Upraviť", key="kj_btn_upravit"):
+                st.session_state["dispatch_upravit_termin"] = True
+                st.session_state[NAV_MENU_KEY] = "⚡ Veliteľský mostík (Dashboard)"
+                st.rerun()
+            if k3.button("Zmazať", key="kj_btn_zmazat"):
+                st.session_state["kj_zmazat_potvrd"] = True
+            if st.session_state.get("kj_zmazat_potvrd"):
+                potvrd_kj = st.checkbox("Potvrdiť zmazanie záznamu z knihy jázd", key="kj_zmazat_chk")
+                if potvrd_kj and st.button("Zmazať natrvalo", key="kj_btn_zmazat_ok"):
+                    from databaze import zmaz_zaznam_knihy_jazd
+
+                    if zmaz_zaznam_knihy_jazd(int(kj_id)):
+                        st.session_state.pop("kj_zmazat_potvrd", None)
+                        st.session_state.pop("dispatch_policy_vysledok", None)
+                        st.success(f"Záznam knihy jázd #{kj_id} bol zmazaný.")
+                        st.rerun()
+                    else:
+                        st.warning("Záznam sa nepodarilo zmazať.")
 
         csv_bytes = df_kj.to_csv(index=False).encode("utf-8-sig")
         st.download_button(

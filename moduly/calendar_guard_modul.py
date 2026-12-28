@@ -149,6 +149,7 @@ def kolizny_precheck(
             kolizie.append(
                 {
                     "id": polozka.get("id") or "",
+                    "zdroj": polozka.get("zdroj") or "",
                     "nazov": polozka.get("nazov") or polozka.get("miesto") or "Udalosť",
                     "od": p_od,
                     "do": p_do,
@@ -180,6 +181,7 @@ def priprav_zapis(
     ocakavany_etag: str | None = None,
     aktualny_zaznam: dict[str, Any] | None = None,
     buffer_minut: int = PREDVOLENY_BUFFER_MIN,
+    travel_buffer_min: int | None = None,
     live_zapis: bool = False,
     dry_run: bool = True,
     schvalene_clovekom: bool = False,
@@ -188,7 +190,12 @@ def priprav_zapis(
     aktualny_hash: str | None = None,
 ) -> dict[str, Any]:
     """Pripraví rozhodnutie o zápise. Pri dry_run nikdy nepovolí zápis."""
-    precheck = kolizny_precheck(navrh, existujuce, buffer_minut=buffer_minut)
+    precheck = kolizny_precheck(
+        navrh,
+        existujuce,
+        buffer_minut=buffer_minut,
+        travel_buffer_min=travel_buffer_min,
+    )
     zaznam = aktualny_zaznam if aktualny_zaznam is not None else navrh
     etag = over_etag(ocakavany_etag, zaznam)
     hash_aktualny = str(aktualny_hash or "").strip() or vypocitaj_payload_hash_zapisu(
@@ -205,12 +212,8 @@ def priprav_zapis(
         schvalene_clovekom=schvalene_clovekom,
     )
     hash_blok = povolene and not hash_kontrola.get("ok")
-    blokovane = (
-        (not etag["ok"])
-        or (precheck["ma_koliziu"] and not kolizia_potvrdena)
-        or (not povolene)
-        or hash_blok
-    )
+    # Kolízia / travel buffer je upozornenie. Lokálny tok a náhľad tým neblokujeme.
+    blokovane = (not etag["ok"]) or (not povolene) or hash_blok
     dovod = ""
     if dry_run is not False:
         dovod = "Zápis do kalendára je vypnutý (DRY-RUN)."
@@ -221,7 +224,7 @@ def priprav_zapis(
     elif hash_blok:
         dovod = str(hash_kontrola.get("dovod") or "")
     elif precheck["ma_koliziu"] and not kolizia_potvrdena:
-        dovod = str(precheck.get("dovod") or "")
+        dovod = str(precheck.get("dovod") or "Kolízia termínu je upozornenie, nie tvrdý blok.")
     return {
         "ok": not blokovane,
         "zapis_povoleny": povolene and not blokovane,
@@ -230,6 +233,9 @@ def priprav_zapis(
         "etag": etag,
         "payload_hash": hash_kontrola,
         "dovod": dovod,
+        "ma_koliziu": bool(precheck.get("ma_koliziu")),
+        "kolizia_blokuje": False,
+        "kolizia_potvrdena": kolizia_potvrdena is True,
     }
 
 

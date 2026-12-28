@@ -396,6 +396,8 @@ def zostav_action_packet(
             "zapisane_do_kalendara": False,
         },
         "navrhy_rieseni": navrhy_rieseni(obj, kontrola, kolizia=kolizia),
+        "kolizia": bool(kolizia),
+        "kolizia_blokuje": False,
         "dry_run": True,
         "schvalene_clovekom": False,
         "zapisane_do_kalendara": False,
@@ -429,8 +431,8 @@ class EvolvePamet:
         self.videne_hashe[vstup_hash] = int(self.videne_hashe.get(vstup_hash, 0)) + 1
 
     def kolizia_terminu(self, datum: str) -> bool:
-        den = str(datum or "").strip()
-        return bool(den) and den in self.datumy
+        """Pamäť náhľadu nie je zdroj kolízie. Termín sa počíta z aktuálnych dát."""
+        return False
 
     def zapamataj_datum(self, datum: str) -> None:
         den = str(datum or "").strip()
