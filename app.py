@@ -3478,7 +3478,24 @@ elif diag_view == "gcal":
         st.metric("Lokálne väzby", int(pocet_vazieb or 0))
     except Exception:
         st.info("Lokálne väzby sa nepodarilo načítať.")
-    st.caption("Zápis do Google Kalendára prebehne až po odsúhlasení formulára.")
+    st.caption("Ostrý zápis do Google Kalendára ostáva vypnutý. Lokálny zápis dopytu na tom nezávisí.")
+    try:
+        from datetime import date as _diag_date
+        from moduly.gcal_sync_modul import _lokalne_diagnostiky_terminu
+
+        diag_den = _diag_date.today().isoformat()
+        with st.expander("Lokálna diagnostika termínov", expanded=False):
+            diagnostiky = _lokalne_diagnostiky_terminu(diag_den, 0, 24 * 60)
+            if diagnostiky:
+                for riadok in diagnostiky:
+                    st.caption(str(riadok))
+            else:
+                st.caption("Pre dnešný deň nie sú lokálne diagnostické záznamy.")
+            hash_kratky = str(st.session_state.get("calendar_payload_hash") or "")[:12] or "—"
+            etag_kratky = str(st.session_state.get("calendar_etag") or "")[:12] or "—"
+            st.caption(f"ETag {etag_kratky} · payload_hash {hash_kratky}")
+    except Exception as exc:
+        st.caption(f"Diagnostika kalendára sa nenačítala: {type(exc).__name__}")
     st.session_state["gcal_write_enabled"] = False
     st.session_state["gcal_dry_run"] = True
     st.session_state["gcal_schvalene_clovekom"] = False
@@ -3703,6 +3720,14 @@ elif "Systém & Diagnostika" in menu:
         st.rerun()
 
     _vykresli_outbox_detail()
+    with st.expander("Dispečing a kalendár – technický detail", expanded=False):
+        hash_kratky = str(st.session_state.get("calendar_payload_hash") or "")[:12] or "—"
+        etag_kratky = str(st.session_state.get("calendar_etag") or "")[:12] or "—"
+        st.caption(f"ETag {etag_kratky} · payload_hash {hash_kratky}")
+        policy = st.session_state.get("dispatch_policy_vysledok")
+        if isinstance(policy, dict):
+            st.caption(_text_bez_hashu(str(policy.get("vysvetlenie") or policy.get("dovod") or "Dispatch policy je pripravená.")))
+            st.caption(f"Travel buffer {policy.get('buffer_minut') or '—'} min")
 
     df_kj_side = nacitaj_knihu_jazd_df(limit=500)
     km_jazdy_spolu = float(df_kj_side["km_spolu"].sum()) if (not df_kj_side.empty and "km_spolu" in df_kj_side.columns) else 0.0
@@ -4337,21 +4362,6 @@ elif "Veliteľský mostík" in menu:
         )
 
         ma_vyplneny_ciel = bool(str(form_miesto or form_miesto_akcie or "").strip())
-        prekrytie = _over_prekrytie_terminu(
-            cmd_datum,
-            str(form_miesto or form_miesto_akcie or "").strip(),
-            kraj_kod,
-            cesta_od_val.strftime("%H:%M"),
-            sluzba_do_val.strftime("%H:%M"),
-        )
-        info_rezimu = _tiche_info_rezimu(cmd_datum, audit_vynimky, False, ma_vyplneny_ciel)
-        rozhodnutie = _rozhodnutie_zapisu(
-            ma_ciel=ma_vyplneny_ciel,
-            piatok_zasah=zasah_ho,
-            dovody_piatok=dovody_ho,
-            potvrdena=bool(st.session_state.get("chk_potvrd_vynimku", False)),
-            info=info_rezimu,
-        )
         _bezpecne_volaj_dirigenta(
             neuro,
             "evaluate_schedule_and_economics",
@@ -4364,57 +4374,19 @@ elif "Veliteľský mostík" in menu:
             km=km_spolu_efektivne,
             ubytovanie_eur=form_ubyt,
             krajina=kraj_kod,
-            vynimka_potvrdena=bool(rozhodnutie["vynimka_potvrdena"]),
+            vynimka_potvrdena=False,
             partner_nazov=form_miesto,
             mena_vstupu=mena_kod,
         )
-        if ma_vyplneny_ciel or rozhodnutie["requires_override"]:
-            st.markdown(
-                f'<div class="etien-zona-stav">{html.escape(str(rozhodnutie["odznak"]))} '
-                f'Zóna: {html.escape(str(rozhodnutie["zona"]))}</div>',
-                unsafe_allow_html=True,
-            )
         if bool(st.session_state.get(MISSING_TARGET_ATTEMPT_KEY, False)) and not ma_vyplneny_ciel:
             st.warning("🟠 Doplňte cieľ, partnera alebo región.")
-        if rozhodnutie["requires_override"]:
-            _zobraz_blok_vynimky(list(rozhodnutie["dovody"]), kontext_vynimky, bool(rozhodnutie["vynimka_potvrdena"]))
-            rozhodnutie = _rozhodnutie_zapisu(
-                ma_ciel=ma_vyplneny_ciel,
-                piatok_zasah=True,
-                dovody_piatok=dovody_ho,
-                potvrdena=bool(st.session_state.get("chk_potvrd_vynimku", False)),
-                info=info_rezimu,
-            )
-        for poznamka in rozhodnutie["info"]:
-            st.caption(poznamka)
-        if ma_vyplneny_ciel:
-            gcal_kolizie = prekrytie.get("gcal_kolizie") if isinstance(prekrytie.get("gcal_kolizie"), list) else []
-            if gcal_kolizie:
-                for kolizia in gcal_kolizie:
-                    if not isinstance(kolizia, dict):
-                        continue
-                    od_k = str(kolizia.get("od") or "").strip()
-                    do_k = str(kolizia.get("do") or "").strip()
-                    cas_k = f"{od_k}–{do_k}" if do_k else od_k
-                    nazov_k = str(kolizia.get("nazov") or "Udalosť").strip()
-                    st.warning(f"Google Kalendár: {cas_k} · {nazov_k}")
-            elif not bool(prekrytie.get("gcal_dostupny")):
-                st.caption(str(prekrytie.get("dovod") or "Google Kalendár sa nepodarilo overiť."))
-            if not gcal_kolizie:
-                for diagnostika in prekrytie.get("lokalne_diagnostiky") or []:
-                    text_diag = str(diagnostika or "").strip()
-                    if text_diag:
-                        st.caption(text_diag)
-        if rozhodnutie["blokovat_zapis"]:
-            prehraj_zvuk_vynimky(zvuk_vynimky)
 
-        blokovane_bez_potvrdenia = bool(rozhodnutie["blokovat_zapis"])
-        vyzaduje_odsuhlasenie = bool(rozhodnutie["requires_override"])
-        potvrdena_vynimka_val = bool(rozhodnutie["vynimka_potvrdena"])
+        vyzaduje_odsuhlasenie = False
+        potvrdena_vynimka_val = False
 
         try:
             from moduly.calendar_guard_modul import vypocitaj_etag
-            from moduly.dispatch_policy_modul import vyhodnot_pre_nahlad, vysvetlenie_dispatch
+            from moduly.dispatch_policy_modul import vyhodnot_pre_nahlad
             from moduly.preview_hub_modul import PREVIEW_HASH_KEY, build_inquiry_payload, payload_hash
 
             nahlad_payload = build_inquiry_payload(
@@ -4459,42 +4431,8 @@ elif "Veliteľský mostík" in menu:
             st.session_state["calendar_payload_hash"] = aktualny_hash
             st.session_state["calendar_etag"] = aktualny_etag
             st.session_state["dispatch_policy_vysledok"] = dispatch_vysledok
-            precheck = dispatch_vysledok.get("precheck") if isinstance(dispatch_vysledok.get("precheck"), dict) else {}
-            kolizie = precheck.get("kolizie") if isinstance(precheck.get("kolizie"), list) else []
-            chyba_termin = bool(precheck.get("ma_koliziu") or kolizie)
-            hash_ok = dispatch_vysledok.get("hash_zhoda") is not False
-            lokalita_chyba = (not ma_vyplneny_ciel) and bool(st.session_state.get(MISSING_TARGET_ATTEMPT_KEY, False))
-            problem = ""
-            navrh = ""
-            if lokalita_chyba:
-                problem = "Chýba lokalita, termín sa nedá spoľahlivo overiť."
-                navrh = "Čo s tým: doplniť lokalitu."
-            elif chyba_termin:
-                problem = "Termín koliduje alebo travel buffer nesedí."
-                navrh = "Čo s tým: posun termínu alebo online forma."
-            elif not hash_ok:
-                problem = "Náhľad sa zmenil, dispečing treba prepočítať."
-                navrh = "Čo s tým: skontrolujte údaje a zopakujte náhľad."
-            if problem:
-                st.warning(problem)
-                st.caption(navrh)
-                with st.expander("Detail problému", expanded=False):
-                    if kolizie:
-                        for kolizia in kolizie:
-                            if isinstance(kolizia, dict):
-                                st.caption(
-                                    f"Kolízia: {kolizia.get('od') or '—'}–{kolizia.get('do') or '—'} · {kolizia.get('nazov') or 'Udalosť'}"
-                                )
-                    st.caption(_text_bez_hashu(vysvetlenie_dispatch(dispatch_vysledok)))
-                    st.caption(f"Travel buffer {dispatch_vysledok.get('buffer_minut') or '—'} min")
-                    st.caption(
-                        f"ETag {(aktualny_etag or '')[:12]} · payload_hash {(aktualny_hash or '')[:12]}"
-                    )
-        except Exception as exc:
-            st.warning("Dispečing sa nepodarilo vyhodnotiť.")
-            st.caption("Čo s tým: skontrolujte údaje a skúste znova.")
-            with st.expander("Detail problému", expanded=False):
-                st.caption(type(exc).__name__)
+        except Exception:
+            pass
 
         sync_col, fa_col, _sync_rest = st.columns([1.15, 1.4, 2.45])
         with sync_col:
@@ -4502,10 +4440,8 @@ elif "Veliteľský mostík" in menu:
                 "Sync do GCal",
                 value=False,
                 key="chk_sync_gcal",
-                disabled=True,
-                help="Kalendár sa zapisuje až po odsúhlasení formulára.",
+                help="Voliteľné. Lokálny zápis prebehne aj bez Google Kalendára.",
             )
-            sync_do_gcal = False
         with fa_col:
             pripravit_koncept_fa = st.checkbox(
                 "Pripraviť koncept FA",
@@ -4528,8 +4464,6 @@ elif "Veliteľský mostík" in menu:
             elif predstartove_chyby:
                 for p_err in predstartove_chyby:
                     st.warning(f"⚠️ {p_err}")
-            elif blokovane_bez_potvrdenia:
-                st.warning("Tento záznam vyžaduje potvrdenie výnimky.")
             else:
                 stav_zapisu = (
                     "SCHVÁLENÉ (VÝNIMKA)"
@@ -4751,118 +4685,6 @@ elif "Veliteľský mostík" in menu:
                 kj_msg = f" + Kniha jázd #{kj_id}" if kj_id else ""
                 st.toast(f"Záznam #{novy_id}{kj_msg}{gcal_msg}{fa_msg} bol uložený ({stav_zapisu}).")
                 st.rerun()
-
-        st.checkbox(
-            "Odsúhlasujem vyplnený formulár",
-            value=False,
-            key="chk_odsuhlas_formular",
-        )
-        if st.button(
-            "Odsúhlasiť a zapísať do Google Kalendára",
-            key="btn_odsuhlas_gcal",
-            disabled=not bool(st.session_state.get("chk_odsuhlas_formular")),
-            use_container_width=True,
-        ):
-            if not ma_vyplneny_ciel:
-                st.session_state[MISSING_TARGET_ATTEMPT_KEY] = True
-                st.rerun()
-            elif blokovane_bez_potvrdenia:
-                st.warning("Tento záznam vyžaduje potvrdenie výnimky.")
-            else:
-                from databaze import aktualizuj_dopyt
-                from moduly.gcal_sync_modul import zapis_formular_po_odsuhlaseni
-
-                ciel_cisty = str(form_miesto or form_miesto_akcie or "").strip()
-                datum_akcie_str = cmd_datum.strftime("%Y-%m-%d")
-                sluzba_na_zapis = _rozpoznaj_sluzbu_zo_skratky_alebo_textu(
-                    str(sluzba_kombi or "").strip(), predvolena="Individuálna supervízia (SI)"
-                )
-                aktivny_id = st.session_state.get(AKTIVNY_DOPYT_ID_KEY)
-                try:
-                    aktivny_id = int(aktivny_id) if aktivny_id not in (None, "", 0, "0") else 0
-                except (TypeError, ValueError):
-                    aktivny_id = 0
-                if not aktivny_id:
-                    aktivny_id = vloz_dopyt(
-                        {
-                            "datum_vytvorenia": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                            "sluzby": sluzba_na_zapis,
-                            "hodiny": float(spolu_hodiny),
-                            "miesto": str(st.session_state.get("form_miesto_akcie") or ciel_cisty).strip() or ciel_cisty,
-                            "org": ciel_cisty,
-                            "email": str(st.session_state.get("form_kontakt_email") or "").strip(),
-                            "telefon": str(st.session_state.get("form_kontakt_telefon") or "").strip(),
-                            "krajina": kraj_kod,
-                            "datum_akcie": datum_akcie_str,
-                            "cas": sluzba_od_val.strftime("%H:%M"),
-                            "stav": "SCHVÁLENÉ",
-                            "poznamka": str(st.session_state.get("form_poznamka") or "").strip(),
-                        }
-                    )
-                    if aktivny_id:
-                        st.session_state[AKTIVNY_DOPYT_ID_KEY] = aktivny_id
-                elif aktivny_id:
-                    aktualizuj_dopyt(
-                        int(aktivny_id),
-                        {
-                            "sluzby": sluzba_na_zapis,
-                            "hodiny": float(spolu_hodiny),
-                            "miesto": str(st.session_state.get("form_miesto_akcie") or ciel_cisty).strip() or ciel_cisty,
-                            "org": ciel_cisty,
-                            "email": str(st.session_state.get("form_kontakt_email") or "").strip(),
-                            "telefon": str(st.session_state.get("form_kontakt_telefon") or "").strip(),
-                            "datum_akcie": datum_akcie_str,
-                            "cas": sluzba_od_val.strftime("%H:%M"),
-                            "poznamka": str(st.session_state.get("form_poznamka") or "").strip(),
-                            "stav": "SCHVÁLENÉ",
-                        },
-                    )
-                vysledok_gcal = zapis_formular_po_odsuhlaseni(
-                    {
-                        "dopyt_id": aktivny_id,
-                        "datum": datum_akcie_str,
-                        "cas": sluzba_od_val.strftime("%H:%M"),
-                        "cas_od": sluzba_od_val.strftime("%H:%M"),
-                        "koniec": sluzba_do_val.strftime("%H:%M"),
-                        "cas_do": sluzba_do_val.strftime("%H:%M"),
-                        "hodiny": float(spolu_hodiny),
-                        "sluzba": sluzba_na_zapis,
-                        "organizacia": ciel_cisty,
-                        "partner": ciel_cisty,
-                        "klient": ciel_cisty,
-                        "miesto": str(st.session_state.get("form_miesto_akcie") or ciel_cisty).strip() or ciel_cisty,
-                        "email": str(st.session_state.get("form_kontakt_email") or "").strip(),
-                        "telefon": str(st.session_state.get("form_kontakt_telefon") or "").strip(),
-                        "poznamka": str(st.session_state.get("form_poznamka") or "").strip(),
-                        "krajina": kraj_kod,
-                        "odchod": cesta_od_val.strftime("%H:%M"),
-                        "navrat": cesta_do_val.strftime("%H:%M"),
-                        "cesta_do": cesta_do_val.strftime("%H:%M"),
-                        "vyzaduje_vynimku": bool(vyzaduje_odsuhlasenie),
-                        "vynimka_potvrdena": bool(potvrdena_vynimka_val),
-                        "kolizia_potvrdena": bool(potvrdena_vynimka_val),
-                    },
-                    potvrdene_clovekom=True,
-                )
-                st.session_state["gcal_odsuhlasenie_vysledok"] = vysledok_gcal
-                if vysledok_gcal.get("zapisane_do_kalendara") or (
-                    vysledok_gcal.get("ok") and str(vysledok_gcal.get("gcal_event_id") or "").strip()
-                ):
-                    sprava_gcal = str(vysledok_gcal.get("message") or "Udalosť je v Google Kalendári.")
-                    st.success(sprava_gcal)
-                    st.toast(sprava_gcal)
-                    odkaz = str(vysledok_gcal.get("htmlLink") or vysledok_gcal.get("url") or "").strip()
-                    if odkaz:
-                        st.markdown(f"[Otvoriť udalosť v kalendári]({odkaz})")
-                else:
-                    st.warning(str(vysledok_gcal.get("message") or "Zápis do kalendára sa nevykonal."))
-        gcal_odsuhlasenie = st.session_state.get("gcal_odsuhlasenie_vysledok")
-        if isinstance(gcal_odsuhlasenie, dict) and gcal_odsuhlasenie.get("message") and not st.session_state.get("btn_odsuhlas_gcal"):
-            if gcal_odsuhlasenie.get("zapisane_do_kalendara"):
-                st.success(str(gcal_odsuhlasenie.get("message")))
-                odkaz = str(gcal_odsuhlasenie.get("htmlLink") or gcal_odsuhlasenie.get("url") or "").strip()
-                if odkaz:
-                    st.markdown(f"[Otvoriť udalosť v kalendári]({odkaz})")
 
     _gmail_dokonci_uvodnu_kontrolu()
 
