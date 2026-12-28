@@ -1,5 +1,5 @@
 # ==============================================================================
-# moduly/vstup_brana.py - ZJEDNOTENÁ AUTONÓMNA VSTUPNÁ BRÁNA (MÉDIÁ/DOPYTY & GCAL)
+# moduly/vstup_brana.py - ZJEDNOTENÁ AUTONÓMNA VSTUPNÁ BRÁNA (MÉDIÁ/DOPYTY)
 # ==============================================================================
 
 from __future__ import annotations
@@ -938,7 +938,8 @@ def spracuj_vstup_cez_5_krokov(
 
 
 def _odovzdaj_gcal_do_fakturacie_ak_treba(polozka: dict[str, Any]) -> None:
-    """Pri udalostiach z GCal určených na podklad/predfaktúru prepojí záznam do fakturacia_modul.py."""
+    """Kalendárová vetva je vypnutá."""
+    return
     if not callable(_fa_spracuj_gcal):
         return
     if str(polozka.get("cielovy_objekt") or "") == "KALKULACIA_PREDFAKTURA":
@@ -957,20 +958,19 @@ def spracuj_vstup(
     zname_gcal_udalosti: set[str] | None = None,
 ) -> dict[str, Any]:
     """
-    Jednotný vstupný bod pre externé moduly (napr. gcal_sync_modul.py):
-    Preženie vstup cez 5-krokový motor a pri vetve 'gcal' uloží alebo aktualizuje záznam v dopyty.
+    Jednotný vstupný bod pre externé moduly.
+    Preženie vstup cez 5-krokový motor. Kalendárová vetva sa nespracúva.
     """
     if not isinstance(surovy_vstup, dict):
         return {"moze_pokracovat": False, "stav_spracovania": "CHYBA_VSTUPU"}
 
-    zvolena_vetva = str(
-        vetva
-        or (
-            "gcal"
-            if str(surovy_vstup.get("zdroj_kanal") or surovy_vstup.get("kanal") or "").lower() == "gcal"
-            else "media"
-        )
-    ).strip()
+    zvolena_vetva = str(vetva or "media").strip()
+    if zvolena_vetva.lower() == "gcal" or str(surovy_vstup.get("zdroj_kanal") or surovy_vstup.get("kanal") or "").lower() == "gcal":
+        return {
+            "moze_pokracovat": False,
+            "stav_spracovania": "KANAL_VYPNUTY",
+            "dovod_blokovania": "Kalendárová vetva nie je súčasťou toku.",
+        }
 
     stav = _nacitaj_stav()
     poradie_id: list[str] = list(stav.get("spracovane_id", []))
@@ -978,16 +978,11 @@ def spracuj_vstup(
     hashe = obsahove_hashe if obsahove_hashe is not None else dict(stav.get("obsahove_hashe") or {})
 
     raw_id = str(surovy_vstup.get("id") or surovy_vstup.get("event_id") or "").strip()
-    if not raw_id and zvolena_vetva == "gcal":
-        digest = hashlib.sha256(
-            json.dumps(surovy_vstup, ensure_ascii=False, sort_keys=True).encode("utf-8")
-        ).hexdigest()[:16]
-        raw_id = f"gcal_{digest}"
 
     polozka = {
         **surovy_vstup,
         "id": raw_id,
-        "kanal": "gcal" if zvolena_vetva == "gcal" else str(surovy_vstup.get("kanal") or "media"),
+        "kanal": str(surovy_vstup.get("kanal") or "media"),
     }
     spracovane = spracuj_vstup_cez_5_krokov(
         polozka,
@@ -1005,21 +1000,6 @@ def spracuj_vstup(
     )[:10]
     spracovane["datum_akcie"] = datum_akcie_norm
 
-    if zvolena_vetva == "gcal" and spracovane.get("moze_pokracovat"):
-        dopyt_id = _uloz_gcal_spatnu_vazbu_do_dopytov(spracovane)
-        if dopyt_id > 0:
-            spracovane["dopyt_id"] = dopyt_id
-        _odovzdaj_gcal_do_fakturacie_ak_treba(spracovane)
-        if raw_id:
-            zn.add(raw_id)
-            if raw_id not in poradie_id:
-                poradie_id.append(raw_id)
-            hashe[raw_id] = str(spracovane.get("obsah_hash") or _obsahovy_hash(spracovane))
-            stav["spracovane_id"] = poradie_id[-3000:]
-            stav["obsahove_hashe"] = {k: hashe[k] for k in stav["spracovane_id"] if k in hashe}
-            stav["posledna_kontrola"] = dt.datetime.now().isoformat(timespec="seconds")
-            _uloz_stav(stav)
-
     return spracovane
 
 
@@ -1029,6 +1009,8 @@ def spracuj_vstup(
 
 
 def _uloz_gcal_spatnu_vazbu_do_dopytov(polozka: dict[str, Any]) -> int:
+    """Kalendárová vetva je vypnutá. Do dopytov sa nezapisuje."""
+    return 0
     """Zapíše alebo aktualizuje spätnú väzbu z Google Kalendára v tabuľke dopyty pre ďalší tok."""
     ev_id = str(polozka.get("id") or polozka.get("event_id") or "").strip()
     if not ev_id:
@@ -1120,66 +1102,8 @@ def _uloz_gcal_spatnu_vazbu_do_dopytov(polozka: dict[str, Any]) -> int:
 
 
 def spracuj_spatnu_vazbu_z_kalendara(udalosti_z_kalendara: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """
-    Samostatný autonómny vstup z Google Kalendára:
-    Analyzuje zmeny/nové udalosti z kalendára, vyfiltruje tie, ktoré už vytvoril sám systém
-    (ochrana pred slučkou a duplicitou), a pripraví podklady pre dopyt / kalkuláciu / predfaktúru.
-    """
-    if not isinstance(udalosti_z_kalendara, list) or not udalosti_z_kalendara:
-        return []
-
-    stav = _nacitaj_stav()
-    poradie_id: list[str] = list(stav.get("spracovane_id", []))
-    zname_id: set[str] = set(poradie_id)
-    hashe: dict[str, str] = dict(stav.get("obsahove_hashe") or {})
-    znami_partneri = _nacitaj_partnerov_z_db()
-    alias_mapa = _nacitaj_alias_mapu()
-    zname_gcal_udalosti = _nacitaj_zname_gcal_udalosti()
-    vysledky: list[dict[str, Any]] = []
-
-    for ud in udalosti_z_kalendara:
-        if not isinstance(ud, dict):
-            continue
-        raw_ev_id = str(ud.get("event_id") or ud.get("id") or "").strip()
-        if not raw_ev_id:
-            digest = hashlib.sha256(
-                json.dumps(ud, ensure_ascii=False, sort_keys=True).encode("utf-8")
-            ).hexdigest()[:16]
-            raw_ev_id = f"gcal_{digest}"
-
-        polozka = {**ud, "id": raw_ev_id, "kanal": "gcal"}
-        spracovane = spracuj_vstup_cez_5_krokov(
-            polozka,
-            vetva="gcal",
-            zname_id=zname_id,
-            obsahove_hashe=hashe,
-            znami_partneri=znami_partneri,
-            zname_gcal_udalosti=zname_gcal_udalosti,
-            alias_mapa=alias_mapa,
-        )
-        if not spracovane.get("moze_pokracovat"):
-            continue
-
-        datum_akcie_norm = str(
-            spracovane.get("datum_akcie") or spracovane.get("datum_zisteny") or dt.date.today().strftime("%Y-%m-%d")
-        )[:10]
-        spracovane["datum_akcie"] = datum_akcie_norm
-        dopyt_id = _uloz_gcal_spatnu_vazbu_do_dopytov(spracovane)
-        if dopyt_id > 0:
-            spracovane["dopyt_id"] = dopyt_id
-        _odovzdaj_gcal_do_fakturacie_ak_treba(spracovane)
-
-        zname_id.add(raw_ev_id)
-        if raw_ev_id not in poradie_id:
-            poradie_id.append(raw_ev_id)
-        hashe[raw_ev_id] = str(spracovane.get("obsah_hash") or _obsahovy_hash(spracovane))
-        vysledky.append(spracovane)
-
-    stav["spracovane_id"] = poradie_id[-3000:]
-    stav["obsahove_hashe"] = {k: hashe[k] for k in stav["spracovane_id"] if k in hashe}
-    stav["posledna_kontrola"] = dt.datetime.now().isoformat(timespec="seconds")
-    _uloz_stav(stav)
-    return vysledky
+    """Kalendárová spätná väzba je vypnutá. Vstup sa nespracúva a do dopytov sa nezapisuje."""
+    return []
 
 
 # ==========================================
@@ -1276,11 +1200,10 @@ def nacitaj_nove(
 
 
 def render() -> None:
-    """Diagnostické a ovládacie zobrazenie autonómnej vstupnej brány (médiá + spätná väzba z GCal)."""
-    st.header("🚪 Autonómna vstupná brána (Médiá & Google Kalendár)")
+    """Diagnostické a ovládacie zobrazenie autonómnej vstupnej brány (médiá)."""
+    st.header("🚪 Autonómna vstupná brána (Médiá)")
     st.caption(
-        "5-krokový motor (Analýza → Indukcia → Dedukcia → Overenie → Aplikácia) "
-        "s ochranou pred slučkami zo systémových udalostí Google Kalendára."
+        "5-krokový motor (Analýza → Indukcia → Dedukcia → Overenie → Aplikácia)."
     )
     st.info(zostava_do_dalsiej_kontroly())
 
@@ -1306,20 +1229,3 @@ def render() -> None:
                 )
             else:
                 st.warning("Zadajte text správy.")
-
-    st.markdown("---")
-    st.subheader("📋 Posledné záznamy zo spätnej väzby z Google Kalendára (`dopyty`)")
-    try:
-        with get_connection() as conn:
-            df = pd.read_sql(
-                "SELECT id, datum_vytvorenia, datum_akcie, odosielatel, predmet, org, miesto, hodiny, km, krajina, mena, zona, stav FROM dopyty WHERE zdroj_kanal = 'gcal' ORDER BY id DESC LIMIT 25",
-                conn,
-            )
-    except Exception as exc:
-        _zaznamenaj_chybu(f"Chyba pri načítaní záznamov GCal z dopyty: {exc}")
-        df = pd.DataFrame()
-
-    if df.empty:
-        st.info("Zatiaľ neboli zo spätnej väzby z Google Kalendára uložené žiadne záznamy.")
-    else:
-        st.dataframe(df, use_container_width=True, hide_index=True)

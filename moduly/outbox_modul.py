@@ -1,5 +1,5 @@
 # ==============================================================================
-# moduly/outbox_modul.py - ODOLNÝ OUTBOX PRE EXTERNÉ AKCIE (najprv Google Kalendár)
+# moduly/outbox_modul.py - ODOLNÝ OUTBOX PRE EXTERNÉ AKCIE (e-mail, SMS, WhatsApp)
 # Hlavný zápis dopytu ostáva nezávislý od tokenu, siete aj API.
 # Existujúce tabuľky dopyty / kniha_jazd a Archív sa nemenia.
 # Runtime zámky a audit ostávajú v sidecar súboroch mimo schémy asistent.db.
@@ -17,7 +17,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
-KANALY = ("gcal", "email", "sms", "whatsapp")
+KANALY = ("email", "sms", "whatsapp")
 STAVY = ("PENDING", "SENT", "FAILED_RETRY", "PARKED", "DLQ", "ARCHIVED")
 PREDVOLENE_MAX_POKUSY = 5
 PREDVOLENY_LOCK_TTL_S = 30
@@ -52,7 +52,6 @@ POVOLENE_SECRET_ENV = frozenset(
         "ETIEN_SMTP_PASS",
         "ETIEN_SMTP_FROM",
         "SMTP_FROM",
-        "ETIEN_GCAL_CALENDAR_ID",
     }
 )
 
@@ -631,21 +630,19 @@ def _cititelny_dovod(vysledok: dict[str, Any] | None, vynimka: BaseException | N
         text = str(vynimka).strip() or type(vynimka).__name__
         nizke = text.lower()
         if "token" in nizke or "credential" in nizke:
-            return maskuj_citlive(f"Chýba alebo je neplatný token Google Kalendára: {text}")
+            return maskuj_citlive(f"Chýba alebo je neplatný token: {text}")
         if "scope" in nizke or "insufficient" in nizke:
-            return maskuj_citlive(f"Chýba oprávnenie (scope) pre Google Kalendár: {text}")
+            return maskuj_citlive(f"Chýba oprávnenie (scope): {text}")
         if any(k in nizke for k in ("timed out", "timeout", "network", "connection", "unreachable")):
-            return maskuj_citlive(f"Sieť alebo Google API nie sú dostupné: {text}")
+            return maskuj_citlive(f"Sieť alebo externé API nie sú dostupné: {text}")
         return maskuj_citlive(f"{type(vynimka).__name__}: {text}")
 
     data = vysledok if isinstance(vysledok, dict) else {}
     sprava = str(data.get("message") or data.get("dovod") or data.get("reason") or "").strip()
-    if "Chýba platný token alebo credentials pre Google Kalendár." in sprava:
-        return "Chýba platný token alebo credentials pre Google Kalendár."
     if sprava:
         return maskuj_citlive(sprava)
     if data.get("blocked") and str(data.get("reason") or "") == "dry_run":
-        return "Zápis do Google Kalendára je vypnutý (DRY-RUN / bez jednorazového povolenia)."
+        return "Odoslanie je vypnuté (DRY-RUN / bez jednorazového povolenia)."
     return "Externá akcia sa nepodarila."
 
 
@@ -672,7 +669,6 @@ def _je_parkovanie(dovod: str, vysledok: dict[str, Any] | None = None) -> bool:
     park_tokeny = (
         "dry-run",
         "dry_run",
-        "gcal_write_enabled",
         "jednorazového povolenia",
         "jednorazoveho povolenia",
         "ručnom schválení",
@@ -706,47 +702,7 @@ def _je_parkovanie(dovod: str, vysledok: dict[str, Any] | None = None) -> bool:
 
 def _uspech(vysledok: dict[str, Any] | None) -> bool:
     data = vysledok if isinstance(vysledok, dict) else {}
-    if data.get("ok") is True and data.get("zapisane_do_kalendara") is True:
-        return True
-    if data.get("ok") is True and str(data.get("gcal_event_id") or "").strip():
-        return True
     return data.get("status") == "SENT"
-
-
-def _predvoleny_gcal_odosielatel(job: dict[str, Any]) -> dict[str, Any]:
-    payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
-    from moduly.gcal_sync_modul import odosli_udalost_s_kontrolou
-
-    zdroj_id = None
-    try:
-        if str(job.get("entity_id") or "").strip():
-            zdroj_id = int(job.get("entity_id"))
-    except (TypeError, ValueError):
-        zdroj_id = None
-
-    return odosli_udalost_s_kontrolou(
-        zdroj_modul="outbox",
-        zdroj_id=zdroj_id,
-        sluzba=str(payload.get("sluzba") or "Služba"),
-        organizacia=str(payload.get("partner") or payload.get("miesto") or ""),
-        miesto=str(payload.get("miesto") or payload.get("partner") or ""),
-        datum_str=str(payload.get("datum") or ""),
-        zaciatok_str=str(payload.get("cas") or "09:00"),
-        koniec_str=str(payload.get("koniec") or "15:00"),
-        odchod_str=str(payload.get("odchod") or payload.get("cas") or "09:00"),
-        popis=str(payload.get("poznamka") or ""),
-        krajina_kod=str(payload.get("krajina") or "SR"),
-        vyzaduje_vynimku=bool(payload.get("vyzaduje_vynimku")),
-        vynimka_potvrdena=bool(payload.get("vynimka_potvrdena")),
-        gcal_write_enabled=payload.get("gcal_write_enabled") is True,
-        dry_run=payload.get("dry_run") is not False,
-        schvalene_clovekom=payload.get("schvalene_clovekom") is True,
-        payload_hash=str(payload.get("payload_hash") or ""),
-        ocakavany_hash=str(payload.get("potvrdeny_hash") or payload.get("ocakavany_hash") or payload.get("payload_hash") or ""),
-        ocakavany_etag=str(payload.get("etag") or payload.get("ocakavany_etag") or ""),
-        verzia=str(payload.get("verzia") or payload.get("payload_hash") or "1"),
-        existujuce_terminy=payload.get("existujuce_terminy") if isinstance(payload.get("existujuce_terminy"), list) else None,
-    )
 
 
 def spracuj_job(
@@ -786,8 +742,6 @@ def spracuj_job(
             raise TimeoutError("Outbox timeout vypršal pred odoslaním.")
         if odosielatel is not None:
             vysledok = odosielatel(job) or {}
-        elif kanal == "gcal":
-            vysledok = _predvoleny_gcal_odosielatel(job)
         elif kanal in {"email", "sms", "whatsapp"}:
             from moduly.connectors_modul import spracuj_kanalovy_job
 
@@ -950,7 +904,6 @@ def requeue_dlq_job(
     telo["rezim"] = "draft"
     telo["dry_run"] = True
     telo["potvrdene_clovekom"] = False
-    telo["gcal_write_enabled"] = False
     telo["schvalene_clovekom"] = False
     kanal = str(job.get("channel") or "").strip().lower()
     entity = f"{job.get('entity_id') or 'dlq'}#requeue-{job_id}"
@@ -988,66 +941,6 @@ def requeue_dlq_job(
         db_path,
     )
     return novy
-
-
-def zarad_gcal_ak_sync_zapnuty(
-    sync_do_gcal: Any,
-    entity_id: Any,
-    payload: dict[str, Any] | None,
-    *,
-    gcal_write_enabled: bool = False,
-    dry_run: bool = True,
-    schvalene_clovekom: bool = False,
-    odosielatel: Odosielatel | None = None,
-    db_path: str | None = None,
-) -> dict[str, Any]:
-    """GCal job vznikne len pri výslovne zapnutom Sync do GCal."""
-    if sync_do_gcal is not True:
-        return {
-            "ok": True,
-            "created": False,
-            "skipped": True,
-            "status": "SKIPPED",
-            "channel": "gcal",
-            "entity_id": entity_id,
-        }
-    return zarad_a_skus_gcal(
-        entity_id,
-        payload,
-        gcal_write_enabled=gcal_write_enabled,
-        dry_run=dry_run,
-        schvalene_clovekom=schvalene_clovekom,
-        odosielatel=odosielatel,
-        db_path=db_path,
-    )
-
-
-def zarad_a_skus_gcal(
-    entity_id: Any,
-    payload: dict[str, Any] | None,
-    *,
-    gcal_write_enabled: bool = False,
-    dry_run: bool = True,
-    schvalene_clovekom: bool = False,
-    odosielatel: Odosielatel | None = None,
-    db_path: str | None = None,
-) -> dict[str, Any]:
-    """
-    Zaradí GCal job a spraví jeden pokus.
-    Trojitá brána ostáva v payload; ostrý zápis sa nezapína natvrdo.
-    """
-    telo = dict(payload or {})
-    telo["gcal_write_enabled"] = gcal_write_enabled is True
-    telo["dry_run"] = dry_run is not False
-    telo["schvalene_clovekom"] = schvalene_clovekom is True
-    job = zarad_job("gcal", entity_id, telo, db_path=db_path)
-    if job.get("status") == "SENT":
-        job["ok"] = True
-        return job
-    if job.get("created") is False and job.get("status") in {"PARKED", "DLQ"}:
-        job["ok"] = False
-        return job
-    return spracuj_job(int(job["id"]), odosielatel=odosielatel, db_path=db_path)
 
 
 KANALY_KONCEPT = ("email", "sms", "whatsapp")

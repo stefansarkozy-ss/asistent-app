@@ -1,8 +1,7 @@
 # ==========================================
-# dispecer.py - DISPEČER (plánovanie a zápis)
+# dispecer.py - DISPEČER (plánovanie termínu)
 # Deterministický Python bez LLM a bez API kľúča.
-# Google Kalendár sa zapisuje iba pri gcal_write_enabled is True, dry_run=False
-# a schvalene_clovekom is True. Predvolený režim je dry_run=True.
+# Termín sa iba navrhne. Lokálny zápis ostáva v databáze.
 # ==========================================
 
 from __future__ import annotations
@@ -165,38 +164,16 @@ def _priprav_plan(obj: dict[str, Any]) -> dict[str, Any]:
 
 
 def naplanuj_a_zapis(obj: dict[str, Any] | None, dry_run: bool = True) -> dict[str, Any]:
-    """
-    Naplánuje udalosť z objednávky.
-
-    Bezpečnostná brzda:
-    - dry_run=True (predvolené) nikdy nezapisuje do Google Kalendára
-    - zápis je povolený iba keď gcal_write_enabled is True, dry_run=False
-      a schvalene_clovekom is True
-    """
+    """Naplánuje termín z objednávky. Nič sa nezapisuje mimo lokálnej databázy."""
     if not isinstance(obj, dict):
         obj = {}
 
     plan = _priprav_plan(obj)
-    schvalene = obj.get("schvalene_clovekom") is True
-    dry_run_aktivny = dry_run is not False
-    gcal_write_enabled = obj.get("gcal_write_enabled") is True
-    try:
-        from moduly.gcal_sync_modul import GCAL_OSTRY_ZAPIS_POVOLENY
-
-        if GCAL_OSTRY_ZAPIS_POVOLENY is not True:
-            dry_run_aktivny = True
-            gcal_write_enabled = False
-    except Exception:
-        dry_run_aktivny = True
-        gcal_write_enabled = False
-
     vysledok: dict[str, Any] = {
         "ok": False,
-        "dry_run": dry_run_aktivny,
-        "schvalene_clovekom": schvalene,
-        "gcal_write_enabled": gcal_write_enabled,
+        "dry_run": True,
+        "schvalene_clovekom": False,
         "zapisane_do_kalendara": False,
-        "gcal_event_id": "",
         "plan": plan,
         "dovod": "",
         "trasa": plan.get("trasa"),
@@ -222,117 +199,16 @@ def naplanuj_a_zapis(obj: dict[str, Any] | None, dry_run: bool = True) -> dict[s
             },
             payload_hash=str(obj.get("payload_hash") or ""),
             existujuce=obj.get("existujuce_terminy") if isinstance(obj.get("existujuce_terminy"), list) else None,
-            dry_run=True if dry_run_aktivny else False,
-            gcal_write_enabled=gcal_write_enabled,
-            schvalene_clovekom=schvalene,
+            dry_run=True,
+            schvalene_clovekom=False,
         )
     except Exception:
         vysledok["dispatch_policy"] = {}
 
-    if dry_run_aktivny:
-        vysledok["ok"] = True
-        vysledok["dovod"] = "Termín je iba navrhnutý. Do kalendára sa nič nezapisuje."
-        if (plan.get("trasa") or {}).get("km_chyba"):
-            vysledok["dovod"] += " " + str((plan.get("trasa") or {}).get("upozornenie") or "")
-        obj["dispecing"] = vysledok
-        return obj
-
-    if not schvalene:
-        vysledok["dovod"] = "Do kalendára sa zapisuje len po vašom ručnom schválení."
-        obj["dispecing"] = vysledok
-        return obj
-
-    if not gcal_write_enabled:
-        vysledok["dovod"] = "Jednorazový zápis vyžaduje gcal_write_enabled=True."
-        obj["dispecing"] = vysledok
-        return obj
-
-    try:
-        from moduly.calendar_guard_modul import over_pred_zapisom, vypocitaj_etag, vypocitaj_payload_hash_zapisu
-        from moduly.dispatch_policy_modul import nacitaj_lokalne_terminy, travel_buffer_minut
-
-        guard_zaznam = {
-            **obj,
-            "datum": plan.get("datum"),
-            "cas": plan.get("zaciatok"),
-            "cas_od": plan.get("zaciatok"),
-            "koniec": plan.get("koniec"),
-            "cas_do": plan.get("koniec"),
-            "miesto": plan.get("miesto"),
-            "partner": plan.get("partner"),
-            "klient": plan.get("partner") or plan.get("miesto"),
-            "sluzba": plan.get("sluzba"),
-        }
-        aktualny_hash = vypocitaj_payload_hash_zapisu(guard_zaznam)
-        ocakavany_hash = str(obj.get("potvrdeny_hash") or obj.get("payload_hash") or "").strip()
-        aktualny_etag = vypocitaj_etag({**guard_zaznam, "verzia": aktualny_hash or "1"})
-        ocakavany_etag = str(obj.get("etag") or obj.get("ocakavany_etag") or "").strip()
-        existujuce = obj.get("existujuce_terminy")
-        if not isinstance(existujuce, list):
-            existujuce = nacitaj_lokalne_terminy(str(plan.get("datum") or ""), vynechaj_id=obj.get("id"))
-        guard = over_pred_zapisom(
-            guard_zaznam,
-            existujuce,
-            ocakavany_etag=ocakavany_etag,
-            aktualny_zaznam={**guard_zaznam, "verzia": aktualny_hash or "1"},
-            ocakavany_hash=ocakavany_hash,
-            aktualny_hash=aktualny_hash,
-            buffer_minut=travel_buffer_minut(obj.get("km") or obj.get("km_tam") or 0),
-            gcal_write_enabled=True,
-            dry_run=False,
-            schvalene_clovekom=True,
-            kolizia_potvrdena=bool(obj.get("kolizia_potvrdena")),
-        )
-        vysledok["calendar_guard"] = guard
-        if guard.get("zapis_povoleny") is not True:
-            vysledok["dovod"] = str(guard.get("dovod") or "Calendar guard zastavil zápis do kalendára.")
-            obj["dispecing"] = vysledok
-            return obj
-    except Exception as exc:
-        vysledok["dovod"] = f"Calendar guard sa nepodarilo spustiť: {type(exc).__name__}."
-        obj["dispecing"] = vysledok
-        return obj
-
-    try:
-        from moduly.gcal_sync_modul import odosli_udalost_s_kontrolou
-    except Exception as exc:
-        vysledok["dovod"] = f"Modul Google Kalendára sa nepodarilo načítať: {type(exc).__name__}."
-        obj["dispecing"] = vysledok
-        return obj
-
-    gcal_res = odosli_udalost_s_kontrolou(
-        zdroj_modul="dispecer",
-        zdroj_id=obj.get("id") if isinstance(obj.get("id"), int) else None,
-        sluzba=str(plan.get("sluzba") or "Služba"),
-        organizacia=str(plan.get("partner") or ""),
-        miesto=str(plan.get("miesto") or plan.get("partner") or ""),
-        datum_str=str(plan.get("datum") or ""),
-        zaciatok_str=str(plan.get("zaciatok") or "09:00"),
-        koniec_str=str(plan.get("koniec") or "15:00"),
-        odchod_str=str(obj.get("odchod") or plan.get("zaciatok") or "09:00"),
-        popis=str(obj.get("poznamka") or plan.get("nazov_udalosti") or ""),
-        krajina_kod=str(plan.get("krajina") or "SR"),
-        vyzaduje_vynimku=bool(obj.get("vyzaduje_vynimku")),
-        vynimka_potvrdena=bool(obj.get("vynimka_potvrdena")),
-        kolizia_potvrdena=bool(obj.get("kolizia_potvrdena")),
-        gcal_write_enabled=True,
-        dry_run=False,
-        schvalene_clovekom=True,
-        payload_hash=aktualny_hash,
-        ocakavany_hash=ocakavany_hash,
-        ocakavany_etag=ocakavany_etag,
-        verzia=aktualny_hash or "1",
-    )
-    event_id = str(gcal_res.get("gcal_event_id") or "").strip()
-    zapisane = bool(gcal_res.get("ok") is True and event_id)
     vysledok["ok"] = True
-    vysledok["gcal_event_id"] = event_id
-    vysledok["zapisane_do_kalendara"] = zapisane
-    vysledok["gcal_status"] = gcal_res.get("status")
-    vysledok["dovod"] = str(
-        gcal_res.get("message")
-        or ("Udalosť bola zapísaná do Google Kalendára." if zapisane else "Zápis do Google Kalendára sa nepodaril.")
-    )
+    vysledok["dovod"] = "Termín je iba navrhnutý. Lokálny zápis ostáva v databáze."
+    if (plan.get("trasa") or {}).get("km_chyba"):
+        vysledok["dovod"] += " " + str((plan.get("trasa") or {}).get("upozornenie") or "")
     obj["dispecing"] = vysledok
     return obj
 

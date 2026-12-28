@@ -472,7 +472,7 @@ def gmail_credentials_cesty() -> list[str]:
 def najdi_gmail_token() -> str:
     for cesta in gmail_token_cesty():
         je_token_json = os.path.normcase(os.path.basename(cesta)) == os.path.normcase("token.json")
-        # token.json je GCal fallback: Gmail len pri explicitnom Gmail scope.
+        # token.json sa pre Gmail použije len pri explicitnom Gmail scope.
         if je_platny_gmail_oauth_token(cesta, vyzaduj_gmail_scope=je_token_json):
             return cesta
     return ""

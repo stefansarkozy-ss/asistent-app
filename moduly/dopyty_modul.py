@@ -87,14 +87,6 @@ except Exception:
         _vstup_brana = None  # type: ignore
 
 try:
-    from moduly import gcal_sync_modul as _gcal_sync  # type: ignore
-except Exception:
-    try:
-        import gcal_sync_modul as _gcal_sync  # type: ignore
-    except Exception:
-        _gcal_sync = None  # type: ignore
-
-try:
     from moduly import fakturacia_modul as _fakturacia_modul  # type: ignore
 except Exception:
     try:
@@ -945,16 +937,6 @@ def zarad_dopyt_do_zoznamu(
                             break
                         except Exception as exc:
                             _zaznamenaj_diagnostiku(f"fakturacia_modul.{fn_name}", "WARN", str(exc))
-
-            if zoznam == "dop" and str(row["kanal"] or "").lower() != "gcal" and _gcal_sync is not None:
-                for fn_name in ("synchronizuj_dopyt_do_kalendara", "zapis_do_kalendara", "vytvor_udalost_z_dopytu"):
-                    fn = getattr(_gcal_sync, fn_name, None)
-                    if callable(fn):
-                        try:
-                            fn(dict(row))
-                            break
-                        except Exception as exc:
-                            _zaznamenaj_diagnostiku(f"gcal_sync_modul.{fn_name}", "WARN", str(exc))
 
         return True, f"Dopyt #{dopyt_id} bol zaradený do zoznamu '{zoznam}'."
     except Exception as exc:

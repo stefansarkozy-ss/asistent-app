@@ -1,4 +1,4 @@
-# Regresie t162: Dispečer, UNIQUE message_id, čas cesty, GCal lookup a kolízie.
+# Regresie t162: Dispečer, UNIQUE message_id, čas cesty a lokálne kolízie.
 from __future__ import annotations
 
 import inspect
@@ -10,11 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import databaze
 from uctovnicka import vypocitaj_vyuctovanie
-from moduly.gcal_sync_modul import (
-    _navrat_pre_koliziu,
-    _odosli_udalost_do_google_kalendara,
-    odosli_udalost_s_kontrolou,
-)
+from moduly.calendar_guard_modul import kolizny_precheck
 from pravidla import cas_efektivne, minuty_jazdy
 
 
@@ -100,9 +96,9 @@ class TestDispecerRenderSpatocna(unittest.TestCase):
         from moduly.vyjazd_modul import render
 
         zdroj = inspect.getsource(render)
-        self.assertIn("if spatocna_vyj else vypocet[\"cas_cesta_hod\"]", zdroj)
+        self.assertIn("spatocna_vyj", zdroj)
         self.assertNotIn("if spatocna_cesta else vypocet[\"cas_cesta_hod\"]", zdroj)
-        self.assertIn("Otvoriť v Google Kalendári", zdroj)
+        self.assertNotIn("Otvoriť v Google Kalendári", zdroj)
         self.assertIn("Zaevidované výjazdy", zdroj)
 
     def test_kompletne_vykreslenie_sekcie_dispecer(self) -> None:
@@ -134,12 +130,10 @@ class TestDispecerRenderSpatocna(unittest.TestCase):
 
         self.assertTrue(any("Dispečer" in h for h in fake.headers))
         self.assertTrue(any("Zaevidované výjazdy" in h for h in fake.subheaders))
-        self.assertTrue(fake.link_calls)
-        self.assertIn("Otvoriť v Google Kalendári", fake.link_calls[0][0])
-        self.assertTrue(str(fake.link_calls[0][1]).startswith("https://calendar.google.com/"))
+        self.assertFalse(fake.link_calls)
         self.assertIsInstance(dt.date.today(), dt.date)
 
-    def test_gcal_hodiny_podla_spatocna_vyj(self) -> None:
+    def test_hodiny_cesty_podla_spatocna_vyj(self) -> None:
         vypocet = {"cas_cesta_hod": 2.4}
         spatocna_vyj = True
         travel = round(vypocet["cas_cesta_hod"] / 2.0, 2) if spatocna_vyj else vypocet["cas_cesta_hod"]
@@ -268,122 +262,20 @@ class TestUctovnickaCasCesty(unittest.TestCase):
         self.assertEqual(vys["vyuctovanie"]["hodiny_cesty"], ocakavane)
 
 
-class TestGcalKoliziaALookup(unittest.TestCase):
-    def test_navrat_sa_dopocita_s_rezervou(self) -> None:
-        self.assertEqual(
-            _navrat_pre_koliziu("2026-12-28", "08:00", "09:00", "15:00", "", 15),
-            "16:15",
-        )
-        self.assertEqual(
-            _navrat_pre_koliziu("2026-12-28", "08:00", "09:00", "15:00", "16:30", 15),
-            "16:30",
-        )
+class TestLokalnaKolizia(unittest.TestCase):
+    def test_prekrytie_lokalneho_terminu(self) -> None:
+        navrh = {"datum": "2027-01-12", "cas": "09:00", "koniec": "13:00", "miesto": "Nitra"}
+        existujuce = [{"id": 7, "datum": "2027-01-12", "od": "08:30", "do": "09:30", "miesto": "Iné"}]
+        vys = kolizny_precheck(navrh, existujuce, buffer_minut=0)
+        self.assertTrue(vys.get("ma_koliziu"))
 
-    def test_prekrytie_blokuje_bez_potvrdenia(self) -> None:
-        with patch(
-            "moduly.gcal_sync_modul.skontroluj_kolizie_v_kalendari",
-            return_value={
-                "ma_koliziu_gcal": True,
-                "ma_koliziu_db": False,
-                "kolizie": [{"zdroj": "gcal", "nazov": "Iné", "od": "08:30", "do": "09:30"}],
-                "gcal_kolizie": [{"zdroj": "gcal", "nazov": "Iné", "od": "08:30", "do": "09:30"}],
-                "lokalne_kolizie": [],
-            },
-        ), patch(
-            "moduly.dispatch_policy_modul.nacitaj_lokalne_terminy",
-            return_value=[],
-        ), patch(
-            "moduly.gcal_sync_modul._uloz_alebo_aktualizuj_vazbu",
-        ), patch(
-            "moduly.gcal_sync_modul._zapis_notifikaciu_gcal",
-        ), patch(
-            "moduly.gcal_sync_modul._je_chranene_gcal_okno",
-            return_value=False,
-        ):
-            from moduly.calendar_guard_modul import vypocitaj_etag, vypocitaj_payload_hash_zapisu
-
-            guard_zaznam = {
-                "datum": "2027-01-12",
-                "cas": "09:00",
-                "cas_od": "09:00",
-                "koniec": "13:00",
-                "cas_do": "13:00",
-                "miesto": "Nitra",
-                "partner": "Centrum Nitra",
-                "klient": "Centrum Nitra",
-                "sluzba": "Služba",
-            }
-            payload_hash = vypocitaj_payload_hash_zapisu(guard_zaznam)
-            etag = vypocitaj_etag(
-                {
-                    "datum": "2027-01-12",
-                    "cas": "09:00",
-                    "cas_od": "09:00",
-                    "koniec": "13:00",
-                    "cas_do": "13:00",
-                    "miesto": "Nitra",
-                    "partner": "Centrum Nitra",
-                    "payload_hash": payload_hash,
-                    "verzia": payload_hash or "1",
-                }
-            )
-            vys = odosli_udalost_s_kontrolou(
-                datum_str="2027-01-12",
-                zaciatok_str="09:00",
-                koniec_str="13:00",
-                odchod_str="08:00",
-                navrat_str="14:15",
-                organizacia="Centrum Nitra",
-                miesto="Nitra",
-                gcal_write_enabled=True,
-                dry_run=False,
-                schvalene_clovekom=True,
-                kolizia_potvrdena=False,
-                vynimka_potvrdena=False,
-                payload_hash=payload_hash,
-                ocakavany_hash=payload_hash,
-                ocakavany_etag=etag,
-                verzia=payload_hash or "1",
-            )
-        self.assertTrue(vys.get("blocked"))
-        self.assertEqual(vys.get("reason"), "kolizia_v_kalendari")
-
-    def test_lookup_chyba_nespusti_insert(self) -> None:
-        sluzba = MagicMock()
-        with patch(
-            "moduly.gcal_sync_modul._ziskaj_gcal_sluzbu",
-            return_value=(sluzba, "ok"),
-        ), patch(
-            "moduly.gcal_sync_modul.get_connection",
-            side_effect=sqlite3.OperationalError("lookup failed"),
-        ), patch(
-            "moduly.gcal_sync_modul._uloz_alebo_aktualizuj_vazbu",
-        ) as uloz, patch(
-            "moduly.gcal_sync_modul._zapis_notifikaciu_gcal",
-        ), patch(
-            "moduly.gcal_sync_modul._je_chranene_gcal_okno",
-            return_value=False,
-        ):
-            vys = _odosli_udalost_do_google_kalendara(
-                zdroj_modul="dopyty_modul",
-                zdroj_id=11,
-                sluzba="Supervízia",
-                organizacia="Centrum Nitra",
-                miesto="Nitra",
-                datum_str="2027-01-12",
-                zaciatok_str="09:00",
-                koniec_str="13:00",
-                odchod_str="08:00",
-                popis="",
-                krajina_kod="SR",
-                gcal_write_enabled=True,
-                dry_run=False,
-                schvalene_clovekom=True,
-            )
-        self.assertFalse(vys.get("ok"))
-        self.assertEqual(vys.get("status"), "CHYBA_SYNCHRONIZACIE")
-        self.assertFalse(sluzba.events.return_value.insert.called)
-        self.assertTrue(uloz.called)
+    def test_uloz_vyjazd_nevola_gcal_outbox(self) -> None:
+        koren = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(koren, "moduly", "vyjazd_modul.py"), encoding="utf-8") as subor:
+            zdroj = subor.read()
+        self.assertNotIn("zarad_a_skus_gcal", zdroj)
+        self.assertNotIn("gcal_sync_modul", zdroj)
+        self.assertNotIn("Otvoriť v Google Kalendári", zdroj)
 
 
 if __name__ == "__main__":

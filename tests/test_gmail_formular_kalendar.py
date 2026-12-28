@@ -1,10 +1,10 @@
-# Synonymá dopytu, predvyplnenie formulára a kalendár až po odsúhlasení.
+# Synonymá dopytu a predvyplnenie formulára.
 from __future__ import annotations
 
 import os
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from moduly.gmail_filter_modul import (
     VETVA_DOPYT,
@@ -16,7 +16,6 @@ from moduly.gmail_filter_modul import (
     zarad_vetvu,
     zapis_dopyty_z_vysledku,
 )
-from moduly.gcal_sync_modul import zapis_formular_po_odsuhlaseni
 
 
 class FakeGmailKlient:
@@ -114,91 +113,6 @@ class GmailFormularKalendarTests(unittest.TestCase):
         self.assertEqual(prefill.get("hodiny"), 4.0)
         self.assertEqual(prefill.get("miesto"), "Trnava")
         self.assertEqual(prefill.get("poznamka"), "Víkendové vzdelávanie")
-
-    def test_kalendar_bez_odsuhlasenia_nezapisuje(self) -> None:
-        vysledok = zapis_formular_po_odsuhlaseni(
-            {"datum": "2027-01-12", "cas": "09:00", "miesto": "Nitra", "sluzba": "Supervízia"},
-            potvrdene_clovekom=False,
-        )
-        self.assertTrue(vysledok.get("blocked"))
-        self.assertFalse(vysledok.get("zapisane_do_kalendara"))
-        self.assertFalse(vysledok.get("odoslane"))
-
-    def test_kalendar_az_po_odsuhlaseni_s_kontrolou_duplicity(self) -> None:
-        fd, db_path = tempfile.mkstemp(suffix=".db")
-        os.close(fd)
-        sluzba = MagicMock()
-        vlozenie = MagicMock()
-        vlozenie.execute.return_value = {"id": "evt-1", "htmlLink": "https://calendar.google.com/event?eid=evt-1"}
-        sluzba.events.return_value.insert.return_value = vlozenie
-        sluzba.events.return_value.update.return_value = vlozenie
-        sluzba.events.return_value.list.return_value.execute.return_value = {"items": []}
-
-        def _conn():
-            import sqlite3
-
-            spojenie = sqlite3.connect(db_path)
-            spojenie.row_factory = sqlite3.Row
-            return spojenie
-
-        try:
-            with patch("databaze.DB_PATH", db_path), patch(
-                "moduly.gcal_sync_modul.get_connection",
-                side_effect=_conn,
-            ), patch("moduly.dispatch_policy_modul.nacitaj_lokalne_terminy", return_value=[]), patch(
-                "moduly.gcal_sync_modul._ziskaj_gcal_sluzbu",
-                return_value=(sluzba, "ok"),
-            ):
-                import sqlite3
-
-                conn = sqlite3.connect(db_path)
-                conn.row_factory = sqlite3.Row
-                from databaze import init_db
-
-                init_db()
-                prvy = zapis_formular_po_odsuhlaseni(
-                    {
-                        "dopyt_id": 11,
-                        "datum": "2027-01-12",
-                        "cas": "09:00",
-                        "koniec": "13:00",
-                        "hodiny": 4,
-                        "sluzba": "Supervízia",
-                        "organizacia": "Centrum Nitra",
-                        "miesto": "Nitra",
-                        "krajina": "SR",
-                    },
-                    potvrdene_clovekom=True,
-                )
-                druhy = zapis_formular_po_odsuhlaseni(
-                    {
-                        "dopyt_id": 11,
-                        "datum": "2027-01-12",
-                        "cas": "09:00",
-                        "koniec": "13:00",
-                        "hodiny": 4,
-                        "sluzba": "Supervízia",
-                        "organizacia": "Centrum Nitra",
-                        "miesto": "Nitra",
-                        "krajina": "SR",
-                    },
-                    potvrdene_clovekom=True,
-                )
-                conn.close()
-        finally:
-            try:
-                os.remove(db_path)
-            except OSError:
-                pass
-        self.assertTrue(prvy.get("ok"), prvy)
-        self.assertTrue(prvy.get("zapisane_do_kalendara"), prvy)
-        self.assertEqual(prvy.get("gcal_event_id"), "evt-1")
-        self.assertIn("calendar.google.com", str(prvy.get("htmlLink") or prvy.get("url") or ""))
-        self.assertTrue(sluzba.events.return_value.insert.called)
-        self.assertFalse(prvy.get("odoslane"))
-        self.assertTrue(druhy.get("ok") or druhy.get("zapisane_do_kalendara"), druhy)
-        self.assertTrue(sluzba.events.return_value.update.called)
-        self.assertFalse(druhy.get("odoslane"))
 
     def test_zapis_dopytu_pouzije_docasnu_db(self) -> None:
         fd, db_path = tempfile.mkstemp(suffix=".db")

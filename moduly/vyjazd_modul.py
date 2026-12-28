@@ -9,7 +9,6 @@ import hashlib
 import math
 import os
 import sqlite3
-import urllib.parse
 from typing import Any
 
 import pandas as pd
@@ -148,7 +147,7 @@ except Exception:
         "ČERVENÁ": "Akútny podnet / kríza / pravidlo na potvrdenie",
         "ORANŽOVÁ": "Chýbajú údaje (po doplnení automaticky prejde do žltej)",
         "ŽLTÁ": "Doladenie, návrhy, zreťazenie a nadväznosti",
-        "ZELENÁ": "Komplet spracované (uložené / Google Kalendár / iDoklady)",
+        "ZELENÁ": "Komplet spracované (uložené / iDoklady)",
     }
     ZONA_PORADIE = {"ČERVENÁ": 0, "ORANŽOVÁ": 1, "ŽLTÁ": 2, "ZELENÁ": 3}
 
@@ -307,14 +306,6 @@ except Exception:
             "naklad_phm": naklad_phm,
             "celkom": round(cena_sluzby + cestovne + naklad_phm, 2),
         }
-
-try:
-    from moduly import gcal_sync_modul as _gcal_sync_modul  # type: ignore
-except Exception:
-    try:
-        import gcal_sync_modul as _gcal_sync_modul  # type: ignore
-    except Exception:
-        _gcal_sync_modul = None  # type: ignore
 
 try:
     from moduly import dopyty_modul as _dopyty_modul  # type: ignore
@@ -566,7 +557,7 @@ class DispecerEngine:
     - čerpá priamo z pravidla.py (sadzby, ceny palív ŠÚ SR / ČSÚ, časové okná, zóny semafora),
     - overuje pravidlá, časové prekryvy a výnimky cez EtienAsistentValidator,
     - počíta cestovné náhrady, palivo (PHM), pásma stravného (2026), ubytovanie a reťazové trasy,
-    - udržiava nadväznosť na kniha_jazd, dopyty, fakturáciu a Google Kalendár bez duplicít.
+    - udržiava nadväznosť na kniha_jazd, dopyty a fakturáciu bez duplicít.
     """
 
     def __init__(self) -> None:
@@ -925,174 +916,6 @@ class DispecerEngine:
             "popis": popis,
         }
 
-    @classmethod
-    def vygeneruj_gcal_url(
-        cls,
-        title: str,
-        date_str: str,
-        time_str: str,
-        duration_hours: float,
-        location: str,
-        details: str = "",
-        organization: str = "",
-        travel_hours: float = 0.0,
-        return_hours: float = 0.0,
-        blokovat_cely_blok: bool = False,
-    ) -> str:
-        blok = cls.zostav_kalendarovy_blok(
-            title=title,
-            date_str=date_str,
-            time_str=time_str,
-            duration_hours=duration_hours,
-            location=location,
-            details=details,
-            organization=organization,
-            travel_hours=travel_hours,
-            return_hours=return_hours,
-        )
-        ev_start = blok["odchod_dt"] if blokovat_cely_blok else blok["start_dt"]
-        ev_end = blok["blok_koniec_dt"] if blokovat_cely_blok else blok["end_dt"]
-        fmt = "%Y%m%dT%H%M%S"
-        params = {
-            "action": "TEMPLATE",
-            "text": blok["sluzba"],
-            "dates": f"{ev_start.strftime(fmt)}/{ev_end.strftime(fmt)}",
-            "details": blok["popis"],
-            "location": blok["miesto_vykonu"],
-        }
-        return "https://calendar.google.com/calendar/render?" + urllib.parse.urlencode(params)
-
-    @staticmethod
-    def zapis_do_google_kalendara_pri_ulozeni(
-        vyjazd_id: int | None,
-        blok: dict[str, Any],
-        krajina_kod: str = "SR",
-    ) -> dict[str, Any]:
-        dedup_key = hashlib.sha256(
-            f"{vyjazd_id}|{blok.get('datum')}|{blok.get('zaciatok_sluzby')}|{blok.get('miesto_vykonu')}|{blok.get('sluzba')}".encode(
-                "utf-8"
-            )
-        ).hexdigest()[:24]
-
-        event_id: str | None = None
-        stav_zapisu = "PRIPRAVENÉ_PRE_GCAL"
-        sprava = "Pripravený kalendárový blok (vrátane navrhovaného odchodu a cesty)."
-
-        try:
-            from moduly.gcal_sync_modul import GCAL_OSTRY_ZAPIS_POVOLENY
-        except Exception:
-            GCAL_OSTRY_ZAPIS_POVOLENY = False
-        if GCAL_OSTRY_ZAPIS_POVOLENY is not True:
-            return {
-                "ok": False,
-                "blocked": True,
-                "status": "DRY_RUN",
-                "event_id": "",
-                "message": "Zápis do Google Kalendára je vypnutý (DRY-RUN / bez jednorazového povolenia).",
-            }
-
-        if _gcal_sync_modul is not None:
-            for fn_name in ("uloz_udalost_z_vyjazdu", "vytvor_udalost_z_dopytu", "sync_outgoing_event"):
-                fn = getattr(_gcal_sync_modul, fn_name, None)
-                if callable(fn):
-                    try:
-                        res = fn(
-                            vyjazd_id=vyjazd_id,
-                            datum=blok.get("datum"),
-                            zaciatok=blok.get("zaciatok_sluzby"),
-                            koniec=blok.get("koniec_sluzby"),
-                            navrhovany_odchod=blok.get("navrhovany_odchod"),
-                            blok_zaciatok=blok.get("blok_zaciatok"),
-                            blok_koniec=blok.get("blok_koniec"),
-                            sluzba=blok.get("sluzba"),
-                            organizacia=blok.get("organizacia"),
-                            miesto=blok.get("miesto_vykonu"),
-                            popis=blok.get("popis"),
-                            krajina=krajina_kod,
-                            dedup_key=dedup_key,
-                        )
-                        if isinstance(res, dict):
-                            event_id = res.get("event_id") or res.get("id")
-                            stav_zapisu = str(res.get("status") or "ZAPISANÉ_DO_GCAL")
-                            sprava = str(res.get("message") or "Udalosť bola zapísaná do Google Kalendára.")
-                        elif res:
-                            event_id = str(res)
-                            stav_zapisu = "ZAPISANÉ_DO_GCAL"
-                            sprava = "Udalosť bola zapísaná do Google Kalendára."
-                        break
-                    except Exception as exc:
-                        stav_zapisu = "ČAKÁ_NA_GCAL_SYNC"
-                        sprava = f"Záznam uložený lokálne, sync do Google Kalendára čaká: {exc}"
-                        _zapis_notifikaciu_vyjazdu(
-                            titulok=f"GCAL sync čaká ({blok.get('miesto_vykonu') or 'Výjazd'})",
-                            sprava=sprava,
-                            uroven="VAROVANIE",
-                        )
-
-        if not event_id:
-            event_id = f"gcal-{dedup_key}"
-
-        try:
-            with get_connection() as conn:
-                cur = conn.cursor()
-                cur.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS gcal_vazby (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        vyjazd_id INTEGER,
-                        dedup_key TEXT UNIQUE,
-                        gcal_event_id TEXT,
-                        datum_akcie TEXT,
-                        navrhovany_odchod TEXT,
-                        blok_od TEXT,
-                        blok_do TEXT,
-                        stav TEXT,
-                        vytvorene TEXT
-                    )
-                    """
-                )
-                for col_n, col_d in (
-                    ("vyjazd_id", "INTEGER"),
-                    ("datum_akcie", "TEXT"),
-                    ("navrhovany_odchod", "TEXT"),
-                    ("blok_od", "TEXT"),
-                    ("blok_do", "TEXT"),
-                    ("stav", "TEXT"),
-                    ("vytvorene", "TEXT"),
-                ):
-                    _ensure_column(cur, "gcal_vazby", col_n, col_d)
-                cur.execute(
-                    """
-                    INSERT OR REPLACE INTO gcal_vazby (
-                        vyjazd_id, dedup_key, gcal_event_id, datum_akcie,
-                        navrhovany_odchod, blok_od, blok_do, stav, vytvorene
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        vyjazd_id,
-                        dedup_key,
-                        event_id,
-                        blok.get("datum"),
-                        blok.get("navrhovany_odchod"),
-                        blok.get("blok_zaciatok"),
-                        blok.get("blok_koniec"),
-                        stav_zapisu,
-                        dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
-                    ),
-                )
-                conn.commit()
-        except Exception:
-            pass
-
-        return {
-            "event_id": event_id,
-            "dedup_key": dedup_key,
-            "status": stav_zapisu,
-            "message": sprava,
-        }
-
-
 def _synchronizuj_vyjazd_do_knihy_jazd(vyjazd_id: int, vypocet: dict[str, Any], stav: str) -> None:
     """Vytvorí alebo aktualizuje nadväzný záznam v kniha_jazd bez duplikácie."""
     km_spolu = _cislo(vypocet.get("km_spolu"), 0.0)
@@ -1442,50 +1265,6 @@ def uloz_vyjazd(
     if vyjazd_id > 0:
         _synchronizuj_vyjazd_do_knihy_jazd(vyjazd_id, vypocet, stav=stav)
 
-    blok = vypocet.get("kalendar_blok")
-    if isinstance(blok, dict):
-        try:
-            from moduly.outbox_modul import zarad_a_skus_gcal
-
-            gcal_write_enabled = False
-            dry_run = True
-            schvalene_clovekom = False
-            gcal_payload = {
-                    "partner": str(blok.get("organizacia") or vypocet.get("partner") or ""),
-                    "miesto": str(blok.get("miesto_vykonu") or vypocet.get("lokalita") or ""),
-                    "sluzba": str(blok.get("sluzba") or vypocet.get("typ_sluzby") or "Výjazd"),
-                    "datum": str(blok.get("datum") or vypocet.get("datum_vyjazdu") or ""),
-                    "cas": str(blok.get("zaciatok_sluzby") or vypocet.get("cas_vyjazdu") or "09:00"),
-                    "koniec": str(blok.get("koniec_sluzby") or vypocet.get("cas_koniec") or "15:00"),
-                    "odchod": str(blok.get("navrhovany_odchod") or vypocet.get("cesta_od") or ""),
-                    "krajina": str(vypocet.get("krajina") or "SR"),
-                    "poznamka": str(blok.get("popis") or ""),
-                    "vyzaduje_vynimku": bool(vypocet.get("vyzaduje_vynimku")),
-                    "vynimka_potvrdena": bool(vypocet.get("vynimka_potvrdena")),
-                    "klient": str(blok.get("organizacia") or vypocet.get("partner") or ""),
-                    "cas_od": str(blok.get("zaciatok_sluzby") or vypocet.get("cas_vyjazdu") or "09:00"),
-                    "cas_do": str(blok.get("koniec_sluzby") or vypocet.get("cas_koniec") or "15:00"),
-                }
-            try:
-                from moduly.calendar_guard_modul import vypocitaj_etag, vypocitaj_payload_hash_zapisu
-
-                gcal_hash = vypocitaj_payload_hash_zapisu(gcal_payload)
-                gcal_payload["payload_hash"] = gcal_hash
-                gcal_payload["potvrdeny_hash"] = gcal_hash
-                gcal_payload["verzia"] = gcal_hash or "1"
-                gcal_payload["etag"] = vypocitaj_etag({**gcal_payload, "verzia": gcal_hash or "1"})
-            except Exception:
-                pass
-            zarad_a_skus_gcal(
-                entity_id=f"vyjazd-{vyjazd_id}",
-                payload=gcal_payload,
-                gcal_write_enabled=gcal_write_enabled,
-                dry_run=dry_run,
-                schvalene_clovekom=schvalene_clovekom,
-            )
-        except Exception:
-            pass
-
     if preniest_do_dopytov_a_faktur:
         _zapis_do_dopytov_a_faktur(vypocet, stav=stav, poznamka=poznamka, vyjazd_id=vyjazd_id)
 
@@ -1502,10 +1281,6 @@ def zmaz_vyjazd(vyjazd_id: int) -> bool:
             ok = cur.rowcount > 0
             try:
                 cur.execute("DELETE FROM kniha_jazd WHERE vyjazd_id = ?", (int(vyjazd_id),))
-            except Exception:
-                pass
-            try:
-                cur.execute("UPDATE gcal_vazby SET stav = 'ZRUŠENÉ' WHERE vyjazd_id = ?", (int(vyjazd_id),))
             except Exception:
                 pass
             conn.commit()
@@ -1667,8 +1442,7 @@ def render() -> None:
             f"{zretaz.get('poznamka') or ''}"
         )
 
-    b1, b2 = st.columns([2, 2])
-    if b1.button("💾 Uložiť výjazd", type="primary", use_container_width=True, key="vyj_btn_uloz"):
+    if st.button("💾 Uložiť výjazd", type="primary", use_container_width=True, key="vyj_btn_uloz"):
         novy_id = uloz_vyjazd(
             vypocet,
             stav="SCHVÁLENÉ" if vypocet["zona"] == ZONA_ZELENA else "NAPLÁNOVANÉ",
@@ -1680,20 +1454,6 @@ def render() -> None:
             st.rerun()
         else:
             st.error("Výjazd sa nepodarilo uložiť.")
-
-    gcal_url = engine.vygeneruj_gcal_url(
-        title=blok["sluzba"],
-        date_str=blok["datum"],
-        time_str=blok["zaciatok_sluzby"],
-        duration_hours=hod_vyj,
-        location=blok["miesto_vykonu"],
-        details=blok["popis"],
-        organization=blok["organizacia"],
-        travel_hours=round(vypocet["cas_cesta_hod"] / 2.0, 2) if spatocna_vyj else vypocet["cas_cesta_hod"],
-        return_hours=round(vypocet["cas_cesta_hod"] / 2.0, 2) if spatocna_vyj else 0.0,
-        blokovat_cely_blok=True,
-    )
-    b2.link_button("📅 Otvoriť v Google Kalendári", gcal_url, use_container_width=True)
 
     st.markdown("---")
     st.subheader("📋 Zaevidované výjazdy")

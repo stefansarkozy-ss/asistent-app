@@ -28,7 +28,6 @@ KLUCOVE_SUBORY = [
     "moduly/vyjazd_modul.py",
     "moduly/fakturacia_modul.py",
     "moduly/vstup_brana.py",
-    "moduly/gcal_sync_modul.py",
 ]
 
 

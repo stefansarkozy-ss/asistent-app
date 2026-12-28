@@ -1,4 +1,4 @@
-# Vyhľadávanie, dispatch policy a calendar guard. Temp DB, bez zápisu do GCal.
+# Vyhľadávanie, dispatch policy a calendar guard. Temp DB.
 from __future__ import annotations
 
 import os

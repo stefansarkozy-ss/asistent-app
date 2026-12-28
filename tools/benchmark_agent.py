@@ -76,10 +76,10 @@ def _hodnot_stability() -> tuple[int, list[str]]:
         body += 4
     else:
         medzery.append("Outbox nemá zachytenie výnimky alebo retry stav.")
-    if "dry_run" in _citaj("dispecer.py") and "dry_run: bool = True" in _citaj("moduly/gcal_sync_modul.py"):
+    if "dry_run" in _citaj("dispecer.py") and "dry_run: bool = True" in _citaj("moduly/dispatch_policy_modul.py"):
         body += 3
     else:
-        medzery.append("Predvolený dry-run nie je viditeľný v dispečingu alebo GCal module.")
+        medzery.append("Predvolený dry-run nie je viditeľný v dispečingu.")
     if "if __name__" in _citaj("app.py") or (ROOT / "app.py").is_file():
         body += 3
     return _skore(body), medzery
@@ -177,12 +177,11 @@ def _hodnot_dispatch() -> tuple[int, list[str]]:
 def _hodnot_calendar_writes() -> tuple[int, list[str]]:
     medzery: list[str] = []
     body = 0
-    gcal = _citaj("moduly/gcal_sync_modul.py")
     guard = _citaj("moduly/calendar_guard_modul.py")
-    if "gcal_write_enabled is True and dry_run is False and schvalene_clovekom is True" in gcal:
+    if "live_zapis is True and dry_run is False and schvalene_clovekom is True" in guard:
         body += 4
     else:
-        medzery.append("GCal zápis nemá trojitú bránu.")
+        medzery.append("Lokálny zápis nemá trojitú bránu.")
     if "etag" in guard.lower() and "dry_run" in guard:
         body += 3
     else:

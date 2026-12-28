@@ -1,5 +1,5 @@
 # ==============================================================================
-# moduly/connectors_modul.py - KONEKTORY PRE E-MAIL, SMS, WHATSAPP A GCAL
+# moduly/connectors_modul.py - KONEKTORY PRE E-MAIL, SMS A WHATSAPP
 # Náhľad ostáva pred odoslaním. Ostrý e-mail ide len po potvrdení človekom.
 # Konfigurácia sa číta len z env / lokálneho .env. Kľúče sa nevytvárajú.
 # ==============================================================================
@@ -435,42 +435,6 @@ def odosli_whatsapp(payload: dict[str, Any] | None, *, rezim: str = REZIM_DRAFT,
     return _odosli_twilio("whatsapp", data)
 
 
-def odosli_gcal(payload: dict[str, Any] | None, *, rezim: str = REZIM_DRAFT, potvrdene: bool = False) -> dict[str, Any]:
-    data = payload if isinstance(payload, dict) else {}
-    from moduly.gcal_sync_modul import odosli_udalost_s_kontrolou
-
-    write_enabled = data.get("gcal_write_enabled") is True
-    dry_run = data.get("dry_run") is not False
-    schvalene = data.get("schvalene_clovekom") is True or potvrdene is True
-    if _rezim(rezim) != REZIM_LIVE:
-        write_enabled = False
-        dry_run = True
-        schvalene = False
-    return odosli_udalost_s_kontrolou(
-        zdroj_modul="connectors",
-        zdroj_id=data.get("zdroj_id") if isinstance(data.get("zdroj_id"), int) else None,
-        sluzba=str(data.get("sluzba") or "Služba"),
-        organizacia=str(data.get("partner") or data.get("miesto") or ""),
-        miesto=str(data.get("miesto") or data.get("partner") or ""),
-        datum_str=str(data.get("datum") or ""),
-        zaciatok_str=str(data.get("cas") or "09:00"),
-        koniec_str=str(data.get("koniec") or "15:00"),
-        odchod_str=str(data.get("odchod") or data.get("cas") or "09:00"),
-        popis=str(data.get("poznamka") or data.get("text") or ""),
-        krajina_kod=str(data.get("krajina") or "SR"),
-        vyzaduje_vynimku=bool(data.get("vyzaduje_vynimku")),
-        vynimka_potvrdena=bool(data.get("vynimka_potvrdena")),
-        gcal_write_enabled=write_enabled,
-        dry_run=dry_run,
-        schvalene_clovekom=schvalene,
-        payload_hash=str(data.get("payload_hash") or ""),
-        ocakavany_hash=str(data.get("potvrdeny_hash") or data.get("ocakavany_hash") or data.get("payload_hash") or ""),
-        ocakavany_etag=str(data.get("etag") or data.get("ocakavany_etag") or ""),
-        verzia=str(data.get("verzia") or data.get("payload_hash") or "1"),
-        existujuce_terminy=data.get("existujuce_terminy") if isinstance(data.get("existujuce_terminy"), list) else None,
-    )
-
-
 def spracuj_kanalovy_job(job: dict[str, Any] | None) -> dict[str, Any]:
     zaznam = job if isinstance(job, dict) else {}
     payload = zaznam.get("payload") if isinstance(zaznam.get("payload"), dict) else {}
@@ -483,8 +447,6 @@ def spracuj_kanalovy_job(job: dict[str, Any] | None) -> dict[str, Any]:
         return odosli_sms(payload, rezim=rezim, potvrdene=potvrdene)
     if kanal == "whatsapp":
         return odosli_whatsapp(payload, rezim=rezim, potvrdene=potvrdene)
-    if kanal == "gcal":
-        return odosli_gcal(payload, rezim=rezim, potvrdene=potvrdene)
     return _vysledok(
         ok=False,
         blocked=True,

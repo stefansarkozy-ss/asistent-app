@@ -1,7 +1,7 @@
 # ==============================================================================
-# moduly/calendar_guard_modul.py - PRE-CHECK ZÁPISU DO KALENDÁRA
+# moduly/calendar_guard_modul.py - PRE-CHECK LOKÁLNEHO TERMÍNU
 # Kolízie, travel buffer a optimistický concurrency token (ETag / verzia).
-# Predvolený režim ostáva dry_run. Modul sám do Google Kalendára nezapisuje.
+# Predvolený režim ostáva dry_run. Modul sám nič nezapisuje.
 # ==============================================================================
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ def _cas(datum: str, hhmm: str) -> datetime | None:
 def vypocitaj_etag(zaznam: dict[str, Any] | None) -> str:
     data = zaznam if isinstance(zaznam, dict) else {}
     telo = {
-        "id": str(data.get("id") or data.get("gcal_event_id") or ""),
+        "id": str(data.get("id") or ""),
         "datum": str(data.get("datum") or data.get("datum_akcie") or ""),
         "od": str(data.get("od") or data.get("cas") or data.get("zaciatok") or ""),
         "do": str(data.get("do") or data.get("koniec") or ""),
@@ -148,7 +148,7 @@ def kolizny_precheck(
         if ev_s < req_end and ev_e > req_start:
             kolizie.append(
                 {
-                    "id": polozka.get("id") or polozka.get("gcal_event_id") or "",
+                    "id": polozka.get("id") or "",
                     "nazov": polozka.get("nazov") or polozka.get("miesto") or "Udalosť",
                     "od": p_od,
                     "do": p_do,
@@ -166,11 +166,11 @@ def kolizny_precheck(
 
 def zapis_povoleny(
     *,
-    gcal_write_enabled: bool = False,
+    live_zapis: bool = False,
     dry_run: bool = True,
     schvalene_clovekom: bool = False,
 ) -> bool:
-    return gcal_write_enabled is True and dry_run is False and schvalene_clovekom is True
+    return live_zapis is True and dry_run is False and schvalene_clovekom is True
 
 
 def priprav_zapis(
@@ -180,7 +180,7 @@ def priprav_zapis(
     ocakavany_etag: str | None = None,
     aktualny_zaznam: dict[str, Any] | None = None,
     buffer_minut: int = PREDVOLENY_BUFFER_MIN,
-    gcal_write_enabled: bool = False,
+    live_zapis: bool = False,
     dry_run: bool = True,
     schvalene_clovekom: bool = False,
     kolizia_potvrdena: bool = False,
@@ -200,7 +200,7 @@ def priprav_zapis(
         "dovod": "",
     }
     povolene = zapis_povoleny(
-        gcal_write_enabled=gcal_write_enabled,
+        live_zapis=live_zapis,
         dry_run=dry_run,
         schvalene_clovekom=schvalene_clovekom,
     )
@@ -215,7 +215,7 @@ def priprav_zapis(
     if dry_run is not False:
         dovod = "Zápis do kalendára je vypnutý (DRY-RUN)."
     elif not povolene:
-        dovod = "Zápis vyžaduje gcal_write_enabled, dry_run=False a schválenie človekom."
+        dovod = "Zápis vyžaduje live_zapis, dry_run=False a schválenie človekom."
     elif not etag["ok"]:
         dovod = str(etag.get("dovod") or "")
     elif hash_blok:
@@ -242,7 +242,7 @@ def over_pred_zapisom(
     ocakavany_hash: str | None = None,
     aktualny_hash: str | None = None,
     buffer_minut: int = PREDVOLENY_BUFFER_MIN,
-    gcal_write_enabled: bool = False,
+    live_zapis: bool = False,
     dry_run: bool = True,
     schvalene_clovekom: bool = False,
     kolizia_potvrdena: bool = False,
@@ -254,7 +254,7 @@ def over_pred_zapisom(
     hash_ocakavany = str(ocakavany_hash or data.get("payload_hash") or data.get("potvrdeny_hash") or "").strip()
     etag_ocakavany = str(ocakavany_etag or data.get("etag") or data.get("ocakavany_etag") or "").strip()
     live = zapis_povoleny(
-        gcal_write_enabled=gcal_write_enabled,
+        live_zapis=live_zapis,
         dry_run=dry_run,
         schvalene_clovekom=schvalene_clovekom,
     )
@@ -275,7 +275,7 @@ def over_pred_zapisom(
         ocakavany_etag=etag_ocakavany or None,
         aktualny_zaznam=zaznam,
         buffer_minut=buffer_minut,
-        gcal_write_enabled=gcal_write_enabled,
+        live_zapis=live_zapis,
         dry_run=dry_run,
         schvalene_clovekom=schvalene_clovekom,
         kolizia_potvrdena=kolizia_potvrdena,

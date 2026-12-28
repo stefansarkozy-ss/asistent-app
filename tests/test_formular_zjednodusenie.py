@@ -27,7 +27,8 @@ class TestFormularZjednodusenie(unittest.TestCase):
         self.assertNotIn("Diagnostika koncept FA", mostik)
         self.assertNotIn("Termín koliduje alebo travel buffer nesedí.", mostik)
         self.assertIn("Zapísať dopyt / výjazd (+ Kniha jázd)", mostik)
-        self.assertIn("Sync do GCal", mostik)
+        self.assertNotIn("Sync do GCal", mostik)
+        self.assertNotIn("chk_sync_gcal", mostik)
         self.assertIn("Spolu ", mostik)
         self.assertIn("Reálny výnos / h", mostik)
         self.assertIn("Súčet položiek", mostik)
@@ -41,9 +42,9 @@ class TestFormularZjednodusenie(unittest.TestCase):
         diag = zdroj[diag_idx:mostik_idx]
         self.assertIn("payload_hash", diag)
         self.assertIn("ETag", diag)
-        gcal_idx = zdroj.find('elif diag_view == "gcal":')
-        self.assertGreater(gcal_idx, 0)
-        self.assertIn("_lokalne_diagnostiky_terminu", zdroj[gcal_idx:diag_idx] if gcal_idx < diag_idx else zdroj[gcal_idx:])
+        self.assertNotIn('elif diag_view == "gcal":', zdroj)
+        self.assertNotIn("Google Kalendár (stav)", zdroj)
+        self.assertNotIn("gcal_sync_modul", zdroj)
 
     def test_financne_vypocty_ostavaju(self) -> None:
         sucet = vypocitaj_sucet_formulara(

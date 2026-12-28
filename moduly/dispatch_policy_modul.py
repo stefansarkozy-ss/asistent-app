@@ -1,6 +1,6 @@
 # ==============================================================================
 # moduly/dispatch_policy_modul.py - DISPEČERSKÁ POLITIKA PRED ZÁPISOM
-# Kolízny pre-check, travel buffer a ETag. Predvolene dry_run, bez zápisu do GCal.
+# Kolízny pre-check, travel buffer a ETag. Predvolene dry_run.
 # ==============================================================================
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ def vyhodnot_dispatch(
     existujuce: list[dict[str, Any]] | None = None,
     *,
     dry_run: bool = True,
-    gcal_write_enabled: bool = False,
+    live_zapis: bool = False,
     schvalene_clovekom: bool = False,
     ocakavany_etag: str | None = None,
     kolizia_potvrdena: bool = False,
@@ -58,7 +58,7 @@ def vyhodnot_dispatch(
         ocakavany_etag=ocakavany_etag,
         aktualny_zaznam=data,
         buffer_minut=buffer,
-        gcal_write_enabled=gcal_write_enabled,
+        live_zapis=live_zapis,
         dry_run=dry_run is not False,
         schvalene_clovekom=schvalene_clovekom is True,
         kolizia_potvrdena=kolizia_potvrdena is True,
@@ -180,7 +180,7 @@ def vyhodnot_pre_nahlad(
     existujuce: list[dict[str, Any]] | None = None,
     db_path: str | None = None,
     dry_run: bool = True,
-    gcal_write_enabled: bool = False,
+    live_zapis: bool = False,
     schvalene_clovekom: bool = False,
 ) -> dict[str, Any]:
     data = dict(navrh or {})
@@ -192,7 +192,7 @@ def vyhodnot_pre_nahlad(
         data,
         terminy,
         dry_run=dry_run,
-        gcal_write_enabled=gcal_write_enabled,
+        live_zapis=live_zapis,
         schvalene_clovekom=schvalene_clovekom,
         payload_hash=payload_hash,
         ocakavany_hash=ocakavany_hash or payload_hash,
@@ -205,7 +205,7 @@ def vyhodnot_pre_nahlad(
         ocakavany_hash=ocakavany_hash or payload_hash or vysledok.get("payload_hash"),
         aktualny_hash=vysledok.get("payload_hash"),
         buffer_minut=int(vysledok.get("buffer_minut") or PREDVOLENY_BUFFER_MIN),
-        gcal_write_enabled=gcal_write_enabled,
+        live_zapis=live_zapis,
         dry_run=dry_run,
         schvalene_clovekom=schvalene_clovekom,
     )

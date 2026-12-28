@@ -1,4 +1,4 @@
-# Pri vypnutom Sync do GCal nevzniká gcal záznam v outboxe.
+# Outbox a zápis dopytu bez GCal kanála.
 from __future__ import annotations
 
 import os
@@ -6,10 +6,10 @@ import sqlite3
 import tempfile
 import unittest
 
-from moduly.outbox_modul import zarad_gcal_ak_sync_zapnuty
+from moduly.outbox_modul import KANALY, zarad_job
 
 
-class TestGcalSyncOutbox(unittest.TestCase):
+class TestOutboxBezGcal(unittest.TestCase):
     def setUp(self) -> None:
         fd, self.db_path = tempfile.mkstemp(suffix=".db")
         os.close(fd)
@@ -25,55 +25,56 @@ class TestGcalSyncOutbox(unittest.TestCase):
             except OSError:
                 pass
 
-    def _pocet_gcal(self) -> int:
+    def test_gcal_kanal_nie_je_v_outboxe(self) -> None:
+        self.assertNotIn("gcal", KANALY)
+        with self.assertRaises(ValueError):
+            zarad_job(
+                "gcal",
+                21,
+                {"partner": "Centrum Nitra", "datum": "2027-01-12", "cas": "09:00"},
+                db_path=self.db_path,
+            )
         conn = sqlite3.connect(self.db_path)
         try:
             tabulky = {
                 str(r[0])
                 for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
             }
-            if "outbox_queue" not in tabulky:
-                return 0
-            return int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM outbox_queue WHERE channel = 'gcal'"
-                ).fetchone()[0]
-            )
+            if "outbox_queue" in tabulky:
+                pocet = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM outbox_queue WHERE channel = 'gcal'"
+                    ).fetchone()[0]
+                )
+                self.assertEqual(pocet, 0)
         finally:
             conn.close()
 
-    def test_vypnuty_sync_nevytvori_gcal_outbox(self) -> None:
-        vys = zarad_gcal_ak_sync_zapnuty(
-            False,
-            entity_id=21,
-            payload={"partner": "Centrum Nitra", "datum": "2027-01-12", "cas": "09:00"},
+    def test_email_kanal_ostava(self) -> None:
+        job = zarad_job(
+            "email",
+            "inq-1",
+            {"to": "centrum@example.com", "subject": "Navrh", "text": "Koncept"},
             db_path=self.db_path,
         )
-        self.assertTrue(vys.get("skipped"))
-        self.assertFalse(vys.get("created"))
-        self.assertEqual(self._pocet_gcal(), 0)
+        self.assertEqual(job.get("channel"), "email")
+        self.assertTrue(job.get("id"))
 
-    def test_zapnuty_sync_zaradi_gcal(self) -> None:
-        vys = zarad_gcal_ak_sync_zapnuty(
-            True,
-            entity_id=22,
-            payload={"partner": "Centrum Nitra", "datum": "2027-01-12", "cas": "09:00"},
-            dry_run=True,
-            db_path=self.db_path,
-        )
-        self.assertFalse(vys.get("skipped"))
-        self.assertEqual(self._pocet_gcal(), 1)
-
-    def test_app_vola_gcal_len_pri_zapnutom_sync(self) -> None:
+    def test_app_nema_sync_ani_gcal_frontu(self) -> None:
         koren = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(koren, "app.py"), encoding="utf-8") as subor:
             zdroj = subor.read()
+        self.assertNotIn("Sync do GCal", zdroj)
+        self.assertNotIn("chk_sync_gcal", zdroj)
+        self.assertNotIn("zarad_gcal_ak_sync_zapnuty", zdroj)
+        self.assertNotIn("zarad_a_skus_gcal", zdroj)
+        self.assertNotIn("GCal čaká vo fronte", zdroj)
         zapis_idx = zdroj.find('key="btn_uloz_dopyt_mostik"')
         self.assertGreater(zapis_idx, 0)
         blok = zdroj[zapis_idx:zapis_idx + 9000]
-        self.assertIn("if sync_do_gcal is True:", blok)
-        self.assertIn("zarad_gcal_ak_sync_zapnuty", blok)
-        self.assertNotIn("zarad_a_skus_gcal(", blok)
+        self.assertIn("vloz_dopyt(", blok)
+        self.assertIn("vloz_zaznam_knihy_jazd(", blok)
+        self.assertIn("_uloz_koncept_faktury(", blok)
 
 
 if __name__ == "__main__":

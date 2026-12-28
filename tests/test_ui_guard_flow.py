@@ -137,7 +137,7 @@ class UiGuardFlowTests(unittest.TestCase):
             [],
             ocakavany_etag=etag,
             aktualny_zaznam=navrh,
-            gcal_write_enabled=True,
+            live_zapis=True,
             dry_run=False,
             schvalene_clovekom=True,
         )
@@ -149,7 +149,7 @@ class UiGuardFlowTests(unittest.TestCase):
             aktualny_zaznam=navrh,
             ocakavany_hash=aktualny_hash,
             aktualny_hash=aktualny_hash,
-            gcal_write_enabled=True,
+            live_zapis=True,
             dry_run=False,
             schvalene_clovekom=True,
         )
@@ -161,7 +161,7 @@ class UiGuardFlowTests(unittest.TestCase):
             aktualny_zaznam=navrh,
             ocakavany_hash="iny-hash",
             aktualny_hash=aktualny_hash,
-            gcal_write_enabled=True,
+            live_zapis=True,
             dry_run=False,
             schvalene_clovekom=True,
         )
@@ -173,37 +173,26 @@ class UiGuardFlowTests(unittest.TestCase):
             aktualny_zaznam=navrh,
             ocakavany_hash=aktualny_hash,
             aktualny_hash=aktualny_hash,
-            gcal_write_enabled=True,
+            live_zapis=True,
             dry_run=False,
             schvalene_clovekom=True,
         )
         self.assertTrue(zhoda.get("zapis_povoleny"))
 
-    def test_gcal_zapis_bez_guard_zhody_ostane_blokovany(self) -> None:
-        from moduly.gcal_sync_modul import odosli_udalost_s_kontrolou
-
-        vysledok = odosli_udalost_s_kontrolou(
-            organizacia="Trnava",
-            miesto="Trnava",
-            datum_str="2026-12-24",
-            zaciatok_str="09:00",
-            koniec_str="11:00",
-            gcal_write_enabled=True,
-            dry_run=False,
-            schvalene_clovekom=True,
-        )
-        self.assertFalse(vysledok.get("zapisane_do_kalendara"))
-        self.assertTrue(vysledok.get("blocked"))
-        dry = odosli_udalost_s_kontrolou(
-            organizacia="Trnava",
-            miesto="Trnava",
-            datum_str="2026-12-24",
-            gcal_write_enabled=False,
-            dry_run=True,
-            schvalene_clovekom=False,
-        )
-        self.assertEqual(dry.get("status"), "DRY_RUN")
-        self.assertFalse(dry.get("zapisane_do_kalendara"))
+    def test_dry_run_guard_ostane_blokovany(self) -> None:
+        navrh = {
+            "datum": "2026-12-24",
+            "cas": "09:00",
+            "cas_od": "09:00",
+            "koniec": "11:00",
+            "miesto": "Trnava",
+            "klient": "Trnava",
+            "partner": "Trnava",
+            "verzia": "1",
+        }
+        dry = over_pred_zapisom(navrh, [], live_zapis=False, dry_run=True, schvalene_clovekom=False)
+        self.assertTrue(dry.get("dry_run"))
+        self.assertFalse(dry.get("zapis_povoleny"))
 
 
 if __name__ == "__main__":
