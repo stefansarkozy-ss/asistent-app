@@ -1,7 +1,7 @@
 # ==============================================================================
 # moduly/connectors_modul.py - KONEKTORY PRE E-MAIL, SMS A WHATSAPP
 # Náhľad ostáva pred odoslaním. Ostrý e-mail ide len po potvrdení človekom.
-# Konfigurácia sa číta len z env / lokálneho .env. Kľúče sa nevytvárajú.
+# Konfigurácia sa číta z env / lokálneho .env, potom zo Streamlit secrets. Kľúče sa nevytvárajú.
 # ==============================================================================
 
 from __future__ import annotations
@@ -69,13 +69,57 @@ def _nacitaj_lokalne_env() -> None:
             os.environ[kluc] = hodnota
 
 
+_SMTP_SECRETS_SEKCIE = ("smtp", "etien_smtp", "email")
+
+
+def _secrets_text(hodnota: Any) -> str:
+    if hodnota is None or isinstance(hodnota, (dict, list, tuple, set)):
+        return ""
+    return str(hodnota).strip()
+
+
+def _secrets_polozka(zdroj: Any, kluc: str) -> Any:
+    try:
+        if hasattr(zdroj, "get"):
+            return zdroj.get(kluc)
+        return zdroj[kluc]
+    except Exception:
+        return None
+
+
+def _env_zo_secrets(*nazvy: str) -> str:
+    """Fallback na Streamlit secrets. Hodnoty sa nelogujú."""
+    try:
+        import streamlit as st
+
+        tajomstva = st.secrets
+    except Exception:
+        return ""
+    for nazov in nazvy:
+        hodnota = _secrets_text(_secrets_polozka(tajomstva, nazov))
+        if hodnota:
+            return hodnota
+    for sekcia_nazov in _SMTP_SECRETS_SEKCIE:
+        sekcia = _secrets_polozka(tajomstva, sekcia_nazov)
+        if sekcia is None:
+            continue
+        for nazov in nazvy:
+            hodnota = _secrets_text(_secrets_polozka(sekcia, nazov))
+            if hodnota:
+                return hodnota
+    return ""
+
+
 def _env(*nazvy: str) -> str:
     _nacitaj_lokalne_env()
     for nazov in nazvy:
         hodnota = str(os.getenv(nazov) or "").strip()
         if hodnota:
             return hodnota
-    return ""
+    try:
+        return _env_zo_secrets(*nazvy)
+    except Exception:
+        return ""
 
 
 def nacitaj_konfiguraciu() -> dict[str, Any]:
