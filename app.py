@@ -3613,15 +3613,24 @@ elif "Systém & Diagnostika" in menu:
             elif gmail_stav.get("zdroj") == "subor":
                 st.caption("Zdroj tokenu: lokálny súbor.")
             try:
-                from moduly.connectors_modul import nacitaj_konfiguraciu
+                from moduly.connectors_modul import nacitaj_konfiguraciu, smtp_hladane_kluce
 
                 smtp_stav = nacitaj_konfiguraciu()
+                smtp_kluce = smtp_hladane_kluce()
+                host_kluce = ", ".join(f"`{kluc}`" for kluc in smtp_kluce.get("host") or ())
+                from_kluce = ", ".join(f"`{kluc}`" for kluc in smtp_kluce.get("from") or ())
+                pass_kluce = ", ".join(f"`{kluc}`" for kluc in smtp_kluce.get("password") or ())
+                st.caption(
+                    "SMTP hľadá host "
+                    f"{host_kluce}; odosielateľa {from_kluce}; heslo {pass_kluce}. "
+                    "Hodnoty sa nezobrazujú."
+                )
                 if smtp_stav.get("email_live_pripraveny"):
-                    st.caption("SMTP odosielanie: env kľúče sú nastavené.")
+                    st.caption("SMTP odosielanie: kľúče sú nastavené.")
                 else:
-                    st.caption("SMTP odosielanie: env kľúče chýbajú.")
+                    st.caption("SMTP odosielanie: kľúče chýbajú.")
             except Exception:
-                st.caption("SMTP odosielanie: env kľúče chýbajú.")
+                st.caption("SMTP odosielanie: kľúče chýbajú.")
     except Exception:
         st.caption("Gmail nie je pripojený.")
     git_vetva = _nazov_git_vetvy()

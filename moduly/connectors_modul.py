@@ -70,6 +70,64 @@ def _nacitaj_lokalne_env() -> None:
 
 
 _SMTP_SECRETS_SEKCIE = ("smtp", "etien_smtp", "email")
+SMTP_HOST_KLUCE = ("ETIEN_SMTP_HOST", "SMTP_HOST", "EMAIL_HOST")
+SMTP_PORT_KLUCE = ("ETIEN_SMTP_PORT", "SMTP_PORT", "EMAIL_PORT")
+SMTP_USER_KLUCE = ("ETIEN_SMTP_USER", "SMTP_USER", "ETIEN_IMAP_USER", "EMAIL_USER")
+SMTP_PASS_KLUCE = (
+    "ETIEN_SMTP_PASS",
+    "ETIEN_SMTP_PASSWORD",
+    "SMTP_PASS",
+    "SMTP_PASSWORD",
+    "EMAIL_APP_PASS",
+    "EMAIL_PASSWORD",
+    "EMAIL_PASS",
+    "ETIEN_EMAIL_PASS",
+)
+SMTP_FROM_KLUCE = (
+    "ETIEN_SMTP_FROM",
+    "SMTP_FROM",
+    "ETIEN_SMTP_USER",
+    "SMTP_USER",
+    "EMAIL_FROM",
+    "EMAIL_USER",
+)
+SMTP_TLS_KLUCE = (
+    "ETIEN_SMTP_TLS",
+    "SMTP_TLS",
+    "ETIEN_SMTP_USE_TLS",
+    "SMTP_USE_TLS",
+    "EMAIL_TLS",
+)
+_SMTP_VNORENE_KRATKE = {
+    "HOST": ("host",),
+    "PORT": ("port",),
+    "USER": ("user",),
+    "PASS": ("password", "pass"),
+    "PASSWORD": ("password", "pass"),
+    "FROM": ("from", "from_addr"),
+    "TLS": ("tls", "use_tls"),
+    "USE_TLS": ("tls", "use_tls"),
+}
+
+
+def smtp_hladane_kluce() -> dict[str, tuple[str, ...]]:
+    """Názvy SMTP kľúčov bez hodnôt. Vhodné pre diagnostiku."""
+    return {
+        "host": SMTP_HOST_KLUCE,
+        "port": SMTP_PORT_KLUCE,
+        "user": SMTP_USER_KLUCE,
+        "password": SMTP_PASS_KLUCE,
+        "from": SMTP_FROM_KLUCE,
+        "tls": SMTP_TLS_KLUCE,
+    }
+
+
+def _vnorene_kratke_aliasy(nazov: str) -> tuple[str, ...]:
+    horne = str(nazov or "").upper()
+    for pripona, aliasy in _SMTP_VNORENE_KRATKE.items():
+        if horne == pripona or horne.endswith("_" + pripona) or horne.endswith(pripona):
+            return aliasy
+    return ()
 
 
 def _secrets_text(hodnota: Any) -> str:
@@ -107,6 +165,10 @@ def _env_zo_secrets(*nazvy: str) -> str:
             hodnota = _secrets_text(_secrets_polozka(sekcia, nazov))
             if hodnota:
                 return hodnota
+            for alias in _vnorene_kratke_aliasy(nazov):
+                hodnota = _secrets_text(_secrets_polozka(sekcia, alias))
+                if hodnota:
+                    return hodnota
     return ""
 
 
@@ -124,22 +186,23 @@ def _env(*nazvy: str) -> str:
 
 def nacitaj_konfiguraciu() -> dict[str, Any]:
     """Vráti stav konfigurácie bez hesiel a kľúčov."""
-    host = _env("ETIEN_SMTP_HOST", "SMTP_HOST")
-    user = _env("ETIEN_SMTP_USER", "SMTP_USER", "ETIEN_IMAP_USER", "EMAIL_USER")
-    from_addr = _env("ETIEN_SMTP_FROM", "SMTP_FROM", "ETIEN_SMTP_USER", "EMAIL_USER")
-    port_raw = _env("ETIEN_SMTP_PORT", "SMTP_PORT") or "587"
+    host = _env(*SMTP_HOST_KLUCE)
+    user = _env(*SMTP_USER_KLUCE)
+    from_addr = _env(*SMTP_FROM_KLUCE)
+    port_raw = _env(*SMTP_PORT_KLUCE) or "587"
     try:
         port = int(port_raw)
     except ValueError:
         port = 587
-    heslo_nastavene = bool(_env("ETIEN_SMTP_PASS", "ETIEN_SMTP_PASSWORD", "SMTP_PASS", "SMTP_PASSWORD", "EMAIL_APP_PASS"))
+    heslo_nastavene = bool(_env(*SMTP_PASS_KLUCE))
+    tls_raw = _env(*SMTP_TLS_KLUCE)
     return {
         "smtp_host_nastaveny": bool(host),
         "smtp_user_nastaveny": bool(user),
         "smtp_from_nastaveny": bool(from_addr),
         "smtp_heslo_nastavene": heslo_nastavene,
         "smtp_port": port,
-        "smtp_tls": _env("ETIEN_SMTP_TLS", "SMTP_TLS").lower() not in {"0", "false", "no", "nie"},
+        "smtp_tls": tls_raw.lower() not in {"0", "false", "no", "nie"} if tls_raw else True,
         "email_live_pripraveny": bool(host and from_addr and heslo_nastavene),
         "sms_provider": "twilio",
         "whatsapp_provider": "twilio",
@@ -200,11 +263,11 @@ def _vysledok(
 def _smtp_nastavenie() -> dict[str, Any]:
     cfg = nacitaj_konfiguraciu()
     return {
-        "host": _env("ETIEN_SMTP_HOST", "SMTP_HOST"),
+        "host": _env(*SMTP_HOST_KLUCE),
         "port": int(cfg["smtp_port"]),
-        "user": _env("ETIEN_SMTP_USER", "SMTP_USER", "ETIEN_IMAP_USER", "EMAIL_USER"),
-        "password": _env("ETIEN_SMTP_PASS", "ETIEN_SMTP_PASSWORD", "SMTP_PASS", "SMTP_PASSWORD", "EMAIL_APP_PASS"),
-        "from_addr": _env("ETIEN_SMTP_FROM", "SMTP_FROM", "ETIEN_SMTP_USER", "EMAIL_USER"),
+        "user": _env(*SMTP_USER_KLUCE),
+        "password": _env(*SMTP_PASS_KLUCE),
+        "from_addr": _env(*SMTP_FROM_KLUCE),
         "tls": bool(cfg["smtp_tls"]),
         "pripravene": bool(cfg["email_live_pripraveny"]),
     }
