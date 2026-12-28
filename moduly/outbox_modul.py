@@ -990,6 +990,38 @@ def requeue_dlq_job(
     return novy
 
 
+def zarad_gcal_ak_sync_zapnuty(
+    sync_do_gcal: Any,
+    entity_id: Any,
+    payload: dict[str, Any] | None,
+    *,
+    gcal_write_enabled: bool = False,
+    dry_run: bool = True,
+    schvalene_clovekom: bool = False,
+    odosielatel: Odosielatel | None = None,
+    db_path: str | None = None,
+) -> dict[str, Any]:
+    """GCal job vznikne len pri výslovne zapnutom Sync do GCal."""
+    if sync_do_gcal is not True:
+        return {
+            "ok": True,
+            "created": False,
+            "skipped": True,
+            "status": "SKIPPED",
+            "channel": "gcal",
+            "entity_id": entity_id,
+        }
+    return zarad_a_skus_gcal(
+        entity_id,
+        payload,
+        gcal_write_enabled=gcal_write_enabled,
+        dry_run=dry_run,
+        schvalene_clovekom=schvalene_clovekom,
+        odosielatel=odosielatel,
+        db_path=db_path,
+    )
+
+
 def zarad_a_skus_gcal(
     entity_id: Any,
     payload: dict[str, Any] | None,

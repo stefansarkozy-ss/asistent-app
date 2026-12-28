@@ -1460,14 +1460,21 @@ def _gmail_dokonci_uvodnu_kontrolu() -> None:
         return
     if st.session_state.get("gmail_dry_run_nacitane"):
         return
+    if not st.session_state.get("gmail_kontrola_prebieha"):
+        st.session_state["gmail_kontrola_prebieha"] = True
+        st.session_state["gmail_dry_run_vysledok"] = _gmail_prazdny_vysledok(
+            "Prebieha kontrola e-mailov…"
+        )
+        st.rerun()
+        return
     st.session_state["gmail_dry_run_nacitane"] = True
     try:
-        with st.spinner("Prebieha kontrola e-mailov…"):
-            st.session_state["gmail_dry_run_vysledok"] = _gmail_auto_kontrola()
+        st.session_state["gmail_dry_run_vysledok"] = _gmail_auto_kontrola()
     except Exception:
         st.session_state["gmail_dry_run_vysledok"] = _gmail_prazdny_vysledok(
             "Kontrola e-mailov sa nespustila."
         )
+    st.session_state["gmail_kontrola_prebieha"] = False
     gmail_vysledok = st.session_state.get("gmail_dry_run_vysledok")
     if isinstance(gmail_vysledok, dict):
         try:
@@ -3797,20 +3804,8 @@ elif "Veliteľský mostík" in menu:
                 gap="small",
                 wrap=True,
             )
-            if "q_search_text" not in st.session_state:
-                st.session_state["q_search_text"] = ""
-            if "stav_filter_dopytov" not in st.session_state:
-                st.session_state["stav_filter_dopytov"] = "VŠETKY"
-            q_hladaj = st.text_input(
-                "Hľadať dopyt",
-                key="q_search_text",
-                placeholder="partner, mesto, služba…",
-            )
-            stav_filter = st.selectbox(
-                "Filter stavu",
-                ["VŠETKY", "NOVÝ", "ROZPRACOVANÉ", "SCHVÁLENÉ", "VYJEDNÁVANIE", "FAKTUROVANÉ", "ZAMIETNUTÉ"],
-                key="stav_filter_dopytov",
-            )
+            q_hladaj = ""
+            stav_filter = "VŠETKY"
             limit_rows = 20
             col_nazov.markdown('<div class="compact-section-title">E-maily</div>', unsafe_allow_html=True)
             col_nazov.markdown('<div class="compact-section-title">Dopyty</div>', unsafe_allow_html=True)
@@ -3822,23 +3817,10 @@ elif "Veliteľský mostík" in menu:
                 )
                 nacitat = st.button("Načítať záznam", key="btn_query_db", use_container_width=True)
             if skontrolovat_emaily:
-                try:
-                    with st.spinner("Prebieha kontrola e-mailov…"):
-                        st.session_state["gmail_dry_run_vysledok"] = _gmail_kontrola_s_timeoutom(
-                            GMAIL_RUCNE_TIMEOUT_S
-                        )
-                except Exception:
-                    st.session_state["gmail_dry_run_vysledok"] = _gmail_prazdny_vysledok(
-                        "Kontrola e-mailov sa nespustila."
-                    )
-                gmail_vysledok = st.session_state.get("gmail_dry_run_vysledok")
-                if isinstance(gmail_vysledok, dict) and gmail_vysledok.get("pripojeny") is not False:
-                    try:
-                        from moduly.gmail_filter_modul import zapis_dopyty_z_vysledku
-
-                        zapis_dopyty_z_vysledku(gmail_vysledok)
-                    except Exception:
-                        pass
+                st.session_state["gmail_rucna_kontrola_prebieha"] = True
+                st.session_state["gmail_dry_run_vysledok"] = _gmail_prazdny_vysledok(
+                    "Prebieha kontrola e-mailov…"
+                )
                 st.rerun()
             gmail_vysledok_riadok = st.session_state.get("gmail_dry_run_vysledok")
             gmail_sprava = ""
@@ -3860,6 +3842,25 @@ elif "Veliteľský mostík" in menu:
                         '<div class="db-query-title"><span class="db-query-badge db-query-badge-idle">Databázový dopyt · 0</span></div>',
                         unsafe_allow_html=True,
                     )
+            if st.session_state.get("gmail_rucna_kontrola_prebieha"):
+                try:
+                    st.session_state["gmail_dry_run_vysledok"] = _gmail_kontrola_s_timeoutom(
+                        GMAIL_RUCNE_TIMEOUT_S
+                    )
+                except Exception:
+                    st.session_state["gmail_dry_run_vysledok"] = _gmail_prazdny_vysledok(
+                        "Kontrola e-mailov sa nespustila."
+                    )
+                gmail_vysledok = st.session_state.get("gmail_dry_run_vysledok")
+                if isinstance(gmail_vysledok, dict) and gmail_vysledok.get("pripojeny") is not False:
+                    try:
+                        from moduly.gmail_filter_modul import zapis_dopyty_z_vysledku
+
+                        zapis_dopyty_z_vysledku(gmail_vysledok)
+                    except Exception:
+                        pass
+                st.session_state["gmail_rucna_kontrola_prebieha"] = False
+                st.rerun()
 
         if nacitat:
             st.session_state.pop("dopyt_vymaz_pending_id", None)
@@ -4551,11 +4552,11 @@ elif "Veliteľský mostík" in menu:
                 )
 
                 gcal_msg = ""
-                if sync_do_gcal:
+                if sync_do_gcal is True:
                     try:
                         from moduly.calendar_guard_modul import over_pred_zapisom, vypocitaj_etag
                         from moduly.dispatch_policy_modul import nacitaj_lokalne_terminy, travel_buffer_minut
-                        from moduly.outbox_modul import zarad_a_skus_gcal
+                        from moduly.outbox_modul import zarad_gcal_ak_sync_zapnuty
                         from moduly.preview_hub_modul import PREVIEW_HASH_KEY, build_inquiry_payload, payload_hash
 
                         nahlad_payload = build_inquiry_payload(
@@ -4619,7 +4620,8 @@ elif "Veliteľský mostík" in menu:
                             _zapis_gcal_log(novy_id, "GUARD", str(guard.get("dovod") or "Calendar guard zastavil zápis."))
                             gcal_msg = " + GCal zastavený guardom (DB ostáva uložená)"
                         else:
-                            gcal_job = zarad_a_skus_gcal(
+                            gcal_job = zarad_gcal_ak_sync_zapnuty(
+                                True,
                                 entity_id=int(novy_id),
                                 payload={
                                     "partner": ciel_cisty,

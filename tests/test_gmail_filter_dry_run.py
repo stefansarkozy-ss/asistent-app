@@ -173,7 +173,8 @@ class GmailFilterDryRunTests(unittest.TestCase):
         self.assertIn("compact-section-title\">Dopyty", zdroj)
         self.assertIn("Skontrolovať e-maily", zdroj)
         self.assertIn("Načítať záznam", zdroj)
-        self.assertIn('st.spinner("Prebieha kontrola e-mailov…")', zdroj)
+        self.assertIn("Prebieha kontrola e-mailov…", zdroj)
+        self.assertNotIn('st.spinner("Prebieha kontrola e-mailov…")', zdroj)
         self.assertIn("skontroluj_schranku(dry_run=False)", zdroj)
         self.assertIn('key="inbox_dopyty_grid"', zdroj)
         self.assertIn("st.columns(\n                [1.2, 1.8, 2.2]", zdroj)
@@ -232,8 +233,8 @@ class GmailFilterDryRunTests(unittest.TestCase):
         self.assertNotIn("st.info(gmail_sprava)", zdroj)
         self.assertNotIn("Hľadať záznam", zdroj)
         self.assertNotIn("Miesto, služba, dátum", zdroj)
-        self.assertIn("Filter stavu", zdroj)
-        self.assertIn("Hľadať dopyt", zdroj)
+        self.assertNotIn("Filter stavu", zdroj)
+        self.assertNotIn("Hľadať dopyt", zdroj)
         self.assertNotIn("Počet riadkov", zdroj)
         self.assertIn('key="dopyty_akcne_riadky"', zdroj)
         self.assertIn("dopyt-akcia-suhrn", zdroj)
@@ -281,7 +282,8 @@ class GmailFilterDryRunTests(unittest.TestCase):
         auto_blok = zdroj[auto_def_idx:zdroj.find("def _zobraz_blok_vynimky")]
         self.assertIn("try:", auto_blok)
         self.assertIn("except Exception:", auto_blok)
-        self.assertIn("st.spinner", auto_blok)
+        self.assertNotIn("st.spinner", auto_blok)
+        self.assertIn("Prebieha kontrola e-mailov…", auto_blok)
         self.assertLess(
             auto_blok.find('st.session_state["gmail_dry_run_nacitane"] = True'),
             auto_blok.find("_gmail_auto_kontrola()"),
