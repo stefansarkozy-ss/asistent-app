@@ -1383,6 +1383,15 @@ def _gmail_ma_token() -> bool:
 
 def _gmail_kontrola_s_timeoutom(timeout_s: float) -> dict[str, Any]:
     """Ostré čítanie schránky v daemon vlákne. UI čaká najviac timeout_s."""
+    try:
+        from moduly.gmail_filter_modul import gmail_stav_pripojenia
+
+        stav = gmail_stav_pripojenia()
+    except Exception:
+        stav = {"pripojeny": False, "sprava": "Gmail nie je pripojený."}
+    if not stav.get("pripojeny"):
+        return _gmail_prazdny_vysledok(str(stav.get("sprava") or "Gmail nie je pripojený."))
+
     vysledok: dict[str, Any] = {}
 
     def _beh() -> None:
@@ -1394,6 +1403,12 @@ def _gmail_kontrola_s_timeoutom(timeout_s: float) -> dict[str, Any]:
             vysledok["chyba"] = True
 
     vlakno = threading.Thread(target=_beh, daemon=True)
+    try:
+        from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
+
+        add_script_run_ctx(vlakno, get_script_run_ctx())
+    except Exception:
+        pass
     vlakno.start()
     vlakno.join(float(timeout_s))
     if vlakno.is_alive():
@@ -3586,6 +3601,16 @@ elif "Systém & Diagnostika" in menu:
                 st.caption("Zdroj tokenu: Streamlit secrets.")
             elif gmail_stav.get("zdroj") == "subor":
                 st.caption("Zdroj tokenu: lokálny súbor.")
+            try:
+                from moduly.connectors_modul import nacitaj_konfiguraciu
+
+                smtp_stav = nacitaj_konfiguraciu()
+                if smtp_stav.get("email_live_pripraveny"):
+                    st.caption("SMTP odosielanie: env kľúče sú nastavené.")
+                else:
+                    st.caption("SMTP odosielanie: env kľúče chýbajú.")
+            except Exception:
+                st.caption("SMTP odosielanie: env kľúče chýbajú.")
     except Exception:
         st.caption("Gmail nie je pripojený.")
     git_vetva = _nazov_git_vetvy()
