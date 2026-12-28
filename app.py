@@ -1392,6 +1392,43 @@ def _gmail_ma_token() -> bool:
         return False
 
 
+def _gmail_aktualny_stav() -> dict[str, Any]:
+    """Rovnaký zdroj pravdy ako Systém & Diagnostika. Bez tajomstiev."""
+    try:
+        from moduly.gmail_filter_modul import gmail_stav_pripojenia
+
+        stav = gmail_stav_pripojenia()
+        if isinstance(stav, dict):
+            return stav
+    except Exception:
+        pass
+    return {"pripojeny": False, "sprava": "Gmail nie je pripojený."}
+
+
+def _gmail_zosulad_session_stav() -> None:
+    """Zosúladí session_state s gmail_stav_pripojenia() bez zatajovania chýb."""
+    vysledok = st.session_state.get("gmail_dry_run_vysledok")
+    sprava = str(vysledok.get("sprava") or "") if isinstance(vysledok, dict) else ""
+    if sprava == "Prebieha kontrola e-mailov…":
+        return
+
+    stav = _gmail_aktualny_stav()
+    stav_pripojeny = bool(stav.get("pripojeny"))
+    stav_sprava = str(stav.get("sprava") or "Gmail nie je pripojený.")
+
+    if not isinstance(vysledok, dict):
+        seed = _gmail_prazdny_vysledok(stav_sprava)
+        seed["pripojeny"] = stav_pripojeny
+        st.session_state["gmail_dry_run_vysledok"] = seed
+        return
+
+    if stav_pripojeny or sprava in {"", "Gmail nie je pripojený."}:
+        nove = dict(vysledok)
+        nove["sprava"] = stav_sprava
+        nove["pripojeny"] = stav_pripojeny
+        st.session_state["gmail_dry_run_vysledok"] = nove
+
+
 def _gmail_kontrola_s_timeoutom(timeout_s: float) -> dict[str, Any]:
     """Ostré čítanie schránky v daemon vlákne. UI čaká najviac timeout_s."""
     try:
@@ -1468,6 +1505,7 @@ def _gmail_dokonci_uvodnu_kontrolu() -> None:
             "Kontrola e-mailov sa nespustila."
         )
     st.session_state["gmail_kontrola_prebieha"] = False
+    _gmail_zosulad_session_stav()
     gmail_vysledok = st.session_state.get("gmail_dry_run_vysledok")
     if isinstance(gmail_vysledok, dict):
         try:
@@ -3749,6 +3787,7 @@ elif "Veliteľský mostík" in menu:
                     "Prebieha kontrola e-mailov…"
                 )
                 st.rerun()
+            _gmail_zosulad_session_stav()
             gmail_vysledok_riadok = st.session_state.get("gmail_dry_run_vysledok")
             gmail_sprava = ""
             if isinstance(gmail_vysledok_riadok, dict):
@@ -3787,6 +3826,8 @@ elif "Veliteľský mostík" in menu:
                     except Exception:
                         pass
                 st.session_state["gmail_rucna_kontrola_prebieha"] = False
+                _gmail_zosulad_session_stav()
+                st.session_state["gmail_dry_run_nacitane"] = True
                 st.rerun()
 
         if nacitat:
