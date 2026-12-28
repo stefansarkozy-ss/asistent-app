@@ -26,7 +26,18 @@ if _APP_ROOT not in sys.path:
     sys.path.insert(0, _APP_ROOT)
 
 _DATABAZE_PATH = os.path.join(_APP_ROOT, "databaze.py")
-if "databaze" not in sys.modules:
+_DATABAZE_POVINNE = (
+    "get_connection",
+    "pocet_novych_dopytov",
+    "vloz_dopyt",
+    "zaisti_zakladne_tabulky",
+)
+_databaze_cached = sys.modules.get("databaze")
+if _databaze_cached is None or not all(
+    callable(getattr(_databaze_cached, _nazov, None)) for _nazov in _DATABAZE_POVINNE
+):
+    sys.modules.pop("database", None)
+    sys.modules.pop("databaze", None)
     if not os.path.isfile(_DATABAZE_PATH):
         raise ImportError(f"Chýba databaze.py vedľa app.py: {_DATABAZE_PATH}")
     _databaze_spec = importlib.util.spec_from_file_location("databaze", _DATABAZE_PATH)
