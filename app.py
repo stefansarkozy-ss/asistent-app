@@ -2842,7 +2842,17 @@ def _vykresli_outbox_detail() -> None:
             st.caption(f"#{job.get('id')} · {kanal} · {stav} · pokusy {pokusy}/{max_pokusy}")
             dovod = str(job.get("last_error") or "").strip()
             if dovod:
-                st.caption(dovod)
+                if dovod.startswith("Chýba SMTP nastavenie"):
+                    try:
+                        from moduly.connectors_modul import nacitaj_konfiguraciu
+
+                        smtp_pripravene = bool(nacitaj_konfiguraciu().get("email_live_pripraveny"))
+                    except Exception:
+                        smtp_pripravene = False
+                    if not smtp_pripravene:
+                        st.caption(dovod)
+                else:
+                    st.caption(dovod)
             if stav in {"FAILED_RETRY", "PENDING"}:
                 if st.button(
                     "Skúsiť znova (Retry)",
