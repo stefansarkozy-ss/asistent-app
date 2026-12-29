@@ -34,6 +34,7 @@ GCAL_SERVICE_ACCOUNT_KLUCE = (
     "GCAL_SERVICE_ACCOUNT_JSON",
     "GOOGLE_SERVICE_ACCOUNT_JSON",
     "ETIEN_GCAL_SERVICE_ACCOUNT_JSON",
+    "GCAL_SERVICE_ACCOUNT_B64",
 )
 GCAL_CALENDAR_ID_KLUCE = (
     "GCAL_CALENDAR_ID",
@@ -111,17 +112,21 @@ def _plain_hodnota(hodnota: Any) -> Any:
     return hodnota
 
 
-def _normalizuj_privatny_kluc(kluc):
-    if not isinstance(kluc, str):
-        return kluc
-    pk = kluc.strip().strip(chr(34)).strip(chr(39))
+def _normalizuj_privatny_kluc(hodnota: Any) -> Any:
+    """Prijme dict aj samotný private_key. Zachová spätnú kompatibilitu volaní."""
+    if isinstance(hodnota, dict):
+        data = dict(hodnota)
+        if "private_key" in data:
+            data["private_key"] = _normalizuj_privatny_kluc(data.get("private_key"))
+        return data
+    if not isinstance(hodnota, str):
+        return hodnota
+    pk = hodnota.strip().strip('"').strip("'")
     if not pk:
         return ""
-    pk = pk.replace(chr(92) + "r" + chr(92) + "n", chr(10))
-    pk = pk.replace(chr(92) + "n", chr(10))
-    pk = pk.replace(chr(13) + chr(10), chr(10))
+    pk = pk.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\r\n", "\n").replace("\r", "\n")
     pk = pk.strip()
-    return pk + chr(10)
+    return pk + "\n"
 
 def _json_z_textu(text: str) -> Any:
     raw = str(text or "").strip()
@@ -145,8 +150,15 @@ def _json_z_textu(text: str) -> Any:
         try:
             data = ast.literal_eval(kandidat)
         except (TypeError, ValueError, SyntaxError, MemoryError):
-            continue
+            data = None
         if isinstance(data, (dict, list)):
+            return data
+        try:
+            decoded = base64.b64decode(kandidat).decode("utf-8")
+            data = json.loads(decoded)
+        except (TypeError, ValueError, OSError):
+            continue
+        if isinstance(data, dict):
             return data
     return None
 
@@ -452,98 +464,63 @@ GCAL_SCOPES = [
 
 
 
-def nacitaj_gcal_poverenia():
-    """Jednotny loader pre GCal poverenia (dict: data, zdroj, kluc, reason)."""
-    def _empty(reason, zdroj=None, kluc=None):
-        return {"data": None, "zdroj": zdroj, "kluc": kluc, "reason": reason}
+def _dopln_kontrolu_povereni(vys: dict[str, Any]) -> dict[str, Any]:
+    """Doplní calendar_id a scopes. Tajomstvá nevracia navyše."""
+    data = vys.get("data") if isinstance(vys.get("data"), dict) else None
+    calendar_id = nacitaj_calendar_id()
+    scopes = _token_scopes(data)
+    service_account = _je_service_account(data)
+    scope_ok = bool(data) and (service_account or _ma_calendar_scope(scopes))
+    vys = dict(vys)
+    vys["calendar_id"] = calendar_id
+    vys["calendar_id_ok"] = bool(calendar_id)
+    vys["scopes"] = scopes
+    vys["scope_ok"] = scope_ok
+    return vys
 
-    secrets_obj = {}
-    if "_nacitaj_streamlit_secrets" in globals() and callable(globals()["_nacitaj_streamlit_secrets"]):
-        try:
-            secrets_obj = globals()["_nacitaj_streamlit_secrets"]() or {}
-        except Exception:
-            secrets_obj = {}
-    else:
-        try:
-            import streamlit as st
-            secrets_obj = st.secrets
-        except Exception:
-            secrets_obj = {}
 
-    def _get_secret(mapping, key):
-        if mapping is None:
-            return None
-        try:
-            if hasattr(mapping, "get"):
-                return mapping.get(key)
-            return mapping[key]
-        except Exception:
-            return None
-
-    def _to_dict(raw):
-        if raw is None:
-            return None
-        if hasattr(raw, "to_dict"):
-            try:
-                raw = raw.to_dict()
-            except Exception:
-                pass
-        if isinstance(raw, dict):
-            d = dict(raw)
-        elif isinstance(raw, str):
-            s = raw.strip().strip('"').strip("'")
-            if not s:
-                return None
-            d = None
-            try:
-                import json
-                d = json.loads(s)
-            except Exception:
-                try:
-                    import json
-                    decoded = base64.b64decode(s).decode("utf-8")
-                    d = json.loads(decoded)
-                except Exception:
-                    return None
-            if not isinstance(d, dict):
-                return None
-        else:
-            return None
-
-        if "private_key" in d:
-            d["private_key"] = _normalizuj_privatny_kluc(d.get("private_key"))
-        return d
-
-    sa_keys = (
-        "gcal_service_account",
-        "GCAL_SERVICE_ACCOUNT_JSON",
-        "GOOGLE_SERVICE_ACCOUNT_JSON",
-        "ETIEN_GCAL_SERVICE_ACCOUNT_JSON",
-        "GCAL_SERVICE_ACCOUNT_B64",
+def nacitaj_gcal_poverenia() -> dict[str, Any]:
+    """Jediné načítanie SA aj tokenov: secrets, env/.env, lokálne súbory."""
+    secrets_vys = _poverenia_zo_secrets()
+    if secrets_vys.get("data"):
+        _zaloguj_gcal_poverenia("ok", str(secrets_vys.get("zdroj") or ""), str(secrets_vys.get("kluc") or ""))
+        return _dopln_kontrolu_povereni(secrets_vys)
+    if secrets_vys.get("reason"):
+        _zaloguj_gcal_poverenia(
+            str(secrets_vys.get("reason") or ""),
+            str(secrets_vys.get("zdroj") or ""),
+            str(secrets_vys.get("kluc") or ""),
+        )
+        return _dopln_kontrolu_povereni(secrets_vys)
+    env_vys = _poverenia_z_env()
+    if env_vys.get("data"):
+        env_vys["zdroj"] = "env"
+        _zaloguj_gcal_poverenia("ok", "env", str(env_vys.get("kluc") or ""))
+        return _dopln_kontrolu_povereni(env_vys)
+    if env_vys.get("reason"):
+        env_vys["zdroj"] = "env"
+        _zaloguj_gcal_poverenia(
+            str(env_vys.get("reason") or ""),
+            "env",
+            str(env_vys.get("kluc") or ""),
+        )
+        return _dopln_kontrolu_povereni(env_vys)
+    data, kluc_subor = _token_zo_suboru()
+    if data:
+        _zaloguj_gcal_poverenia("ok", "subor", kluc_subor or "subor")
+        return _dopln_kontrolu_povereni(
+            {"data": data, "zdroj": "subor", "kluc": kluc_subor or "subor", "reason": ""}
+        )
+    _zaloguj_gcal_poverenia("gcal_token_missing", "", "")
+    return _dopln_kontrolu_povereni(
+        {
+            "data": None,
+            "zdroj": "",
+            "kluc": "",
+            "reason": "gcal_token_missing",
+            "dovod": "Chýba token alebo service account pre Google Kalendár.",
+        }
     )
-
-    # 1. Secrets (vr?tane vnorenej [gcal])
-    gcal_sec = _get_secret(secrets_obj, "gcal")
-    for k in sa_keys:
-        raw = _get_secret(secrets_obj, k)
-        if raw is None and gcal_sec is not None:
-            raw = _get_secret(gcal_sec, k)
-        if raw is not None:
-            parsed = _to_dict(raw)
-            if isinstance(parsed, dict) and parsed.get("client_email") and parsed.get("private_key"):
-                return {"data": parsed, "zdroj": "secrets", "kluc": k, "reason": None}
-            return _empty("gcal_sa_json_invalid", "secrets", k)
-
-    # 2. ENV
-    for k in sa_keys:
-        raw = os.environ.get(k)
-        if raw:
-            parsed = _to_dict(raw)
-            if isinstance(parsed, dict) and parsed.get("client_email") and parsed.get("private_key"):
-                return {"data": parsed, "zdroj": "env", "kluc": k, "reason": None}
-            return _empty("gcal_sa_json_invalid", "env", k)
-
-    return _empty("gcal_token_missing")
 
 
 def nacitaj_gcal_token_data() -> tuple[dict[str, Any] | None, str]:
@@ -907,11 +884,18 @@ def zapis_udalost(
             token_data = poverenia.get("data") if isinstance(poverenia.get("data"), dict) else {}
             api_vysledok = _priamy_api_zapis(ciel_calendar_id, telo, token_data)
     except Exception as exc:
+        status = getattr(getattr(exc, "resp", None), "status", None)
+        if status == 403:
+            reason = "gcal_forbidden"
+        elif status == 404:
+            reason = "gcal_not_found"
+        else:
+            reason = "gcal_api_error"
         return _vysledok(
             ok=False,
             zapisane=False,
-            reason = "gcal_forbidden" if getattr(getattr(err, "resp", None), "status", None) == 403 else ("gcal_not_found" if getattr(getattr(err, "resp", None), "status", None) == 404 else "gcal_api_error"),
-            dovod=f"NEZAPÍSANÉ DO KALENDÁRA: gcal_api_error ({type(exc).__name__}).",
+            reason=reason,
+            dovod=f"NEZAPÍSANÉ DO KALENDÁRA: {reason} ({type(exc).__name__}).",
         )
 
     if not api_vysledok.get("ok") and not api_vysledok.get("zapisane_do_kalendara") and not api_vysledok.get("id"):
