@@ -1,4 +1,4 @@
-# ==========================================
+﻿# ==========================================
 # app.py - ETIEN AI DIRIGENT (2026)
 # Čistý koordinátor a používateľské rozhranie (Human-in-the-Loop)
 # ==========================================
@@ -47,7 +47,10 @@ if _databaze_cached is None or not all(
     sys.modules["databaze"] = _databaze_mod
     try:
         _databaze_spec.loader.exec_module(_databaze_mod)
-    except Exception:
+    except Exception as _db_exc:
+        import traceback
+        print("DATABAZE_EXEC_MODULE_FAILED:", repr(_db_exc))
+        traceback.print_exc()
         sys.modules.pop("databaze", None)
         raise
 
