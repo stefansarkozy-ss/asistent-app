@@ -114,7 +114,9 @@ def _normalizuj_privatny_kluc(data: dict[str, Any]) -> dict[str, Any]:
     kluc = data.get("private_key")
     if isinstance(kluc, str) and "\\n" in kluc:
         data = dict(data)
-        data["private_key"] = kluc.replace("\\n", "\n")
+        pk = pk.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\r\n", "\n").strip()
+        if pk:
+            data["private_key"] = pk + "\n"
     return data
 
 
@@ -467,9 +469,9 @@ def _normalizuj_sa_dict(raw):
         return None
     pk = data.get("private_key")
     if isinstance(pk, str):
-        data["private_key"] = pk.replace("\n", "
-").strip() + "
-"
+        pk = pk.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\r\n", "\n").strip()
+        if pk:
+            data["private_key"] = pk + "\n"
     if data.get("type") == "service_account" and data.get("private_key") and data.get("client_email"):
         return data
     return None
