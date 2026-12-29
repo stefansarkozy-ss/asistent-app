@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import json
+import base64
 import os
 from datetime import datetime, timedelta
 from typing import Any, Callable
@@ -110,15 +111,17 @@ def _plain_hodnota(hodnota: Any) -> Any:
     return hodnota
 
 
-def _normalizuj_privatny_kluc(data: dict[str, Any]) -> dict[str, Any]:
-    kluc = data.get("private_key")
-    if isinstance(kluc, str) and "\\n" in kluc:
-        data = dict(data)
-        pk = pk.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\r\n", "\n").strip()
-        if pk:
-            data["private_key"] = pk + "\n"
-    return data
-
+def _normalizuj_privatny_kluc(kluc):
+    if not isinstance(kluc, str):
+        return kluc
+    pk = kluc.strip().strip(chr(34)).strip(chr(39))
+    if not pk:
+        return ""
+    pk = pk.replace(chr(92) + "r" + chr(92) + "n", chr(10))
+    pk = pk.replace(chr(92) + "n", chr(10))
+    pk = pk.replace(chr(13) + chr(10), chr(10))
+    pk = pk.strip()
+    return pk + chr(10)
 
 def _json_z_textu(text: str) -> Any:
     raw = str(text or "").strip()
@@ -448,46 +451,68 @@ GCAL_SCOPES = [
 ]
 
 
-def _normalizuj_sa_dict(raw):
-    if raw is None:
-        return None
-    data = None
-    if isinstance(raw, dict) or hasattr(raw, "to_dict"):
-        data = raw.to_dict() if hasattr(raw, "to_dict") else dict(raw)
-    elif isinstance(raw, str):
-        s = raw.strip()
-        if not s:
-            return None
-        try:
-            data = json.loads(s)
-        except Exception:
-            try:
-                data = json.loads(base64.b64decode(s).decode("utf-8"))
-            except Exception:
-                return None
-    if not isinstance(data, dict):
-        return None
-    pk = data.get("private_key")
-    if isinstance(pk, str):
-        pk = pk.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\r\n", "\n").strip()
-        if pk:
-            data["private_key"] = pk + "\n"
-    if data.get("type") == "service_account" and data.get("private_key") and data.get("client_email"):
-        return data
-    return None
-
 
 def nacitaj_gcal_poverenia():
-    import streamlit as st
-    from google.oauth2 import service_account
+    """Jednotny loader pre GCal poverenia (dict: data, zdroj, kluc, reason)."""
+    def _empty(reason, zdroj=None, kluc=None):
+        return {"data": None, "zdroj": zdroj, "kluc": kluc, "reason": reason}
 
-    calendar_id = None
-    for k in ("GCAL_CALENDAR_ID", "ETIEN_GCAL_CALENDAR_ID", "GOOGLE_CALENDAR_ID", "calendar_id"):
-        if k in st.secrets:
-            val = str(st.secrets[k]).strip()
-            if val:
-                calendar_id = val
-                break
+    secrets_obj = {}
+    if "_nacitaj_streamlit_secrets" in globals() and callable(globals()["_nacitaj_streamlit_secrets"]):
+        try:
+            secrets_obj = globals()["_nacitaj_streamlit_secrets"]() or {}
+        except Exception:
+            secrets_obj = {}
+    else:
+        try:
+            import streamlit as st
+            secrets_obj = st.secrets
+        except Exception:
+            secrets_obj = {}
+
+    def _get_secret(mapping, key):
+        if mapping is None:
+            return None
+        try:
+            if hasattr(mapping, "get"):
+                return mapping.get(key)
+            return mapping[key]
+        except Exception:
+            return None
+
+    def _to_dict(raw):
+        if raw is None:
+            return None
+        if hasattr(raw, "to_dict"):
+            try:
+                raw = raw.to_dict()
+            except Exception:
+                pass
+        if isinstance(raw, dict):
+            d = dict(raw)
+        elif isinstance(raw, str):
+            s = raw.strip().strip('"').strip("'")
+            if not s:
+                return None
+            d = None
+            try:
+                import json
+                d = json.loads(s)
+            except Exception:
+                try:
+                    import json
+                    decoded = base64.b64decode(s).decode("utf-8")
+                    d = json.loads(decoded)
+                except Exception:
+                    return None
+            if not isinstance(d, dict):
+                return None
+        else:
+            return None
+
+        if "private_key" in d:
+            d["private_key"] = _normalizuj_privatny_kluc(d.get("private_key"))
+        return d
 
     sa_keys = (
         "gcal_service_account",
@@ -496,27 +521,30 @@ def nacitaj_gcal_poverenia():
         "ETIEN_GCAL_SERVICE_ACCOUNT_JSON",
         "GCAL_SERVICE_ACCOUNT_B64",
     )
-    sa_found = False
-    sa_info = None
+
+    # 1. Secrets (vr?tane vnorenej [gcal])
+    gcal_sec = _get_secret(secrets_obj, "gcal")
     for k in sa_keys:
-        if k in st.secrets:
-            sa_found = True
-            sa_info = _normalizuj_sa_dict(st.secrets[k])
-            if sa_info is not None:
-                break
+        raw = _get_secret(secrets_obj, k)
+        if raw is None and gcal_sec is not None:
+            raw = _get_secret(gcal_sec, k)
+        if raw is not None:
+            parsed = _to_dict(raw)
+            if isinstance(parsed, dict) and parsed.get("client_email") and parsed.get("private_key"):
+                return {"data": parsed, "zdroj": "secrets", "kluc": k, "reason": None}
+            return _empty("gcal_sa_json_invalid", "secrets", k)
 
-    if not sa_found:
-        return None, calendar_id, "gcal_token_missing"
-    if sa_info is None:
-        return None, calendar_id, "gcal_sa_json_invalid"
-    if not calendar_id:
-        return None, None, "calendar_id_missing"
+    # 2. ENV
+    for k in sa_keys:
+        raw = os.environ.get(k)
+        if raw:
+            parsed = _to_dict(raw)
+            if isinstance(parsed, dict) and parsed.get("client_email") and parsed.get("private_key"):
+                return {"data": parsed, "zdroj": "env", "kluc": k, "reason": None}
+            return _empty("gcal_sa_json_invalid", "env", k)
 
-    try:
-        creds = service_account.Credentials.from_service_account_info(sa_info, scopes=GCAL_SCOPES)
-        return creds, calendar_id, None
-    except Exception:
-        return None, calendar_id, "gcal_auth_invalid"
+    return _empty("gcal_token_missing")
+
 
 def nacitaj_gcal_token_data() -> tuple[dict[str, Any] | None, str]:
     """Spätná kompatibilita. Používa jednotné nacitaj_gcal_poverenia()."""
@@ -882,7 +910,7 @@ def zapis_udalost(
         return _vysledok(
             ok=False,
             zapisane=False,
-            reason="gcal_api_error",
+            reason = "gcal_forbidden" if getattr(getattr(err, "resp", None), "status", None) == 403 else ("gcal_not_found" if getattr(getattr(err, "resp", None), "status", None) == 404 else "gcal_api_error"),
             dovod=f"NEZAPÍSANÉ DO KALENDÁRA: gcal_api_error ({type(exc).__name__}).",
         )
 
