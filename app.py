@@ -49,8 +49,6 @@ if _databaze_cached is None or not all(
         _databaze_spec.loader.exec_module(_databaze_mod)
     except Exception as _db_exc:
         import traceback
-        print("DATABAZE_EXEC_MODULE_FAILED:", repr(_db_exc))
-        traceback.print_exc()
         sys.modules.pop("databaze", None)
         raise
 
