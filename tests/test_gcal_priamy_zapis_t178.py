@@ -12,7 +12,11 @@ from moduly.calendar_guard_modul import kolizny_precheck, priprav_zapis
 from moduly.connectors_modul import zapis_do_kalendara
 from moduly.dispatch_policy_modul import vyhodnot_pre_nahlad
 from moduly.gcal_zapis_modul import (
+    _credentials_z_dat,
+    _token_z_hodnoty,
+    gcal_hladane_kluce,
     nacitaj_gcal_stav,
+    nacitaj_gcal_token_data,
     nastav_test_zapisovac,
     pocet_test_zapisov,
     zapis_udalost,
@@ -64,6 +68,13 @@ class TestGcalPriamyZapis(unittest.TestCase):
             "GCAL_TOKEN_JSON",
             "ETIEN_GCAL_TOKEN_JSON",
             "gcal_token",
+            "GCAL_TOKEN",
+            "calendar_token",
+            "google_calendar",
+            "GCAL_SERVICE_ACCOUNT_JSON",
+            "gcal_service_account",
+            "GOOGLE_SERVICE_ACCOUNT_JSON",
+            "ETIEN_GCAL_SERVICE_ACCOUNT_JSON",
         ):
             os.environ.pop(kluc, None)
         self._base_patch = patch("moduly.gcal_zapis_modul.BASE_DIR", self.base)
@@ -215,6 +226,100 @@ class TestGcalPriamyZapis(unittest.TestCase):
         self.assertIn("zapis_do_kalendara(", zapis_blok)
         self.assertNotIn("zarad_a_skus_gcal", app_zdroj)
         self.assertNotIn("zarad_job(\n            \"gcal\"", app_zdroj)
+
+    def test_service_account_json_string_s_backslash_n(self) -> None:
+        sa = {
+            "type": "service_account",
+            "client_email": "gcal@example.iam.gserviceaccount.com",
+            "private_key": "-----BEGIN PRIVATE KEY-----\\nABC\\n-----END PRIVATE KEY-----\\n",
+            "token_uri": "https://oauth2.googleapis.com/token",
+        }
+        os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"] = json.dumps(sa)
+        os.environ["GCAL_CALENDAR_ID"] = "primary"
+        data, zdroj = nacitaj_gcal_token_data()
+        self.assertEqual(zdroj, "env")
+        self.assertIsNotNone(data)
+        self.assertIn("\n", str((data or {}).get("private_key") or ""))
+        self.assertNotIn("\\n", str((data or {}).get("private_key") or ""))
+        stav = nacitaj_gcal_stav()
+        self.assertTrue(stav.get("token_nastaveny"))
+        self.assertTrue(stav.get("scope_ok"))
+        self.assertNotEqual(stav.get("reason"), "gcal_token_missing")
+
+    def test_service_account_attrdict_zo_secrets(self) -> None:
+        class AttrDict(dict):
+            def __getattr__(self, nazov: str):
+                return self[nazov]
+
+        secrets = AttrDict(
+            {
+                "gcal_service_account": AttrDict(
+                    {
+                        "type": "service_account",
+                        "client_email": "gcal@example.iam.gserviceaccount.com",
+                        "private_key": "-----BEGIN PRIVATE KEY-----\\nXYZ\\n-----END PRIVATE KEY-----\\n",
+                        "token_uri": "https://oauth2.googleapis.com/token",
+                    }
+                )
+            }
+        )
+        with patch("moduly.gcal_zapis_modul._nacitaj_streamlit_secrets", return_value=secrets):
+            data, zdroj = nacitaj_gcal_token_data()
+        self.assertEqual(zdroj, "secrets")
+        self.assertEqual((data or {}).get("client_email"), "gcal@example.iam.gserviceaccount.com")
+        self.assertIn("\n", str((data or {}).get("private_key") or ""))
+
+    def test_token_kluce_ostavaju_ako_fallback(self) -> None:
+        os.environ["GCAL_TOKEN_JSON"] = json.dumps(_calendar_token())
+        data, zdroj = nacitaj_gcal_token_data()
+        self.assertEqual(zdroj, "env")
+        self.assertEqual((data or {}).get("refresh_token"), "y")
+        kluce = gcal_hladane_kluce()
+        self.assertIn("GOOGLE_SERVICE_ACCOUNT_JSON", kluce.get("service_account") or ())
+        self.assertIn("GCAL_SERVICE_ACCOUNT_JSON", kluce.get("service_account") or ())
+        self.assertIn("gcal_service_account", kluce.get("service_account") or ())
+        for kluc in (
+            "GCAL_TOKEN_JSON",
+            "ETIEN_GCAL_TOKEN_JSON",
+            "gcal_token",
+            "GCAL_TOKEN",
+            "calendar_token",
+            "google_calendar",
+        ):
+            self.assertIn(kluc, kluce.get("token") or ())
+
+    def test_credentials_vola_from_service_account_info(self) -> None:
+        data = _token_z_hodnoty(
+            {
+                "type": "service_account",
+                "client_email": "gcal@example.iam.gserviceaccount.com",
+                "private_key": "-----BEGIN PRIVATE KEY-----\\nABC\\n-----END PRIVATE KEY-----\\n",
+                "token_uri": "https://oauth2.googleapis.com/token",
+            }
+        )
+        with patch(
+            "google.oauth2.service_account.Credentials.from_service_account_info",
+            return_value=object(),
+        ) as mock_sa:
+            _credentials_z_dat(data or {})
+        self.assertTrue(mock_sa.called)
+        info = mock_sa.call_args[0][0]
+        self.assertIn("\n", str(info.get("private_key") or ""))
+        self.assertEqual(mock_sa.call_args[1].get("scopes"), ["https://www.googleapis.com/auth/calendar"])
+
+    def test_diagnostika_uvadi_service_account(self) -> None:
+        koren = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(koren, "app.py"), encoding="utf-8") as subor:
+            zdroj = subor.read()
+        diag_idx = zdroj.find('elif "Systém & Diagnostika" in menu:')
+        mostik_idx = zdroj.find('elif "Veliteľský mostík" in menu:')
+        diag = zdroj[diag_idx:mostik_idx]
+        self.assertIn("Service Account", diag)
+        self.assertIn("AttrDict", diag)
+        self.assertIn("service_account", diag)
+        kluce = gcal_hladane_kluce()
+        self.assertIn("GOOGLE_SERVICE_ACCOUNT_JSON", kluce.get("service_account") or ())
+        self.assertIn("gcal_service_account", kluce.get("service_account") or ())
 
 
 if __name__ == "__main__":

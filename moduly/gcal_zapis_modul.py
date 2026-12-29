@@ -30,6 +30,7 @@ GCAL_TOKEN_KLUCE = (
 GCAL_SERVICE_ACCOUNT_KLUCE = (
     "gcal_service_account",
     "GCAL_SERVICE_ACCOUNT_JSON",
+    "GOOGLE_SERVICE_ACCOUNT_JSON",
     "ETIEN_GCAL_SERVICE_ACCOUNT_JSON",
 )
 GCAL_CALENDAR_ID_KLUCE = (
@@ -92,25 +93,60 @@ def _nacitaj_streamlit_secrets() -> Any:
         return None
 
 
+def _plain_hodnota(hodnota: Any) -> Any:
+    if isinstance(hodnota, dict):
+        return {str(kluc): _plain_hodnota(hodnota[kluc]) for kluc in hodnota}
+    if isinstance(hodnota, (list, tuple)):
+        return [_plain_hodnota(polozka) for polozka in hodnota]
+    return hodnota
+
+
+def _normalizuj_privatny_kluc(data: dict[str, Any]) -> dict[str, Any]:
+    kluc = data.get("private_key")
+    if isinstance(kluc, str) and "\\n" in kluc:
+        data = dict(data)
+        data["private_key"] = kluc.replace("\\n", "\n")
+    return data
+
+
+def _json_z_textu(text: str) -> Any:
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    kandidati = [raw]
+    if (raw.startswith("'") and raw.endswith("'")) or (raw.startswith('"') and raw.endswith('"')):
+        kandidati.append(raw[1:-1])
+    for kandidat in kandidati:
+        try:
+            data = json.loads(kandidat)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except (TypeError, ValueError):
+                continue
+        return data
+    return None
+
+
 def _secrets_ako_dict(hodnota: Any) -> dict[str, Any] | None:
     if hodnota is None:
         return None
     if isinstance(hodnota, dict):
-        return {str(kluc): hodnota[kluc] for kluc in hodnota}
+        return _normalizuj_privatny_kluc(_plain_hodnota(hodnota))
     if isinstance(hodnota, str):
-        text = hodnota.strip()
-        if not text:
-            return None
-        try:
-            data = json.loads(text)
-        except (TypeError, ValueError):
-            return None
-        return data if isinstance(data, dict) else None
+        data = _json_z_textu(hodnota)
+        if isinstance(data, dict):
+            return _normalizuj_privatny_kluc(_plain_hodnota(data))
+        return None
     try:
         data = dict(hodnota)
     except Exception:
         return None
-    return {str(kluc): data[kluc] for kluc in data} if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return None
+    return _normalizuj_privatny_kluc(_plain_hodnota(data))
 
 
 def _secrets_text(hodnota: Any) -> str:
@@ -156,15 +192,34 @@ def _env_text(*nazvy: str) -> str:
     return ""
 
 
+def _je_service_account(data: dict[str, Any] | None) -> bool:
+    if not data:
+        return False
+    return bool(data.get("private_key") and data.get("client_email"))
+
+
 def _token_z_hodnoty(hodnota: Any) -> dict[str, Any] | None:
     data = _secrets_ako_dict(hodnota)
     if not data:
         return None
-    if data.get("refresh_token") or data.get("token") or data.get("private_key"):
+    if data.get("refresh_token") or data.get("token") or _je_service_account(data) or data.get("private_key"):
         return data
-    for vnoreny in ("gcal_token", "calendar_token", "token", "authorized_user", "google_oauth"):
+    for vnoreny in (
+        "gcal_service_account",
+        "service_account",
+        "gcal_token",
+        "calendar_token",
+        "token",
+        "authorized_user",
+        "google_oauth",
+    ):
         vnorene = _secrets_ako_dict(data.get(vnoreny))
-        if vnorene and (vnorene.get("refresh_token") or vnorene.get("token") or vnorene.get("private_key")):
+        if vnorene and (
+            vnorene.get("refresh_token")
+            or vnorene.get("token")
+            or _je_service_account(vnorene)
+            or vnorene.get("private_key")
+        ):
             return vnorene
     return None
 
@@ -199,14 +254,16 @@ def _nacitaj_json_subor(cesta: str) -> dict[str, Any] | None:
             data = json.load(subor)
     except (OSError, ValueError, TypeError):
         return None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return None
+    return _normalizuj_privatny_kluc(_plain_hodnota(data))
 
 
 def _token_zo_secrets() -> dict[str, Any] | None:
     tajomstva = _nacitaj_streamlit_secrets()
     if tajomstva is None:
         return None
-    for kluc in GCAL_TOKEN_KLUCE + GCAL_SERVICE_ACCOUNT_KLUCE:
+    for kluc in GCAL_SERVICE_ACCOUNT_KLUCE + GCAL_TOKEN_KLUCE:
         data = _token_z_hodnoty(_secrets_polozka(tajomstva, kluc))
         if data:
             return data
@@ -220,7 +277,7 @@ def _token_zo_secrets() -> dict[str, Any] | None:
 
 def _token_z_env() -> dict[str, Any] | None:
     _nacitaj_lokalne_env()
-    for kluc in GCAL_TOKEN_KLUCE + GCAL_SERVICE_ACCOUNT_KLUCE:
+    for kluc in GCAL_SERVICE_ACCOUNT_KLUCE + GCAL_TOKEN_KLUCE:
         data = _token_z_hodnoty(os.getenv(kluc))
         if data:
             return data
@@ -270,6 +327,7 @@ def nacitaj_calendar_id() -> str:
 
 def _kniznice_dostupne() -> bool:
     try:
+        from google.oauth2 import service_account  # noqa: F401
         from google.oauth2.credentials import Credentials  # noqa: F401
         from googleapiclient.discovery import build  # noqa: F401
 
@@ -284,7 +342,7 @@ def nacitaj_gcal_stav() -> dict[str, Any]:
     scopes = _token_scopes(data)
     calendar_id = nacitaj_calendar_id()
     token_ok = bool(data)
-    service_account = bool(data and data.get("private_key") and data.get("client_email"))
+    service_account = _je_service_account(data)
     scope_ok = service_account or _ma_calendar_scope(scopes)
     kniznice = _kniznice_dostupne()
     calendar_id_ok = bool(calendar_id)
@@ -395,8 +453,9 @@ def _credentials_z_dat(data: dict[str, Any]) -> Any:
     from google.oauth2 import service_account
     from google.oauth2.credentials import Credentials
 
-    if data.get("private_key") and data.get("client_email"):
-        return service_account.Credentials.from_service_account_info(data, scopes=[CALENDAR_SCOPE])
+    if _je_service_account(data):
+        info = _normalizuj_privatny_kluc(_plain_hodnota(data))
+        return service_account.Credentials.from_service_account_info(info, scopes=[CALENDAR_SCOPE])
     creds = Credentials.from_authorized_user_info(data, scopes=list(POVOLENE_SCOPES))
     if creds and creds.expired and creds.refresh_token:
         try:

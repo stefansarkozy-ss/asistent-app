@@ -3794,11 +3794,15 @@ elif "Systém & Diagnostika" in menu:
                 gcal_stav = nacitaj_gcal_stav()
                 gcal_kluce = gcal_hladane_kluce()
                 token_kluce_gcal = ", ".join(f"`{kluc}`" for kluc in gcal_kluce.get("token") or ())
+                sa_kluce_gcal = ", ".join(f"`{kluc}`" for kluc in gcal_kluce.get("service_account") or ())
                 calendar_kluce = ", ".join(f"`{kluc}`" for kluc in gcal_kluce.get("calendar_id") or ())
                 scope_txt = ", ".join(f"`{kluc}`" for kluc in gcal_kluce.get("scopes") or ())
                 st.caption(
-                    "Google Kalendár hľadá token "
-                    f"{token_kluce_gcal}; calendar_id {calendar_kluce}; scopes {scope_txt}. "
+                    "Google Kalendár hľadá Service Account "
+                    f"{sa_kluce_gcal} (JSON string, dict alebo Streamlit AttrDict; "
+                    "`private_key` môže obsahovať `\\n`). "
+                    f"Spätne ostávajú tokeny {token_kluce_gcal}; "
+                    f"calendar_id {calendar_kluce}; scopes {scope_txt}. "
                     "Hodnoty sa nezobrazujú."
                 )
                 if gcal_stav.get("pripravene"):
