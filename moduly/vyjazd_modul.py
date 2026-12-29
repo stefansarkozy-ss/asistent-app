@@ -1551,7 +1551,53 @@ def render() -> None:
             preniest_do_dopytov_a_faktur=preniest_vyj,
         )
         if novy_id > 0:
-            st.success(f"Výjazd #{novy_id} uložený aj do knihy jázd ({vypocet['odznak']} {vypocet['zona']}).")
+            gcal_txt = ""
+            try:
+                from moduly.connectors_modul import zapis_do_kalendara
+
+                gcal_vysledok = zapis_do_kalendara(
+                    {
+                        "vyjazd_id": novy_id,
+                        "datum": vypocet.get("datum_vyjazdu"),
+                        "datum_vyjazdu": vypocet.get("datum_vyjazdu"),
+                        "cas": vypocet.get("cas_vyjazdu"),
+                        "cas_vyjazdu": vypocet.get("cas_vyjazdu"),
+                        "koniec": vypocet.get("cas_koniec"),
+                        "cas_koniec": vypocet.get("cas_koniec"),
+                        "hodiny": vypocet.get("hodiny_sluzby"),
+                        "sluzba": vypocet.get("typ_sluzby"),
+                        "partner": vypocet.get("partner"),
+                        "miesto": vypocet.get("lokalita") or vypocet.get("partner"),
+                        "krajina": vypocet.get("krajina"),
+                    },
+                    rezim="live",
+                    potvrdene=True,
+                )
+                st.session_state["gcal_posledny_zapis"] = {
+                    "ok": bool(gcal_vysledok.get("ok")),
+                    "zapisane_do_kalendara": bool(gcal_vysledok.get("zapisane_do_kalendara")),
+                    "reason": str(gcal_vysledok.get("reason") or ""),
+                    "dovod": str(gcal_vysledok.get("dovod") or gcal_vysledok.get("message") or ""),
+                    "status": str(gcal_vysledok.get("status") or ""),
+                }
+                if gcal_vysledok.get("zapisane_do_kalendara"):
+                    gcal_txt = " + Google Kalendár"
+                else:
+                    gcal_txt = (
+                        " + NEZAPÍSANÉ DO KALENDÁRA: "
+                        f"{gcal_vysledok.get('reason') or 'gcal_chyba'}"
+                    )
+                    st.warning(
+                        "NEZAPÍSANÉ DO KALENDÁRA: "
+                        f"{gcal_vysledok.get('reason') or 'gcal_chyba'}. "
+                        f"{gcal_vysledok.get('dovod') or ''}".strip()
+                    )
+            except Exception as exc:
+                gcal_txt = " + NEZAPÍSANÉ DO KALENDÁRA: gcal_api_error"
+                st.warning(f"NEZAPÍSANÉ DO KALENDÁRA: gcal_api_error ({type(exc).__name__}).")
+            st.success(
+                f"Výjazd #{novy_id} uložený aj do knihy jázd ({vypocet['odznak']} {vypocet['zona']}){gcal_txt}."
+            )
             st.rerun()
         else:
             st.error("Výjazd sa nepodarilo uložiť.")

@@ -1,0 +1,221 @@
+# Priamy zápis do Google Kalendára. Bez app.py, bez živého API, bez produkčnej DB.
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from moduly.calendar_guard_modul import kolizny_precheck, priprav_zapis
+from moduly.connectors_modul import zapis_do_kalendara
+from moduly.dispatch_policy_modul import vyhodnot_pre_nahlad
+from moduly.gcal_zapis_modul import (
+    nacitaj_gcal_stav,
+    nastav_test_zapisovac,
+    pocet_test_zapisov,
+    zapis_udalost,
+)
+from moduly.outbox_modul import KANALY
+
+
+def _calendar_token() -> dict:
+    return {
+        "token": "x",
+        "refresh_token": "y",
+        "client_id": "cid",
+        "client_secret": "csec",
+        "scopes": ["https://www.googleapis.com/auth/calendar"],
+    }
+
+
+def _gmail_only_token() -> dict:
+    return {
+        "token": "x",
+        "refresh_token": "y",
+        "client_id": "cid",
+        "client_secret": "csec",
+        "scopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+    }
+
+
+class TestGcalPriamyZapis(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = self._tmp.name
+        self.db_path = os.path.join(self.base, "test.db")
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                "CREATE TABLE dopyty (id INTEGER PRIMARY KEY, gcal_event_id TEXT, gcal_url TEXT)"
+            )
+            conn.execute("INSERT INTO dopyty (id) VALUES (11)")
+            conn.commit()
+        finally:
+            conn.close()
+        self._env_patch = patch.dict(os.environ, {}, clear=False)
+        self._env_patch.start()
+        for kluc in (
+            "GCAL_CALENDAR_ID",
+            "ETIEN_GCAL_CALENDAR_ID",
+            "GOOGLE_CALENDAR_ID",
+            "calendar_id",
+            "GCAL_TOKEN_JSON",
+            "ETIEN_GCAL_TOKEN_JSON",
+            "gcal_token",
+        ):
+            os.environ.pop(kluc, None)
+        self._base_patch = patch("moduly.gcal_zapis_modul.BASE_DIR", self.base)
+        self._env_path_patch = patch(
+            "moduly.gcal_zapis_modul.ENV_PATH",
+            os.path.join(self.base, ".env"),
+        )
+        self._secrets_patch = patch(
+            "moduly.gcal_zapis_modul._nacitaj_streamlit_secrets",
+            return_value={},
+        )
+        self._base_patch.start()
+        self._env_path_patch.start()
+        self._secrets_patch.start()
+        nastav_test_zapisovac(None)
+
+    def tearDown(self) -> None:
+        nastav_test_zapisovac(None)
+        self._secrets_patch.stop()
+        self._env_path_patch.stop()
+        self._base_patch.stop()
+        self._env_patch.stop()
+        self._tmp.cleanup()
+
+    def _uloz_token(self, data: dict) -> None:
+        with open(os.path.join(self.base, "token.json"), "w", encoding="utf-8") as subor:
+            json.dump(data, subor)
+
+    def test_nahlad_ostava_dry_run_a_nezapisuje(self) -> None:
+        volania = []
+
+        def _zapis(payload: dict) -> dict:
+            volania.append(payload)
+            return {"ok": True, "id": "evt-1"}
+
+        nastav_test_zapisovac(_zapis)
+        vys = zapis_udalost(
+            {"dopyt_id": 11, "datum": "2027-01-12", "cas": "09:00", "koniec": "11:00"},
+            dry_run=True,
+            schvalene_clovekom=True,
+            calendar_id="primary",
+            db_path=self.db_path,
+        )
+        self.assertEqual(vys.get("reason"), "dry_run")
+        self.assertFalse(vys.get("zapisane_do_kalendara"))
+        self.assertEqual(volania, [])
+        nahlad = vyhodnot_pre_nahlad(
+            {"datum": "2027-01-12", "cas": "09:00", "koniec": "11:00", "miesto": "Nitra"},
+            existujuce=[],
+            dry_run=True,
+        )
+        self.assertTrue(nahlad.get("dry_run"))
+        self.assertFalse(nahlad.get("zapis_povoleny"))
+
+    def test_priamy_zapis_nejde_do_outboxu(self) -> None:
+        self._uloz_token(_calendar_token())
+        os.environ["GCAL_CALENDAR_ID"] = "primary"
+
+        def _zapis(payload: dict) -> dict:
+            self.assertEqual(payload.get("calendar_id"), "primary")
+            self.assertNotIn("email", str(payload.get("body") or {}))
+            return {"ok": True, "id": "evt-priamy", "htmlLink": "https://calendar.google.com/event?eid=x"}
+
+        nastav_test_zapisovac(_zapis)
+        vys = zapis_do_kalendara(
+            {
+                "dopyt_id": 11,
+                "datum": "2027-01-12",
+                "cas": "09:00",
+                "koniec": "11:00",
+                "sluzba": "SI",
+                "org": "Centrum Nitra",
+                "miesto": "Nitra",
+            },
+            rezim="live",
+            potvrdene=True,
+            db_path=self.db_path,
+        )
+        self.assertTrue(vys.get("zapisane_do_kalendara"))
+        self.assertEqual(vys.get("gcal_event_id"), "evt-priamy")
+        self.assertFalse(vys.get("outbox"))
+        self.assertEqual(pocet_test_zapisov(), 1)
+        self.assertNotIn("gcal", KANALY)
+        conn = sqlite3.connect(self.db_path)
+        try:
+            event_id = conn.execute("SELECT gcal_event_id FROM dopyty WHERE id = 11").fetchone()[0]
+            vazby = conn.execute("SELECT gcal_event_id, sync_stav FROM gcal_vazby").fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(event_id, "evt-priamy")
+        self.assertEqual(vazby[0], "evt-priamy")
+        self.assertEqual(vazby[1], "ZAPISANE")
+
+    def test_chybajuci_scope_vrati_explicitny_dovod(self) -> None:
+        self._uloz_token(_gmail_only_token())
+        os.environ["GCAL_CALENDAR_ID"] = "primary"
+        nastav_test_zapisovac(lambda payload: {"ok": True, "id": "nesmie"})
+        stav = nacitaj_gcal_stav()
+        self.assertFalse(stav.get("scope_ok"))
+        self.assertEqual(stav.get("reason"), "gcal_scope_missing")
+        vys = zapis_udalost(
+            {"dopyt_id": 11, "datum": "2027-01-12", "cas": "09:00"},
+            dry_run=False,
+            schvalene_clovekom=True,
+            db_path=self.db_path,
+        )
+        self.assertFalse(vys.get("zapisane_do_kalendara"))
+        self.assertEqual(vys.get("reason"), "gcal_scope_missing")
+        self.assertIn("NEZAPÍSANÉ DO KALENDÁRA", vys.get("dovod") or "")
+        self.assertEqual(pocet_test_zapisov(), 0)
+        self.assertNotIn("gcal", KANALY)
+
+    def test_chybajuci_calendar_id_vrati_explicitny_dovod(self) -> None:
+        self._uloz_token(_calendar_token())
+        nastav_test_zapisovac(lambda payload: {"ok": True, "id": "nesmie"})
+        vys = zapis_udalost(
+            {"dopyt_id": 11, "datum": "2027-01-12", "cas": "09:00"},
+            dry_run=False,
+            schvalene_clovekom=True,
+            calendar_id="",
+            db_path=self.db_path,
+        )
+        self.assertFalse(vys.get("zapisane_do_kalendara"))
+        self.assertEqual(vys.get("reason"), "calendar_id_missing")
+        self.assertEqual(pocet_test_zapisov(), 0)
+
+    def test_kolizia_ostava_upozornenie_s_akciami(self) -> None:
+        navrh = {"datum": "2027-01-12", "cas": "09:00", "koniec": "13:00", "miesto": "Nitra"}
+        existujuce = [{"id": 7, "datum": "2027-01-12", "od": "08:30", "do": "09:30", "miesto": "Iné"}]
+        precheck = kolizny_precheck(navrh, existujuce, buffer_minut=0)
+        self.assertTrue(precheck.get("ma_koliziu"))
+        zapis = priprav_zapis(navrh, existujuce, dry_run=True, buffer_minut=0)
+        self.assertTrue(zapis.get("ma_koliziu"))
+        self.assertFalse(zapis.get("kolizia_blokuje"))
+        koren = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(koren, "app.py"), encoding="utf-8") as subor:
+            app_zdroj = subor.read()
+        self.assertIn("Ignorovať", app_zdroj)
+        self.assertIn("Upraviť", app_zdroj)
+        self.assertIn("Zmazať", app_zdroj)
+        preview_idx = app_zdroj.find("dispatch_vysledok = vyhodnot_pre_nahlad(")
+        zapis_idx = app_zdroj.find('key="btn_uloz_dopyt_mostik"')
+        self.assertGreater(preview_idx, 0)
+        self.assertGreater(zapis_idx, preview_idx)
+        preview_blok = app_zdroj[preview_idx:zapis_idx]
+        self.assertNotIn("zapis_do_kalendara(", preview_blok)
+        self.assertNotIn("zapis_udalost(", preview_blok)
+        zapis_blok = app_zdroj[zapis_idx:zapis_idx + 12000]
+        self.assertIn("zapis_do_kalendara(", zapis_blok)
+        self.assertNotIn("zarad_a_skus_gcal", app_zdroj)
+        self.assertNotIn("zarad_job(\n            \"gcal\"", app_zdroj)
+
+
+if __name__ == "__main__":
+    unittest.main()

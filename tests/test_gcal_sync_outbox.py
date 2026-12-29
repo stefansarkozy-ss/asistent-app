@@ -71,10 +71,12 @@ class TestOutboxBezGcal(unittest.TestCase):
         self.assertNotIn("GCal čaká vo fronte", zdroj)
         zapis_idx = zdroj.find('key="btn_uloz_dopyt_mostik"')
         self.assertGreater(zapis_idx, 0)
-        blok = zdroj[zapis_idx:zapis_idx + 9000]
+        blok = zdroj[zapis_idx:zapis_idx + 14000]
         self.assertIn("vloz_dopyt(", blok)
         self.assertIn("vloz_zaznam_knihy_jazd(", blok)
         self.assertIn("_uloz_koncept_faktury(", blok)
+        self.assertIn("zapis_do_kalendara(", blok)
+        self.assertNotIn("zarad_a_skus_kanal", blok)
 
 
 if __name__ == "__main__":

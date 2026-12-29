@@ -603,3 +603,23 @@ def zarad_a_skus_kanal(
             "status": "FAILED_RETRY",
             "last_error": f"Konektor nespadol do UI, ale zlyhal: {type(exc).__name__}: {exc}",
         }
+
+
+def zapis_do_kalendara(
+    payload: dict[str, Any] | None,
+    *,
+    rezim: str = REZIM_DRAFT,
+    potvrdene: bool = False,
+    db_path: str | None = None,
+) -> dict[str, Any]:
+    """Priamy zápis do Google Kalendára. Náhľad ostáva dry-run. Outbox sa nepoužíva."""
+    from moduly.gcal_zapis_modul import zapis_udalost
+
+    mode = _rezim(rezim)
+    dry_run = mode in {REZIM_DRAFT, REZIM_DRY_RUN}
+    return zapis_udalost(
+        payload,
+        dry_run=dry_run,
+        schvalene_clovekom=potvrdene is True and not dry_run,
+        db_path=db_path,
+    )

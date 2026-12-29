@@ -3787,6 +3787,29 @@ elif "Systém & Diagnostika" in menu:
                     st.caption("SMTP odosielanie: kľúče chýbajú.")
             except Exception:
                 st.caption("SMTP odosielanie: kľúče chýbajú.")
+            try:
+                from moduly.gcal_zapis_modul import gcal_hladane_kluce, nacitaj_gcal_stav
+
+                gcal_stav = nacitaj_gcal_stav()
+                gcal_kluce = gcal_hladane_kluce()
+                token_kluce_gcal = ", ".join(f"`{kluc}`" for kluc in gcal_kluce.get("token") or ())
+                calendar_kluce = ", ".join(f"`{kluc}`" for kluc in gcal_kluce.get("calendar_id") or ())
+                scope_txt = ", ".join(f"`{kluc}`" for kluc in gcal_kluce.get("scopes") or ())
+                st.caption(
+                    "Google Kalendár hľadá token "
+                    f"{token_kluce_gcal}; calendar_id {calendar_kluce}; scopes {scope_txt}. "
+                    "Hodnoty sa nezobrazujú."
+                )
+                if gcal_stav.get("pripravene"):
+                    st.caption("Google Kalendár: kľúče, scope aj calendar_id sú nastavené.")
+                else:
+                    st.caption(
+                        "Google Kalendár: "
+                        f"NEZAPÍSANÉ DO KALENDÁRA pri ostrom uložení, kým chýba nastavenie "
+                        f"({gcal_stav.get('reason') or 'gcal_nie_je_pripravene'})."
+                    )
+            except Exception:
+                st.caption("Google Kalendár: stav sa nepodarilo načítať.")
     except Exception:
         st.caption("Gmail nie je pripojený.")
     git_vetva = _nazov_git_vetvy()
@@ -4616,6 +4639,17 @@ elif "Veliteľský mostík" in menu:
         except Exception:
             pass
 
+        posledny_gcal = st.session_state.get("gcal_posledny_zapis")
+        if isinstance(posledny_gcal, dict) and posledny_gcal.get("reason") != "dry_run":
+            if posledny_gcal.get("zapisane_do_kalendara"):
+                st.success("Termín bol zapísaný do Google Kalendára.")
+            else:
+                st.warning(
+                    "NEZAPÍSANÉ DO KALENDÁRA: "
+                    f"{posledny_gcal.get('reason') or 'gcal_chyba'}. "
+                    f"{posledny_gcal.get('dovod') or ''}".strip()
+                )
+
         pripravit_koncept_fa = st.checkbox(
             "Pripraviť koncept FA",
             value=False,
@@ -4744,11 +4778,59 @@ elif "Veliteľský mostík" in menu:
                         _zapis_lokalny_audit(novy_id, "FA_DRAFT_CHYBA", f"{type(exc).__name__}: {exc}")
                         fa_msg = " + koncept FA sa nepodaril (DB ostáva uložená)"
 
+                gcal_msg = ""
+                try:
+                    from moduly.connectors_modul import zapis_do_kalendara
+
+                    gcal_vysledok = zapis_do_kalendara(
+                        {
+                            "dopyt_id": novy_id,
+                            "datum": datum_akcie_str,
+                            "datum_akcie": datum_akcie_str,
+                            "cas": sluzba_od_val.strftime("%H:%M"),
+                            "cas_od": sluzba_od_val.strftime("%H:%M"),
+                            "koniec": sluzba_do_val.strftime("%H:%M"),
+                            "cas_do": sluzba_do_val.strftime("%H:%M"),
+                            "hodiny": float(spolu_hodiny),
+                            "sluzba": sluzba_na_zapis,
+                            "sluzby": sluzba_na_zapis,
+                            "org": ciel_cisty,
+                            "partner": ciel_cisty,
+                            "miesto": str(st.session_state.get("form_miesto_akcie") or ciel_cisty).strip() or ciel_cisty,
+                            "krajina": kraj_kod,
+                        },
+                        rezim="live",
+                        potvrdene=True,
+                    )
+                    st.session_state["gcal_posledny_zapis"] = {
+                        "ok": bool(gcal_vysledok.get("ok")),
+                        "zapisane_do_kalendara": bool(gcal_vysledok.get("zapisane_do_kalendara")),
+                        "reason": str(gcal_vysledok.get("reason") or ""),
+                        "dovod": str(gcal_vysledok.get("dovod") or gcal_vysledok.get("message") or ""),
+                        "status": str(gcal_vysledok.get("status") or ""),
+                    }
+                    if gcal_vysledok.get("zapisane_do_kalendara"):
+                        gcal_msg = " + Google Kalendár"
+                    else:
+                        gcal_msg = (
+                            " + NEZAPÍSANÉ DO KALENDÁRA: "
+                            f"{gcal_vysledok.get('reason') or 'gcal_chyba'}"
+                        )
+                except Exception as exc:
+                    st.session_state["gcal_posledny_zapis"] = {
+                        "ok": False,
+                        "zapisane_do_kalendara": False,
+                        "reason": "gcal_api_error",
+                        "dovod": f"NEZAPÍSANÉ DO KALENDÁRA: gcal_api_error ({type(exc).__name__}).",
+                        "status": "NEZAPISANE_DO_KALENDARA",
+                    }
+                    gcal_msg = " + NEZAPÍSANÉ DO KALENDÁRA: gcal_api_error"
+
                 st.session_state[MISSING_TARGET_ATTEMPT_KEY] = False
                 st.session_state.pop(LAST_AUTO_PARTNER_INFO_KEY, None)
                 osviez_dirigent_cache()
                 kj_msg = f" + Kniha jázd #{kj_id}" if kj_id else ""
-                st.toast(f"Záznam #{novy_id}{kj_msg}{fa_msg} bol uložený ({stav_zapisu}).")
+                st.toast(f"Záznam #{novy_id}{kj_msg}{fa_msg}{gcal_msg} bol uložený ({stav_zapisu}).")
                 st.rerun()
 
     _gmail_dokonci_uvodnu_kontrolu()
