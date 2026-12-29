@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 from datetime import datetime, timedelta
@@ -39,7 +40,15 @@ GCAL_CALENDAR_ID_KLUCE = (
     "GOOGLE_CALENDAR_ID",
     "calendar_id",
 )
-GCAL_SECRETS_SEKCIE = ("gcal", "calendar", "google_calendar")
+GCAL_SECRETS_SEKCIE = (
+    "gcal",
+    "calendar",
+    "google_calendar",
+    "gcal_service_account",
+    "service_account",
+    "gcp",
+    "google",
+)
 
 _TEST_ZAPISOVAC: Callable[[dict[str, Any]], dict[str, Any]] | None = None
 _TEST_VOLANIA = 0
@@ -120,13 +129,20 @@ def _json_z_textu(text: str) -> Any:
         try:
             data = json.loads(kandidat)
         except (TypeError, ValueError):
-            continue
+            data = None
         if isinstance(data, str):
             try:
                 data = json.loads(data)
             except (TypeError, ValueError):
-                continue
-        return data
+                data = None
+        if data is not None:
+            return data
+        try:
+            data = ast.literal_eval(kandidat)
+        except (TypeError, ValueError, SyntaxError, MemoryError):
+            continue
+        if isinstance(data, (dict, list)):
+            return data
     return None
 
 
@@ -155,15 +171,61 @@ def _secrets_text(hodnota: Any) -> str:
     return str(hodnota).strip()
 
 
-def _secrets_polozka(zdroj: Any, kluc: str) -> Any:
+def _secrets_kluce(zdroj: Any) -> list[str]:
     if zdroj is None:
+        return []
+    try:
+        if hasattr(zdroj, "keys"):
+            return [str(k) for k in zdroj.keys()]
+    except Exception:
+        pass
+    try:
+        return [str(k) for k in zdroj]
+    except Exception:
+        return []
+
+
+def _secrets_polozka(zdroj: Any, kluc: str) -> Any:
+    if zdroj is None or not kluc:
         return None
     try:
-        if hasattr(zdroj, "get"):
-            return zdroj.get(kluc)
-        return zdroj[kluc]
+        if kluc in zdroj:
+            return zdroj[kluc]
     except Exception:
-        return None
+        pass
+    try:
+        if hasattr(zdroj, "get"):
+            hodnota = zdroj.get(kluc)
+            if hodnota is not None:
+                return hodnota
+    except Exception:
+        pass
+    ciel = str(kluc).lower()
+    for existujuci in _secrets_kluce(zdroj):
+        if existujuci.lower() == ciel:
+            try:
+                return zdroj[existujuci]
+            except Exception:
+                return None
+    return None
+
+
+def _hodnota_pritomna(hodnota: Any) -> bool:
+    if hodnota is None:
+        return False
+    if isinstance(hodnota, str) and not hodnota.strip():
+        return False
+    return True
+
+
+def _zaloguj_gcal_poverenia(reason: str, zdroj: str = "", kluc: str = "") -> None:
+    """Len stavový kód. Žiadne tajomstvá, JSON ani private_key."""
+    print(
+        "gcal_poverenia",
+        f"reason={reason or '-'}",
+        f"zdroj={zdroj or '-'}",
+        f"kluc={kluc or '-'}",
+    )
 
 
 def _env_text(*nazvy: str) -> str:
@@ -259,34 +321,102 @@ def _nacitaj_json_subor(cesta: str) -> dict[str, Any] | None:
     return _normalizuj_privatny_kluc(_plain_hodnota(data))
 
 
-def _token_zo_secrets() -> dict[str, Any] | None:
+def _sa_kluc(kluc: str) -> bool:
+    return str(kluc or "") in GCAL_SERVICE_ACCOUNT_KLUCE
+
+
+def _vyhodnot_hodnotu(hodnota: Any, kluc: str) -> tuple[dict[str, Any] | None, str]:
+    if not _hodnota_pritomna(hodnota):
+        return None, ""
+    data = _token_z_hodnoty(hodnota)
+    if data:
+        if _sa_kluc(kluc) and not _je_service_account(data) and not (data.get("refresh_token") or data.get("token")):
+            return None, "gcal_sa_neuplne"
+        return data, ""
+    if isinstance(hodnota, str) and os.path.isfile(hodnota.strip()):
+        data = _nacitaj_json_subor(hodnota.strip())
+        if data:
+            return data, ""
+        return None, "gcal_sa_json_invalid" if _sa_kluc(kluc) else "gcal_token_json_invalid"
+    vyzera_ako_json = isinstance(hodnota, str) and str(hodnota).strip().startswith("{")
+    if _sa_kluc(kluc) or vyzera_ako_json:
+        return None, "gcal_sa_json_invalid" if _sa_kluc(kluc) else "gcal_token_json_invalid"
+    if isinstance(hodnota, dict) or hasattr(hodnota, "keys"):
+        pola = set(_secrets_kluce(hodnota))
+        if pola & {"private_key", "client_email", "refresh_token", "token", "type"}:
+            return None, "gcal_sa_neuplne" if _sa_kluc(kluc) else "gcal_token_neuplny"
+        return None, ""
+    return None, ""
+
+
+def _hladaj_v_secrets(zdroj: Any, kluce: tuple[str, ...], hlbka: int = 0) -> tuple[Any, str]:
+    if zdroj is None or hlbka > 4:
+        return None, ""
+    for kluc in kluce:
+        hodnota = _secrets_polozka(zdroj, kluc)
+        if _hodnota_pritomna(hodnota):
+            return hodnota, kluc
+    if hlbka >= 4:
+        return None, ""
+    for nazov in _secrets_kluce(zdroj):
+        dieta = _secrets_polozka(zdroj, nazov)
+        if dieta is None or isinstance(dieta, (str, bytes, int, float, bool)):
+            continue
+        najdene, kluc = _hladaj_v_secrets(dieta, kluce, hlbka + 1)
+        if _hodnota_pritomna(najdene):
+            return najdene, kluc
+    return None, ""
+
+
+def _poverenia_zo_secrets() -> dict[str, Any]:
     tajomstva = _nacitaj_streamlit_secrets()
     if tajomstva is None:
-        return None
-    for kluc in GCAL_SERVICE_ACCOUNT_KLUCE + GCAL_TOKEN_KLUCE:
-        data = _token_z_hodnoty(_secrets_polozka(tajomstva, kluc))
+        return {}
+    hodnota, kluc = _hladaj_v_secrets(tajomstva, GCAL_SERVICE_ACCOUNT_KLUCE)
+    if _hodnota_pritomna(hodnota):
+        data, chyba = _vyhodnot_hodnotu(hodnota, kluc)
         if data:
-            return data
+            return {"data": data, "zdroj": "secrets", "kluc": kluc, "reason": ""}
+        return {"data": None, "zdroj": "secrets", "kluc": kluc, "reason": chyba or "gcal_sa_json_invalid"}
+    hodnota, kluc = _hladaj_v_secrets(tajomstva, GCAL_TOKEN_KLUCE)
+    if _hodnota_pritomna(hodnota):
+        data, chyba = _vyhodnot_hodnotu(hodnota, kluc)
+        if data:
+            return {"data": data, "zdroj": "secrets", "kluc": kluc, "reason": ""}
+        if chyba:
+            return {"data": None, "zdroj": "secrets", "kluc": kluc, "reason": chyba}
     for sekcia_nazov in GCAL_SECRETS_SEKCIE:
         sekcia = _secrets_polozka(tajomstva, sekcia_nazov)
         data = _token_z_hodnoty(sekcia)
         if data:
-            return data
-    return None
+            return {"data": data, "zdroj": "secrets", "kluc": sekcia_nazov, "reason": ""}
+    return {}
+
+
+def _poverenia_z_env() -> dict[str, Any]:
+    _nacitaj_lokalne_env()
+    for kluc in GCAL_SERVICE_ACCOUNT_KLUCE + GCAL_TOKEN_KLUCE:
+        hodnota = os.getenv(kluc)
+        if not _hodnota_pritomna(hodnota):
+            continue
+        data, chyba = _vyhodnot_hodnotu(hodnota, kluc)
+        if data:
+            return {"data": data, "zdroj": "env", "kluc": kluc, "reason": ""}
+        if chyba:
+            return {"data": None, "zdroj": "env", "kluc": kluc, "reason": chyba}
+    return {}
+
+
+def _token_zo_secrets() -> dict[str, Any] | None:
+    vys = _poverenia_zo_secrets()
+    data = vys.get("data")
+    return data if isinstance(data, dict) else None
 
 
 def _token_z_env() -> dict[str, Any] | None:
-    _nacitaj_lokalne_env()
-    for kluc in GCAL_SERVICE_ACCOUNT_KLUCE + GCAL_TOKEN_KLUCE:
-        data = _token_z_hodnoty(os.getenv(kluc))
-        if data:
-            return data
-        cesta = str(os.getenv(kluc) or "").strip()
-        if cesta and os.path.isfile(cesta):
-            data = _nacitaj_json_subor(cesta)
-            if data:
-                return data
-    return None
+    vys = _poverenia_z_env()
+    data = vys.get("data")
+    return data if isinstance(data, dict) else None
 
 
 def gcal_token_cesty() -> list[str]:
@@ -302,23 +432,57 @@ def _token_zo_suboru() -> tuple[dict[str, Any] | None, str]:
     for cesta in gcal_token_cesty():
         data = _nacitaj_json_subor(cesta)
         if data and (data.get("refresh_token") or data.get("token") or data.get("private_key")):
-            return data, "subor"
+            return data, os.path.basename(cesta)
     for rel in ("gcal_service_account.json", "service_account.json", os.path.join("credentials", "service_account.json")):
         data = _nacitaj_json_subor(os.path.join(BASE_DIR, rel))
         if data and data.get("private_key"):
-            return data, "subor"
+            return data, os.path.basename(rel)
     return None, ""
 
 
+def nacitaj_gcal_poverenia() -> dict[str, Any]:
+    """Jediné načítanie SA aj tokenov: secrets, env/.env, lokálne súbory. Bez tajomstiev v logu."""
+    secrets_vys = _poverenia_zo_secrets()
+    if secrets_vys.get("data"):
+        _zaloguj_gcal_poverenia("ok", str(secrets_vys.get("zdroj") or ""), str(secrets_vys.get("kluc") or ""))
+        return secrets_vys
+    if secrets_vys.get("reason"):
+        _zaloguj_gcal_poverenia(
+            str(secrets_vys.get("reason") or ""),
+            str(secrets_vys.get("zdroj") or ""),
+            str(secrets_vys.get("kluc") or ""),
+        )
+        return secrets_vys
+    env_vys = _poverenia_z_env()
+    if env_vys.get("data"):
+        _zaloguj_gcal_poverenia("ok", str(env_vys.get("zdroj") or ""), str(env_vys.get("kluc") or ""))
+        return env_vys
+    if env_vys.get("reason"):
+        _zaloguj_gcal_poverenia(
+            str(env_vys.get("reason") or ""),
+            str(env_vys.get("zdroj") or ""),
+            str(env_vys.get("kluc") or ""),
+        )
+        return env_vys
+    data, kluc_subor = _token_zo_suboru()
+    if data:
+        _zaloguj_gcal_poverenia("ok", "subor", kluc_subor or "subor")
+        return {"data": data, "zdroj": "subor", "kluc": kluc_subor or "subor", "reason": ""}
+    _zaloguj_gcal_poverenia("gcal_token_missing", "", "")
+    return {
+        "data": None,
+        "zdroj": "",
+        "kluc": "",
+        "reason": "gcal_token_missing",
+        "dovod": "Chýba token alebo service account pre Google Kalendár.",
+    }
+
+
 def nacitaj_gcal_token_data() -> tuple[dict[str, Any] | None, str]:
-    """Najprv st.secrets, potom env/.env, potom lokálne súbory. Hodnoty sa nelogujú."""
-    data = _token_zo_secrets()
-    if data:
-        return data, "secrets"
-    data = _token_z_env()
-    if data:
-        return data, "env"
-    return _token_zo_suboru()
+    """Spätná kompatibilita. Používa jednotné nacitaj_gcal_poverenia()."""
+    vys = nacitaj_gcal_poverenia()
+    data = vys.get("data")
+    return (data if isinstance(data, dict) else None), str(vys.get("zdroj") or "")
 
 
 def nacitaj_calendar_id() -> str:
@@ -338,7 +502,9 @@ def _kniznice_dostupne() -> bool:
 
 def nacitaj_gcal_stav() -> dict[str, Any]:
     """Stav pripojenia bez tajomstiev."""
-    data, zdroj = nacitaj_gcal_token_data()
+    poverenia = nacitaj_gcal_poverenia()
+    data = poverenia.get("data") if isinstance(poverenia.get("data"), dict) else None
+    zdroj = str(poverenia.get("zdroj") or "")
     scopes = _token_scopes(data)
     calendar_id = nacitaj_calendar_id()
     token_ok = bool(data)
@@ -353,8 +519,18 @@ def nacitaj_gcal_stav() -> dict[str, Any]:
         reason = "gcal_libs_missing"
         dovod = "Chýbajú knižnice google-api-python-client / google-auth."
     elif not token_ok:
-        reason = "gcal_token_missing"
-        dovod = "Chýba token alebo service account pre Google Kalendár."
+        reason = str(poverenia.get("reason") or "gcal_token_missing")
+        if reason == "gcal_sa_json_invalid":
+            dovod = "Service Account JSON sa nepodarilo naparsovať."
+        elif reason == "gcal_sa_neuplne":
+            dovod = "Service Account JSON nemá private_key alebo client_email."
+        elif reason == "gcal_token_json_invalid":
+            dovod = "Token JSON sa nepodarilo naparsovať."
+        elif reason == "gcal_token_neuplny":
+            dovod = "Token JSON nemá refresh_token ani token."
+        else:
+            reason = "gcal_token_missing"
+            dovod = "Chýba token alebo service account pre Google Kalendár."
     elif not scope_ok:
         reason = "gcal_scope_missing"
         dovod = "Token nemá scope Google Kalendára (calendar alebo calendar.events)."
@@ -368,6 +544,7 @@ def nacitaj_gcal_stav() -> dict[str, Any]:
         "scope_ok": scope_ok,
         "calendar_id_nastaveny": calendar_id_ok,
         "zdroj": zdroj,
+        "kluc": str(poverenia.get("kluc") or ""),
         "reason": reason,
         "dovod": dovod,
     }
@@ -630,11 +807,12 @@ def zapis_udalost(
             dovod="NEZAPÍSANÉ DO KALENDÁRA: calendar_id_missing. Chýba GCAL_CALENDAR_ID / calendar_id.",
         )
     if not stav.get("token_nastaveny"):
+        reason = str(stav.get("reason") or "gcal_token_missing")
         return _vysledok(
             ok=False,
             zapisane=False,
-            reason="gcal_token_missing",
-            dovod="NEZAPÍSANÉ DO KALENDÁRA: gcal_token_missing. Chýba token alebo service account.",
+            reason=reason,
+            dovod=f"NEZAPÍSANÉ DO KALENDÁRA: {reason}. {stav.get('dovod') or 'Chýba token alebo service account.'}",
         )
     if not stav.get("scope_ok"):
         return _vysledok(
@@ -657,8 +835,9 @@ def zapis_udalost(
             _TEST_VOLANIA += 1
             api_vysledok = _TEST_ZAPISOVAC({"calendar_id": ciel_calendar_id, "body": telo, "payload": data}) or {}
         else:
-            token_data, _zdroj = nacitaj_gcal_token_data()
-            api_vysledok = _priamy_api_zapis(ciel_calendar_id, telo, token_data or {})
+            poverenia = nacitaj_gcal_poverenia()
+            token_data = poverenia.get("data") if isinstance(poverenia.get("data"), dict) else {}
+            api_vysledok = _priamy_api_zapis(ciel_calendar_id, telo, token_data)
     except Exception as exc:
         return _vysledok(
             ok=False,

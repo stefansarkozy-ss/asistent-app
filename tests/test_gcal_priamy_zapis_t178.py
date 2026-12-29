@@ -15,6 +15,7 @@ from moduly.gcal_zapis_modul import (
     _credentials_z_dat,
     _token_z_hodnoty,
     gcal_hladane_kluce,
+    nacitaj_gcal_poverenia,
     nacitaj_gcal_stav,
     nacitaj_gcal_token_data,
     nastav_test_zapisovac,
@@ -320,6 +321,66 @@ class TestGcalPriamyZapis(unittest.TestCase):
         kluce = gcal_hladane_kluce()
         self.assertIn("GOOGLE_SERVICE_ACCOUNT_JSON", kluce.get("service_account") or ())
         self.assertIn("gcal_service_account", kluce.get("service_account") or ())
+
+    def test_secrets_bez_get_nacita_service_account(self) -> None:
+        class SecretsBezGet:
+            def __init__(self, data: dict) -> None:
+                self._data = data
+
+            def __contains__(self, kluc: object) -> bool:
+                return kluc in self._data
+
+            def __getitem__(self, kluc: str):
+                return self._data[kluc]
+
+            def keys(self):
+                return self._data.keys()
+
+        secrets = SecretsBezGet(
+            {
+                "GCAL_SERVICE_ACCOUNT_JSON": {
+                    "type": "service_account",
+                    "client_email": "gcal@example.iam.gserviceaccount.com",
+                    "private_key": "-----BEGIN PRIVATE KEY-----\\nABC\\n-----END PRIVATE KEY-----\\n",
+                    "token_uri": "https://oauth2.googleapis.com/token",
+                }
+            }
+        )
+        with patch("moduly.gcal_zapis_modul._nacitaj_streamlit_secrets", return_value=secrets):
+            vys = nacitaj_gcal_poverenia()
+        self.assertEqual(vys.get("zdroj"), "secrets")
+        self.assertEqual(vys.get("kluc"), "GCAL_SERVICE_ACCOUNT_JSON")
+        self.assertTrue((vys.get("data") or {}).get("client_email"))
+        self.assertFalse(vys.get("reason"))
+
+    def test_neplatny_sa_json_nie_je_token_missing(self) -> None:
+        os.environ["GCAL_SERVICE_ACCOUNT_JSON"] = "{nie-je-json"
+        os.environ["GCAL_CALENDAR_ID"] = "primary"
+        stav = nacitaj_gcal_stav()
+        self.assertEqual(stav.get("reason"), "gcal_sa_json_invalid")
+        self.assertNotEqual(stav.get("reason"), "gcal_token_missing")
+        vys = zapis_udalost(
+            {"dopyt_id": 11, "datum": "2027-01-12", "cas": "09:00"},
+            dry_run=False,
+            schvalene_clovekom=True,
+            db_path=self.db_path,
+        )
+        self.assertEqual(vys.get("reason"), "gcal_sa_json_invalid")
+        self.assertFalse(vys.get("zapisane_do_kalendara"))
+
+    def test_zapis_pouziva_jednotne_poverenia(self) -> None:
+        koren = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(koren, "moduly", "gcal_zapis_modul.py"), encoding="utf-8") as subor:
+            zdroj = subor.read()
+        self.assertIn("def nacitaj_gcal_poverenia(", zdroj)
+        zapis_idx = zdroj.find("def zapis_udalost(")
+        self.assertGreater(zapis_idx, 0)
+        self.assertIn("nacitaj_gcal_stav()", zdroj[zapis_idx:])
+        self.assertIn("nacitaj_gcal_poverenia()", zdroj[zapis_idx:])
+        with open(os.path.join(koren, "app.py"), encoding="utf-8") as subor:
+            app_zdroj = subor.read()
+        self.assertIn("nacitaj_gcal_stav()", app_zdroj)
+        self.assertNotIn("gcal_token_missing", app_zdroj)
 
 
 if __name__ == "__main__":

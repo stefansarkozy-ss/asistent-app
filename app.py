@@ -3806,7 +3806,10 @@ elif "Systém & Diagnostika" in menu:
                     "Hodnoty sa nezobrazujú."
                 )
                 if gcal_stav.get("pripravene"):
-                    st.caption("Google Kalendár: kľúče, scope aj calendar_id sú nastavené.")
+                    st.caption(
+                        "Google Kalendár: kľúče, scope aj calendar_id sú nastavené"
+                        f" (zdroj {gcal_stav.get('zdroj') or '—'}, kľúč {gcal_stav.get('kluc') or '—'})."
+                    )
                 else:
                     st.caption(
                         "Google Kalendár: "
