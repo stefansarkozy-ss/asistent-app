@@ -440,43 +440,81 @@ def _token_zo_suboru() -> tuple[dict[str, Any] | None, str]:
     return None, ""
 
 
-def nacitaj_gcal_poverenia() -> dict[str, Any]:
-    """Jediné načítanie SA aj tokenov: secrets, env/.env, lokálne súbory. Bez tajomstiev v logu."""
-    secrets_vys = _poverenia_zo_secrets()
-    if secrets_vys.get("data"):
-        _zaloguj_gcal_poverenia("ok", str(secrets_vys.get("zdroj") or ""), str(secrets_vys.get("kluc") or ""))
-        return secrets_vys
-    if secrets_vys.get("reason"):
-        _zaloguj_gcal_poverenia(
-            str(secrets_vys.get("reason") or ""),
-            str(secrets_vys.get("zdroj") or ""),
-            str(secrets_vys.get("kluc") or ""),
-        )
-        return secrets_vys
-    env_vys = _poverenia_z_env()
-    if env_vys.get("data"):
-        _zaloguj_gcal_poverenia("ok", str(env_vys.get("zdroj") or ""), str(env_vys.get("kluc") or ""))
-        return env_vys
-    if env_vys.get("reason"):
-        _zaloguj_gcal_poverenia(
-            str(env_vys.get("reason") or ""),
-            str(env_vys.get("zdroj") or ""),
-            str(env_vys.get("kluc") or ""),
-        )
-        return env_vys
-    data, kluc_subor = _token_zo_suboru()
-    if data:
-        _zaloguj_gcal_poverenia("ok", "subor", kluc_subor or "subor")
-        return {"data": data, "zdroj": "subor", "kluc": kluc_subor or "subor", "reason": ""}
-    _zaloguj_gcal_poverenia("gcal_token_missing", "", "")
-    return {
-        "data": None,
-        "zdroj": "",
-        "kluc": "",
-        "reason": "gcal_token_missing",
-        "dovod": "Chýba token alebo service account pre Google Kalendár.",
-    }
+GCAL_SCOPES = [
+    "https://www.googleapis.com/auth/calendar",
+    "https://www.googleapis.com/auth/calendar.events",
+]
 
+
+def _normalizuj_sa_dict(raw):
+    if raw is None:
+        return None
+    data = None
+    if isinstance(raw, dict) or hasattr(raw, "to_dict"):
+        data = raw.to_dict() if hasattr(raw, "to_dict") else dict(raw)
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        try:
+            data = json.loads(s)
+        except Exception:
+            try:
+                data = json.loads(base64.b64decode(s).decode("utf-8"))
+            except Exception:
+                return None
+    if not isinstance(data, dict):
+        return None
+    pk = data.get("private_key")
+    if isinstance(pk, str):
+        data["private_key"] = pk.replace("\n", "
+").strip() + "
+"
+    if data.get("type") == "service_account" and data.get("private_key") and data.get("client_email"):
+        return data
+    return None
+
+
+def nacitaj_gcal_poverenia():
+    import streamlit as st
+    from google.oauth2 import service_account
+
+    calendar_id = None
+    for k in ("GCAL_CALENDAR_ID", "ETIEN_GCAL_CALENDAR_ID", "GOOGLE_CALENDAR_ID", "calendar_id"):
+        if k in st.secrets:
+            val = str(st.secrets[k]).strip()
+            if val:
+                calendar_id = val
+                break
+
+    sa_keys = (
+        "gcal_service_account",
+        "GCAL_SERVICE_ACCOUNT_JSON",
+        "GOOGLE_SERVICE_ACCOUNT_JSON",
+        "ETIEN_GCAL_SERVICE_ACCOUNT_JSON",
+        "GCAL_SERVICE_ACCOUNT_B64",
+    )
+    sa_found = False
+    sa_info = None
+    for k in sa_keys:
+        if k in st.secrets:
+            sa_found = True
+            sa_info = _normalizuj_sa_dict(st.secrets[k])
+            if sa_info is not None:
+                break
+
+    if not sa_found:
+        return None, calendar_id, "gcal_token_missing"
+    if sa_info is None:
+        return None, calendar_id, "gcal_sa_json_invalid"
+    if not calendar_id:
+        return None, None, "calendar_id_missing"
+
+    try:
+        creds = service_account.Credentials.from_service_account_info(sa_info, scopes=GCAL_SCOPES)
+        return creds, calendar_id, None
+    except Exception:
+        return None, calendar_id, "gcal_auth_invalid"
 
 def nacitaj_gcal_token_data() -> tuple[dict[str, Any] | None, str]:
     """Spätná kompatibilita. Používa jednotné nacitaj_gcal_poverenia()."""
