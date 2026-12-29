@@ -399,7 +399,11 @@ def _credentials_z_dat(data: dict[str, Any]) -> Any:
         return service_account.Credentials.from_service_account_info(data, scopes=[CALENDAR_SCOPE])
     creds = Credentials.from_authorized_user_info(data, scopes=list(POVOLENE_SCOPES))
     if creds and creds.expired and creds.refresh_token:
-        creds.refresh(Request())
+        try:
+            creds.refresh(Request())
+        except Exception as _ref_exc:
+            print("GCAL_REFRESH_FAILED:", type(_ref_exc).__name__)
+            return None
     return creds
 
 
@@ -407,7 +411,7 @@ def _priamy_api_zapis(calendar_id: str, telo: dict[str, Any], token_data: dict[s
     from googleapiclient.discovery import build
 
     creds = _credentials_z_dat(token_data)
-    if creds is None or not getattr(creds, "valid", True):
+    if creds is None or not getattr(creds, "valid", False):
         return _vysledok(
             ok=False,
             zapisane=False,
